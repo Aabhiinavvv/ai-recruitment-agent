@@ -510,6 +510,14 @@ export interface AutoInterviewNoteItem {
   mode?: 'voice' | 'text' | 'code';
 }
 
+export interface AgentCommitteeDebrief {
+  agentName: string;
+  agentTitle: string;
+  vote: InterviewRecommendationType;
+  score: number;
+  keyObservation: string;
+}
+
 export interface InterviewConclusionSummary {
   headlineVerdict: string;
   finalConclusion: string;
@@ -521,6 +529,7 @@ export interface InterviewConclusionSummary {
   decisionRationale: string;
   recommendedNextSteps: string[];
   formattedNotesMarkdown: string;
+  agentDebriefs?: AgentCommitteeDebrief[];
   engine: string;
   generatedAt: string;
 }
@@ -582,3 +591,67 @@ export interface TeamSkillsGapReport {
     avgProficiency: number;
   }>;
 }
+
+export interface GuestPortalQuestion {
+  id: string;
+  category: string;
+  question: string;
+  hintForCandidate: string;
+  recommendedTimeSec: number;
+  answerType: 'voice_or_text' | 'code';
+  starterCode?: string;
+  codeLanguage?: string;
+}
+
+export interface GuestIntegrityEvent {
+  id: string;
+  timestamp: string;
+  type: 'tab_switch' | 'paste_detected' | 'camera_lost' | 'focus_restored';
+  details: string;
+}
+
+export interface GuestIntegrityReport {
+  trustIndex: number;
+  status: string;
+  tabSwitches: number;
+  pasteCount: number;
+  cameraVerified: boolean;
+  events: GuestIntegrityEvent[];
+}
+
+export interface GuestAnswerRecord {
+  questionId: string;
+  category: string;
+  question: string;
+  answerText: string;
+  answerMode: 'voice' | 'text' | 'code';
+  followUpQuestion?: string;
+  followUpAnswer?: string;
+  durationSec: number;
+}
+
+export interface GuestPortalSubmissionPayload {
+  submittedAt: string;
+  durationSeconds: number;
+  answers: GuestAnswerRecord[];
+  integrity: GuestIntegrityReport;
+  feedbackReport: InterviewRoundFeedback;
+}
+
+export interface GuestInviteSummary {
+  token: string;
+  candidateId: string;
+  candidateName: string;
+  companyName: string;
+  jobTitle: string;
+  roundType: string;
+  status: 'active' | 'completed' | 'expired';
+  portalUrl: string;
+  expiresAt: string;
+  submittedAt?: string | null;
+  createdAt: string;
+  compositeScore?: number | null;
+  recommendedOutcome?: string | null;
+  integrityTrustIndex?: number | null;
+}
+

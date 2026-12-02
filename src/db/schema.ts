@@ -11,6 +11,8 @@ import {
 import type {
   Candidate,
   EvaluationRubric,
+  GuestPortalQuestion,
+  GuestPortalSubmissionPayload,
   OutreachDraft,
   ScheduledInterview,
 } from '../types/index.ts';
@@ -143,6 +145,25 @@ export const auditEvents = pgTable('audit_events', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const guestInterviewInvites = pgTable('guest_interview_invites', {
+  id: serial('id').primaryKey(),
+  token: text('token').notNull().unique(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+  candidateId: text('candidate_id').notNull(),
+  candidateName: text('candidate_name').notNull(),
+  candidateEmail: text('candidate_email').notNull().default(''),
+  companyName: text('company_name').notNull(),
+  jobTitle: text('job_title').notNull(),
+  roundType: text('round_type').notNull(),
+  agentOpeningBrief: text('agent_opening_brief').notNull(),
+  questions: jsonb('questions').$type<GuestPortalQuestion[]>().notNull(),
+  status: text('status').notNull().default('active'),
+  expiresAt: timestamp('expires_at').notNull(),
+  submittedAt: timestamp('submitted_at'),
+  submissionPayload: jsonb('submission_payload').$type<GuestPortalSubmissionPayload | null>(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ one, many }) => ({
   hiringBrief: one(hiringBriefs, {
     fields: [users.id],
@@ -152,6 +173,7 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   scheduledInterviews: many(scheduledInterviews),
   outreachDrafts: many(outreachDrafts),
   auditEvents: many(auditEvents),
+  guestInterviewInvites: many(guestInterviewInvites),
 }));
 
 export const hiringBriefsRelations = relations(hiringBriefs, ({ one }) => ({
@@ -185,6 +207,13 @@ export const outreachDraftsRelations = relations(outreachDrafts, ({ one }) => ({
 export const auditEventsRelations = relations(auditEvents, ({ one }) => ({
   owner: one(users, {
     fields: [auditEvents.userId],
+    references: [users.id],
+  }),
+}));
+
+export const guestInterviewInvitesRelations = relations(guestInterviewInvites, ({ one }) => ({
+  owner: one(users, {
+    fields: [guestInterviewInvites.userId],
     references: [users.id],
   }),
 }));

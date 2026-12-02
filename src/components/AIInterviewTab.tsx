@@ -52,10 +52,15 @@ import {
   TrendingUp,
   Calendar,
   Download,
+  Bot,
+  Gauge,
+  Target,
+  Lock,
 } from 'lucide-react';
 import {
   AutoInterviewNoteItem,
   Candidate,
+  GuestInviteSummary,
   HiringBrief,
   InterviewConclusionSummary,
   InterviewRoundFeedback,
@@ -76,6 +81,22 @@ import {
   buildLocalInterviewNotesAndConclusion,
 } from '../services/interviewNotesService';
 import { fetchAIInterviewConclusion } from '../services/interviewConclusionApi';
+import {
+  requestAdaptiveProbe,
+  AdaptiveProbeResponse,
+} from '../services/adaptiveProbeApi';
+import {
+  requestRoomAgentScore,
+  RoomAgentScoreResponse,
+  RecruiterProbeHint,
+} from '../services/roomAgentApi';
+import {
+  createGuestInviteApi,
+  fetchGuestInviteFeedbackApi,
+  fetchPreviewGuestInvitesApi,
+  fetchRecruiterGuestInvitesApi,
+} from '../services/guestPortalApi';
+import { useAuth } from '../contexts/AuthContext';
 import { PracticeInterviewMode } from './PracticeInterviewMode';
 import { InterviewSchedulerModal } from './InterviewSchedulerModal';
 import { formatTime12h, getFormatDisplayLabel } from '../services/interviewSchedulerService';
@@ -91,6 +112,9 @@ interface AIInterviewTabProps {
   scheduledInterviews?: ScheduledInterview[];
   activeScheduledSessionId?: string | null;
   onConfirmSchedule?: (scheduled: ScheduledInterview) => void;
+  isSystemAutopilot?: boolean;
+  sharedGuestInvites?: GuestInviteSummary[];
+  onRegisterGuestInvite?: (invite: GuestInviteSummary) => void;
 }
 
 type InterviewPhase = 'lobby' | 'in_progress' | 'completed';
@@ -109,7 +133,12 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   scheduledInterviews = [],
   activeScheduledSessionId,
   onConfirmSchedule,
+  isSystemAutopilot = true,
+  sharedGuestInvites,
+  onRegisterGuestInvite,
 }) => {
+  const { idToken } = useAuth();
+
   // Top-level View Mode: Recruiter Console vs Asynchronous Candidate Self-Serve Portal
   const [viewMode, setViewMode] = useState<ViewMode>('recruiter_console');
 
@@ -206,6 +235,61 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const [autoSavedReportId, setAutoSavedReportId] = useState<string | null>(null);
   const [notesCopied, setNotesCopied] = useState<boolean>(false);
 
+  // Real-Time Adaptive AI Questioning & Live Follow-Up Probes State
+  const [isAdaptiveProbingEnabled, setIsAdaptiveProbingEnabled] = useState<boolean>(true);
+  const [activeAdaptiveProbe, setActiveAdaptiveProbe] = useState<AdaptiveProbeResponse | null>(null);
+  const [isGeneratingAdaptiveProbe, setIsGeneratingAdaptiveProbe] = useState<boolean>(false);
+  const [adaptiveProbeError, setAdaptiveProbeError] = useState<string | null>(null);
+
+  // Real-Time Answer Scoring, Rubric Meter & Agentic Room Controller State
+  const [isAgentAutopilot, setIsAgentAutopilot] = useState<boolean>(isSystemAutopilot);
+
+  useEffect(() => {
+    setIsAgentAutopilot(isSystemAutopilot);
+  }, [isSystemAutopilot]);
+
+  const [agentPanelistOverrideId, setAgentPanelistOverrideId] = useState<'sarah' | 'marcus' | 'elena' | null>(null);
+  const [rubricTurnHistory, setRubricTurnHistory] = useState<
+    Array<{
+      technicalDepth: number;
+      systemDesign: number;
+      communication: number;
+      clarity: number;
+    }>
+  >([]);
+  const [latestRoomAgentResult, setLatestRoomAgentResult] = useState<RoomAgentScoreResponse | null>(null);
+  const [isScoringRubricAgent, setIsScoringRubricAgent] = useState<boolean>(false);
+  const [roomAgentError, setRoomAgentError] = useState<string | null>(null);
+  const [agentControlLog, setAgentControlLog] = useState<
+    Array<{
+      id: string;
+      timestamp: string;
+      agentName: string;
+      action: string;
+      rationale: string;
+      mode: 'autopilot' | 'manual';
+    }>
+  >([]);
+
+  // Real Candidate Guest Portal Link & PostgreSQL Sync State
+  const [guestInvites, setGuestInvites] = useState<GuestInviteSummary[]>(sharedGuestInvites || []);
+  const [activeGeneratedInvite, setActiveGeneratedInvite] = useState<GuestInviteSummary | null>(null);
+  const [activeInviteBrief, setActiveInviteBrief] = useState<string | null>(null);
+  const [isGeneratingGuestLink, setIsGeneratingGuestLink] = useState<boolean>(false);
+  const [guestLinkError, setGuestLinkError] = useState<string | null>(null);
+  const [isSyncingGuestSubmissions, setIsSyncingGuestSubmissions] = useState<boolean>(false);
+  const syncedGuestTokensRef = useRef<Set<string>>(new Set());
+  const previewGuestTokensRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    if (!sharedGuestInvites || sharedGuestInvites.length === 0) return;
+    setGuestInvites((prev) => {
+      const byToken = new Map(prev.map((i) => [i.token, i]));
+      sharedGuestInvites.forEach((s) => byToken.set(s.token, s));
+      return Array.from(byToken.values());
+    });
+  }, [sharedGuestInvites]);
+
   const activeCandidateScheduledSession = useMemo(() => {
     if (activeScheduledSessionId) {
       const exact = scheduledInterviews.find(
@@ -242,8 +326,33 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   // Active question calculation
   const currentQuestion = questionPool[currentQuestionIndex] || null;
 
-  // Active interviewer calculation for panel mode
+  // Running session averages for the Live Rubric Meter
+  const runningRubricAverages = useMemo(() => {
+    if (rubricTurnHistory.length === 0) return null;
+    const count = rubricTurnHistory.length;
+    const totals = rubricTurnHistory.reduce(
+      (acc, t) => ({
+        technicalDepth: acc.technicalDepth + t.technicalDepth,
+        systemDesign: acc.systemDesign + t.systemDesign,
+        communication: acc.communication + t.communication,
+        clarity: acc.clarity + t.clarity,
+      }),
+      { technicalDepth: 0, systemDesign: 0, communication: 0, clarity: 0 }
+    );
+    return {
+      technicalDepth: Math.round((totals.technicalDepth / count) * 10) / 10,
+      systemDesign: Math.round((totals.systemDesign / count) * 10) / 10,
+      communication: Math.round((totals.communication / count) * 10) / 10,
+      clarity: Math.round((totals.clarity / count) * 10) / 10,
+    };
+  }, [rubricTurnHistory]);
+
+  // Active interviewer calculation for panel mode (respects Agentic Room Controller handoff)
   const activePanelist: PanelInterviewer = useMemo(() => {
+    if (agentPanelistOverrideId) {
+      const assigned = AI_PANEL_INTERVIEWERS.find((p) => p.id === agentPanelistOverrideId);
+      if (assigned) return assigned;
+    }
     if (interviewerMode === 'solo') {
       return AI_PANEL_INTERVIEWERS[0];
     }
@@ -252,7 +361,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       return AI_PANEL_INTERVIEWERS.find((p) => p.id === currentQ.interviewerId) || AI_PANEL_INTERVIEWERS[0];
     }
     return AI_PANEL_INTERVIEWERS[currentQuestionIndex % AI_PANEL_INTERVIEWERS.length];
-  }, [interviewerMode, questionPool, currentQuestionIndex]);
+  }, [agentPanelistOverrideId, interviewerMode, questionPool, currentQuestionIndex]);
 
   // Sync candidate selection change
   const handleSelectCandidate = (candId: string) => {
@@ -272,6 +381,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setQuestionPool(questions);
     setCurrentQuestionIndex(0);
     setActiveFollowUpPrompt(null);
+    setActiveAdaptiveProbe(null);
+    setAdaptiveProbeError(null);
     if (questions[0]?.starterCode) {
       setCodeContent(questions[0].starterCode);
       setCodeLanguage(questions[0].codeLanguage || 'python');
@@ -552,16 +663,58 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setTimeout(() => setActiveBackchannelNote(null), 3000);
   }, [isBackchannelingEnabled, isVoiceAiEnabled]);
 
-  // Feature 1: Conversational Interruption
-  const handleInterviewerInterject = () => {
+  // Feature 1 + Adaptive AI: Live Conversational Interjection tailored to answer & resume
+  const handleInterviewerInterject = async () => {
+    if (!currentQuestion || isGeneratingAdaptiveProbe) return;
     if (isListening && recognitionRef.current) {
       recognitionRef.current.stop();
       setIsListening(false);
     }
-    const panelistName = activePanelist.name;
-    const interjection = `${panelistName} here: Let me quickly interject — how does this design behave when network latency spikes across global regions?`;
-    setActiveFollowUpPrompt(interjection);
-    speakInterviewerPrompt(interjection, 1.0);
+
+    const draftAnswer =
+      answerMode === 'code'
+        ? `${codeContent}\n${answerInput}`.trim()
+        : answerInput.trim();
+
+    setIsGeneratingAdaptiveProbe(true);
+    setAdaptiveProbeError(null);
+
+    try {
+      const probe = await requestAdaptiveProbe({
+        candidateName: activeCandidate?.name || 'Candidate',
+        targetRole: brief?.job_title || activeCandidate?.role || 'Software Engineer',
+        roundType,
+        panelistName: activePanelist.name,
+        panelistFocusArea: activePanelist.focusArea,
+        mode: 'live_interject',
+        currentQuestion: currentQuestion.question,
+        currentCategory: currentQuestion.category,
+        candidateAnswer: draftAnswer,
+        resumeExcerpt: activeCandidate?.resume_text,
+        resumeSummary: activeCandidate?.ai_insights?.briefSummary,
+        candidateSkills:
+          activeCandidate?.extracted_skills ||
+          Object.keys(activeCandidate?.skill_scores || {}),
+        missingSkills: activeCandidate?.missing_skills,
+        previousTurns: history.slice(-3).map((h) => ({
+          question: h.question.question,
+          answerExcerpt: h.answer.slice(0, 300),
+          scoreOutOf10: h.evaluation.score,
+        })),
+      });
+
+      setActiveAdaptiveProbe(probe);
+      setActiveFollowUpPrompt(probe.followUpQuestion);
+      speakInterviewerPrompt(probe.followUpQuestion, 1.0);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Failed to generate live adaptive AI probe.';
+      setAdaptiveProbeError(msg);
+    } finally {
+      setIsGeneratingAdaptiveProbe(false);
+    }
   };
 
   // Speech Recognition: Listen to candidate response
@@ -641,6 +794,25 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }, 450);
   };
 
+  const appendAgentControlLog = useCallback(
+    (agentName: string, action: string, rationale: string, mode: 'autopilot' | 'manual') => {
+      const entry = {
+        id: `agent-log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        agentName,
+        action,
+        rationale,
+        mode,
+      };
+      setAgentControlLog((prev) => [entry, ...prev].slice(0, 20));
+    },
+    []
+  );
+
   // Start the Live Interview
   const handleStartInterview = async () => {
     await startCameraStream();
@@ -658,6 +830,31 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setIsSynthesizingConclusion(false);
     setAutoSavedReportId(null);
     setFeedbackSaved(false);
+    setActiveFollowUpPrompt(null);
+    setActiveAdaptiveProbe(null);
+    setIsGeneratingAdaptiveProbe(false);
+    setAdaptiveProbeError(null);
+    setAgentPanelistOverrideId(null);
+    setRubricTurnHistory([]);
+    setLatestRoomAgentResult(null);
+    setIsScoringRubricAgent(false);
+    setRoomAgentError(null);
+    setAgentControlLog([
+      {
+        id: `agent-log-init-${Date.now()}`,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        agentName: 'Room Controller Agent',
+        action: isAgentAutopilot
+          ? 'Autopilot Engaged — Live Room Control Active'
+          : 'Co-Pilot Standby — Recommendations Ready',
+        rationale: `Calibrating Technical Depth, System Design, Communication & Clarity for ${activeCandidate?.name || 'Candidate'}.`,
+        mode: isAgentAutopilot ? 'autopilot' : 'manual',
+      },
+    ]);
 
     const firstQ = questionPool[0];
     if (firstQ) {
@@ -816,9 +1013,159 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
   };
 
-  // Submit Answer & Evaluate
-  const handleSubmitAnswer = () => {
-    if (!currentQuestion) return;
+  const advanceToNextQuestionOrFinish = (
+    poolSnapshot: OnlineInterviewQuestion[],
+    turnsSnapshot: typeof history,
+    notesSnapshot: AutoInterviewNoteItem[],
+    overrideAnswerMode?: 'voice' | 'text' | 'code'
+  ) => {
+    setActiveFollowUpPrompt(null);
+    setActiveAdaptiveProbe(null);
+
+    if (currentQuestionIndex < poolSnapshot.length - 1) {
+      const nextIdx = currentQuestionIndex + 1;
+      setCurrentQuestionIndex(nextIdx);
+      const nextQ = poolSnapshot[nextIdx];
+
+      setTimeout(() => {
+        if (nextQ) {
+          speakInterviewerPrompt(nextQ.question);
+          if (overrideAnswerMode) {
+            setAnswerMode(overrideAnswerMode);
+          } else if (nextQ.starterCode) {
+            setCodeContent(nextQ.starterCode);
+            setCodeLanguage(nextQ.codeLanguage || 'python');
+            setAnswerMode('code');
+          } else {
+            setAnswerMode('voice');
+          }
+        }
+      }, 700);
+    } else {
+      finalizeSession(turnsSnapshot, notesSnapshot);
+    }
+  };
+
+  // Two-Stage Real-Time Rubric Scorer + Agentic Room Controller
+  const runRoomAgentScoring = async (
+    evaluatedQuestion: OnlineInterviewQuestion,
+    candidateResponse: string,
+    turnNumber: number
+  ): Promise<RoomAgentScoreResponse | null> => {
+    setIsScoringRubricAgent(true);
+    setRoomAgentError(null);
+
+    try {
+      const result = await requestRoomAgentScore({
+        candidateName: activeCandidate?.name || 'Candidate',
+        targetRole: brief?.job_title || activeCandidate?.role || 'Software Engineer',
+        roundType,
+        currentQuestion: evaluatedQuestion.question,
+        currentCategory: evaluatedQuestion.category,
+        candidateAnswer: candidateResponse,
+        turnNumber,
+        totalQuestions: questionPool.length,
+        integrityTrustScore: integrityReport.trustIndex,
+        missingSkills: activeCandidate?.missing_skills,
+        previousScores: rubricTurnHistory,
+      });
+
+      setLatestRoomAgentResult(result);
+      setRubricTurnHistory((prev) => [
+        ...prev,
+        {
+          technicalDepth: result.turnScores.technicalDepth.score,
+          systemDesign: result.turnScores.systemDesign.score,
+          communication: result.turnScores.communication.score,
+          clarity: result.turnScores.clarity.score,
+        },
+      ]);
+
+      if (isAgentAutopilot) {
+        setAgentPanelistOverrideId(result.roomControl.recommendedPanelistId);
+        if (result.roomControl.controllerAction === 'switch_to_coding') {
+          setAnswerMode('code');
+        }
+        appendAgentControlLog(
+          'Room Controller Agent',
+          result.roomControl.actionLabel,
+          result.roomControl.actionRationale,
+          'autopilot'
+        );
+      } else {
+        appendAgentControlLog(
+          'Rubric Co-Pilot Agent',
+          `Recommended: ${result.roomControl.actionLabel}`,
+          result.roomControl.actionRationale,
+          'manual'
+        );
+      }
+
+      return result;
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to compute real-time rubric scores right now.';
+      setRoomAgentError(msg);
+      return null;
+    } finally {
+      setIsScoringRubricAgent(false);
+    }
+  };
+
+  const handleManualPanelistHandoff = (panelistId: 'sarah' | 'marcus' | 'elena') => {
+    const target = AI_PANEL_INTERVIEWERS.find((p) => p.id === panelistId);
+    setAgentPanelistOverrideId(panelistId);
+    appendAgentControlLog(
+      'Human Recruiter',
+      `Handed Active Mic to ${target?.name || panelistId}`,
+      `Focused room evaluation on ${target?.focusArea || panelistId}.`,
+      'manual'
+    );
+  };
+
+  const handleFireRecruiterProbeHint = (hint: RecruiterProbeHint, speakAloud: boolean = true) => {
+    setActiveAdaptiveProbe(null);
+    setActiveFollowUpPrompt(hint.hintQuestion);
+    setAnswerMode('voice');
+    if (speakAloud) {
+      speakInterviewerPrompt(hint.hintQuestion, 1.0);
+    }
+    appendAgentControlLog(
+      'Recruiter Probe Hint',
+      `Fired ${hint.targetDimension} Probe: ${hint.title}`,
+      hint.hintQuestion,
+      'manual'
+    );
+  };
+
+  const handleExecuteRecommendedAgentAction = () => {
+    if (!latestRoomAgentResult) return;
+    const { roomControl, nextProbeHints } = latestRoomAgentResult;
+    setAgentPanelistOverrideId(roomControl.recommendedPanelistId);
+    setAnswerMode(roomControl.recommendedAnswerMode);
+
+    if (roomControl.controllerAction === 'deepen_probe' && nextProbeHints[0]) {
+      setActiveAdaptiveProbe(null);
+      setActiveFollowUpPrompt(nextProbeHints[0].hintQuestion);
+      speakInterviewerPrompt(nextProbeHints[0].hintQuestion, 1.0);
+    } else if (roomControl.controllerAction === 'wrap_up_early') {
+      finalizeSession(history, autoNotes);
+      return;
+    }
+
+    appendAgentControlLog(
+      'Room Controller (Executed)',
+      roomControl.actionLabel,
+      roomControl.actionRationale,
+      'manual'
+    );
+  };
+
+  // Submit Answer, Score Live Rubric, Trigger Agentic Room Controller & Adaptive Probe
+  const handleSubmitAnswer = async () => {
+    if (!currentQuestion || isGeneratingAdaptiveProbe) return;
 
     const candidateResponse =
       answerMode === 'code' ? `${codeContent}\n\n[Explanation]: ${answerInput}` : answerInput;
@@ -829,22 +1176,35 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
     if (window.speechSynthesis) window.speechSynthesis.cancel();
 
+    const isProbeTurn = Boolean(activeAdaptiveProbe || activeFollowUpPrompt);
+    const activeProbeQuestionText =
+      activeAdaptiveProbe?.followUpQuestion || activeFollowUpPrompt || currentQuestion.question;
+    const evaluatedQuestion: OnlineInterviewQuestion = isProbeTurn
+      ? {
+          ...currentQuestion,
+          id: `${currentQuestion.id}-probe-${Date.now()}`,
+          category: `${currentQuestion.category} • Adaptive Probe`,
+          question: activeProbeQuestionText,
+          contextHint: activeAdaptiveProbe?.probeReason || 'Targeted follow-up probe',
+        }
+      : currentQuestion;
+
     const evaluation = onlineInterviewService.evaluateAnswer(
-      currentQuestion,
+      evaluatedQuestion,
       candidateResponse,
       activeCandidate
     );
 
     const nowTs = Date.now();
     const historyItem = {
-      question: currentQuestion,
+      question: evaluatedQuestion,
       answer: candidateResponse,
       evaluation,
       timestamp: nowTs,
     };
 
     const newNoteItem = buildLiveAutoNoteItem({
-      question: currentQuestion,
+      question: evaluatedQuestion,
       answer: candidateResponse,
       evaluation,
       timestamp: nowTs,
@@ -862,45 +1222,119 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setAnswerInput('');
     setSandboxResult(null);
 
-    // Speak quick feedback or next question
-    if (currentQuestionIndex < questionPool.length - 1) {
-      const nextIdx = currentQuestionIndex + 1;
-      setCurrentQuestionIndex(nextIdx);
-      const nextQ = questionPool[nextIdx];
-      setActiveFollowUpPrompt(null);
+    // If the candidate just answered an active follow-up probe or adaptive probing is off,
+    // score the live rubric turn and advance cleanly to the next question or wrap up.
+    if (isProbeTurn || !isAdaptiveProbingEnabled) {
+      const roomResult = await runRoomAgentScoring(
+        evaluatedQuestion,
+        candidateResponse,
+        nextHistory.length
+      );
+      const overrideMode =
+        isAgentAutopilot && roomResult?.roomControl.controllerAction === 'switch_to_coding'
+          ? 'code'
+          : undefined;
+      advanceToNextQuestionOrFinish(questionPool, nextHistory, nextNotes, overrideMode);
+      return;
+    }
 
-      setTimeout(() => {
-        if (nextQ) {
-          speakInterviewerPrompt(nextQ.question);
-          if (nextQ.starterCode) {
-            setCodeContent(nextQ.starterCode);
-            setCodeLanguage(nextQ.codeLanguage || 'python');
-            setAnswerMode('code');
-          } else {
-            setAnswerMode('voice');
-          }
+    setIsGeneratingAdaptiveProbe(true);
+    setAdaptiveProbeError(null);
+
+    try {
+      const nextPreset = questionPool[currentQuestionIndex + 1];
+      const [probeOutcome, roomOutcome] = await Promise.allSettled([
+        requestAdaptiveProbe({
+          candidateName: activeCandidate?.name || 'Candidate',
+          targetRole: brief?.job_title || activeCandidate?.role || 'Software Engineer',
+          roundType,
+          panelistName: activePanelist.name,
+          panelistFocusArea: activePanelist.focusArea,
+          mode: 'submit_answer',
+          currentQuestion: currentQuestion.question,
+          currentCategory: currentQuestion.category,
+          candidateAnswer: candidateResponse,
+          resumeExcerpt: activeCandidate?.resume_text,
+          resumeSummary: activeCandidate?.ai_insights?.briefSummary,
+          candidateSkills:
+            activeCandidate?.extracted_skills ||
+            Object.keys(activeCandidate?.skill_scores || {}),
+          missingSkills: activeCandidate?.missing_skills,
+          previousTurns: nextHistory.slice(-4).map((h) => ({
+            question: h.question.question,
+            answerExcerpt: h.answer.slice(0, 300),
+            scoreOutOf10: h.evaluation.score,
+          })),
+          nextPresetQuestion: nextPreset?.question,
+        }),
+        runRoomAgentScoring(evaluatedQuestion, candidateResponse, nextHistory.length),
+      ]);
+
+      const roomResult = roomOutcome.status === 'fulfilled' ? roomOutcome.value : null;
+      const overrideMode =
+        isAgentAutopilot && roomResult?.roomControl.controllerAction === 'switch_to_coding'
+          ? 'code'
+          : undefined;
+
+      if (probeOutcome.status === 'rejected') {
+        throw probeOutcome.reason;
+      }
+
+      const probe = probeOutcome.value;
+      let updatedPool = questionPool;
+      if (probe.adaptiveNextQuestion && currentQuestionIndex + 1 < questionPool.length) {
+        const adaptedQ: OnlineInterviewQuestion = {
+          ...questionPool[currentQuestionIndex + 1],
+          category: probe.adaptiveNextQuestion.category,
+          question: probe.adaptiveNextQuestion.question,
+          contextHint: probe.adaptiveNextQuestion.contextHint,
+          expectedKeyPoints:
+            probe.adaptiveNextQuestion.expectedKeyPoints.length > 0
+              ? probe.adaptiveNextQuestion.expectedKeyPoints
+              : questionPool[currentQuestionIndex + 1].expectedKeyPoints,
+          isAdaptiveAI: true,
+          adaptiveRationale: probe.adaptiveNextQuestion.rationale,
+        };
+        updatedPool = questionPool.map((q, idx) =>
+          idx === currentQuestionIndex + 1 ? adaptedQ : q
+        );
+        setQuestionPool(updatedPool);
+      }
+
+      if (probe.shouldProbeNow && probe.followUpQuestion.trim()) {
+        setActiveAdaptiveProbe(probe);
+        setActiveFollowUpPrompt(probe.followUpQuestion);
+        if (overrideMode) {
+          setAnswerMode(overrideMode);
+        } else {
+          setAnswerMode('voice');
         }
-      }, 900);
-    } else {
-      finalizeSession(nextHistory, nextNotes);
+        setTimeout(() => {
+          speakInterviewerPrompt(probe.followUpQuestion, 1.0);
+        }, 300);
+      } else {
+        advanceToNextQuestionOrFinish(updatedPool, nextHistory, nextNotes, overrideMode);
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Adaptive AI probing unavailable right now.';
+      setAdaptiveProbeError(msg);
+      advanceToNextQuestionOrFinish(questionPool, nextHistory, nextNotes);
+    } finally {
+      setIsGeneratingAdaptiveProbe(false);
     }
   };
 
-  // Skip question
+  // Skip question or active probe
   const handleSkipQuestion = () => {
-    if (currentQuestionIndex < questionPool.length - 1) {
-      const nextIdx = currentQuestionIndex + 1;
-      setCurrentQuestionIndex(nextIdx);
-      const nextQ = questionPool[nextIdx];
-      setActiveFollowUpPrompt(null);
-      setAnswerInput('');
-      if (nextQ) {
-        speakInterviewerPrompt(nextQ.question);
-        if (nextQ.starterCode) setCodeContent(nextQ.starterCode);
-      }
-    } else {
-      finalizeSession(history, autoNotes);
+    setAnswerInput('');
+    if (activeAdaptiveProbe || activeFollowUpPrompt) {
+      advanceToNextQuestionOrFinish(questionPool, history, autoNotes);
+      return;
     }
+    advanceToNextQuestionOrFinish(questionPool, history, autoNotes);
   };
 
   // Finish Interview
@@ -967,10 +1401,136 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  // Copy candidate online portal link
+  // Sync completed guest candidate portal submissions into candidate profile & audit log
+  const syncCompletedGuestInvites = useCallback(
+    async (invitesList: GuestInviteSummary[]) => {
+      const completedToImport = invitesList.filter(
+        (inv) => inv.status === 'completed' && !syncedGuestTokensRef.current.has(inv.token)
+      );
+      if (completedToImport.length === 0) return;
+
+      for (const inv of completedToImport) {
+        try {
+          const detail = await fetchGuestInviteFeedbackApi(inv.token, idToken);
+          syncedGuestTokensRef.current.add(inv.token);
+          if (onSaveFeedback && detail.candidateId) {
+            onSaveFeedback(detail.candidateId, detail.feedbackReport);
+          }
+          if (onAppendAudit) {
+            onAppendAudit(
+              'Guest Portal Agent',
+              `Imported submitted guest assessment & integrity report (${detail.feedbackReport.overallRecommendation}, Trust: ${detail.submission.integrity.trustIndex}%)`,
+              `${detail.candidateName} (${detail.candidateId})`
+            );
+          }
+        } catch (err) {
+          console.error('Failed to sync guest portal submission:', err);
+        }
+      }
+    },
+    [idToken, onSaveFeedback, onAppendAudit]
+  );
+
+  const refreshGuestInvites = useCallback(async () => {
+    setIsSyncingGuestSubmissions(true);
+    try {
+      const fetched = idToken
+        ? await fetchRecruiterGuestInvitesApi(idToken)
+        : await fetchPreviewGuestInvitesApi(previewGuestTokensRef.current);
+
+      if (fetched.length > 0) {
+        setGuestInvites(fetched);
+        await syncCompletedGuestInvites(fetched);
+      }
+    } catch (err) {
+      console.error('Failed to refresh guest invites:', err);
+    } finally {
+      setIsSyncingGuestSubmissions(false);
+    }
+  }, [idToken, syncCompletedGuestInvites]);
+
+  useEffect(() => {
+    void refreshGuestInvites();
+  }, [idToken, refreshGuestInvites]);
+
+  // Poll active guest links periodically so submissions sync automatically into dashboard
+  useEffect(() => {
+    const hasPending = guestInvites.some((inv) => inv.status === 'active');
+    if (!hasPending) return;
+    const timer = setInterval(() => {
+      void refreshGuestInvites();
+    }, 12000);
+    return () => clearInterval(timer);
+  }, [guestInvites, refreshGuestInvites]);
+
+  // Generate real working Candidate Guest Portal Link with Guest Invite Architect Agent
+  const handleGenerateGuestInviteLink = async () => {
+    if (!activeCandidate || isGeneratingGuestLink) return;
+    setIsGeneratingGuestLink(true);
+    setGuestLinkError(null);
+
+    try {
+      const res = await createGuestInviteApi(
+        {
+          candidateId: activeCandidate.candidate_id,
+          candidateName: activeCandidate.name,
+          candidateEmail: activeCandidate.email,
+          companyName: brief?.company_name || 'Anthropic Tech',
+          targetRole: brief?.job_title || activeCandidate.role,
+          roundType,
+          resumeSummary: activeCandidate.ai_insights?.briefSummary,
+          candidateSkills:
+            activeCandidate.extracted_skills ||
+            Object.keys(activeCandidate.skill_scores || {}),
+          missingSkills: activeCandidate.missing_skills,
+        },
+        idToken
+      );
+
+      setActiveGeneratedInvite(res.invite);
+      setActiveInviteBrief(res.agentOpeningBrief);
+      if (!idToken) {
+        previewGuestTokensRef.current = [
+          res.invite.token,
+          ...previewGuestTokensRef.current.filter((t) => t !== res.invite.token),
+        ];
+      }
+      if (onRegisterGuestInvite) {
+        onRegisterGuestInvite(res.invite);
+      }
+      setGuestInvites((prev) => [
+        res.invite,
+        ...prev.filter((item) => item.token !== res.invite.token),
+      ]);
+
+      if (onAppendAudit) {
+        onAppendAudit(
+          'Guest Portal Agent',
+          `Generated one-time locked candidate interview link (${roundType})`,
+          `${activeCandidate.name} (${activeCandidate.candidate_id})`
+        );
+      }
+    } catch (err: unknown) {
+      setGuestLinkError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to generate candidate interview link.'
+      );
+    } finally {
+      setIsGeneratingGuestLink(false);
+    }
+  };
+
+  // Copy real candidate online portal URL
   const handleCopyInviteLink = () => {
-    const inviteUrl = `https://recruit.company.com/interview/live/${activeCandidate?.candidate_id || 'guest'}?token=eval_room_${Date.now().toString(36)}`;
-    navigator.clipboard.writeText(inviteUrl);
+    const existingForCand =
+      activeGeneratedInvite && activeGeneratedInvite.candidateId === activeCandidate?.candidate_id
+        ? activeGeneratedInvite
+        : guestInvites.find(
+            (g) => g.candidateId === activeCandidate?.candidate_id && g.status === 'active'
+          );
+    if (!existingForCand) return;
+    navigator.clipboard.writeText(existingForCand.portalUrl);
     setLinkCopied(true);
     setTimeout(() => setLinkCopied(false), 2500);
   };
@@ -1240,6 +1800,49 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {/* Live Guest Portal Submissions & Sync Strip */}
+      {guestInvites.length > 0 && (
+        <div className="bg-white rounded-2xl px-5 py-3 border border-purple-200/80 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="px-2 py-0.5 rounded-md bg-purple-50 text-[#6743ee] border border-purple-200 font-bold flex items-center gap-1">
+              <Lock className="w-3 h-3" />
+              <span>Guest Portal Links ({guestInvites.length})</span>
+            </span>
+            {guestInvites.slice(0, 3).map((inv) => (
+              <span
+                key={inv.token}
+                className={`px-2 py-0.5 rounded-full border text-[11px] font-semibold flex items-center gap-1.5 ${
+                  inv.status === 'completed'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : inv.status === 'expired'
+                      ? 'bg-slate-100 text-slate-500 border-slate-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                <span>{inv.candidateName.split(' ')[0]}</span>
+                <span>&bull;</span>
+                <span className="uppercase text-[10px]">
+                  {inv.status === 'completed'
+                    ? `Submitted (${inv.compositeScore ?? '--'}%)`
+                    : inv.status}
+                </span>
+              </span>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void refreshGuestInvites()}
+              disabled={isSyncingGuestSubmissions}
+              className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-[#6743ee] border border-purple-200 rounded-lg font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3 h-3 ${isSyncingGuestSubmissions ? 'animate-spin' : ''}`} />
+              <span>{isSyncingGuestSubmissions ? 'Syncing...' : 'Sync Guest Reports'}</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -1636,10 +2239,63 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                   </div>
                 </div>
 
-                {/* Feature 1 & 2 Config: Voice Backchanneling & Interviewer Mode */}
+                {/* Feature 1 & 2 Config: Adaptive Probing, Agentic Room Control & Interviewer Mode */}
                 <div className="p-4 bg-purple-50/40 border border-purple-100 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                   <div>
-                    <span className="font-bold text-slate-900 block">Feature 1: Bi-Directional Backchanneling</span>
+                    <span className="font-bold text-slate-900 block flex items-center gap-1">
+                      <Sparkles className="w-3.5 h-3.5 text-[#6743ee]" />
+                      Adaptive AI Probing (Gemini)
+                    </span>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Analyzes each answer in real time to ask tailored follow-up probes targeting weak spots, edge cases, and resume claims.
+                    </p>
+                    <label className="flex items-center gap-2 mt-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={isAdaptiveProbingEnabled}
+                        onChange={(e) => setIsAdaptiveProbingEnabled(e.target.checked)}
+                        className="rounded text-[#6743ee] focus:ring-[#6743ee]"
+                      />
+                      <span className="font-semibold text-slate-700">Enable Live Adaptive Probes</span>
+                    </label>
+                  </div>
+
+                  <div>
+                    <span className="font-bold text-slate-900 block flex items-center gap-1">
+                      <Bot className="w-3.5 h-3.5 text-[#6743ee]" />
+                      Agentic Room Controller &amp; Live Rubric
+                    </span>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Scores 4 rubric dimensions live and lets the Room Controller Agent switch panelists, modes, and recruiter probes.
+                    </p>
+                    <div className="flex items-center gap-2 mt-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsAgentAutopilot(true)}
+                        className={`px-2.5 py-1 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
+                          isAgentAutopilot
+                            ? 'bg-[#6743ee] text-white shadow-xs'
+                            : 'bg-white border border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        Autopilot ON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsAgentAutopilot(false)}
+                        className={`px-2.5 py-1 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
+                          !isAgentAutopilot
+                            ? 'bg-[#6743ee] text-white shadow-xs'
+                            : 'bg-white border border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        Co-Pilot Only
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="font-bold text-slate-900 block">Bi-Directional Backchanneling</span>
                     <p className="text-[11px] text-slate-500 mt-0.5">
                       Enables natural conversational interjections (&ldquo;Mhm, right&rdquo;, &ldquo;Understood&rdquo;) during long pauses.
                     </p>
@@ -1655,8 +2311,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                   </div>
 
                   <div>
-                    <span className="font-bold text-slate-900 block">Feature 2: Multi-Agent 3-Person Panel</span>
-                    <p className="text-[11px] text-slate-500 mt.0.5">
+                    <span className="font-bold text-slate-900 block">Multi-Agent 3-Person Panel</span>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
                       Toggle between Solo AI Interviewer or 3-agent committee (Sarah, Marcus, Elena).
                     </p>
                     <div className="flex items-center gap-2 mt-2">
@@ -1803,7 +2459,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                   </span>
                 </div>
 
-                <div className="flex items-center gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
                   {/* Feature 1 Backchannel Indicator */}
                   {activeBackchannelNote && (
                     <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[10px] font-bold animate-pulse">
@@ -1811,14 +2467,59 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     </span>
                   )}
 
-                  {/* Feature 1: Interject Button */}
+                  {/* Toggle Agentic Room Controller Autopilot vs Co-Pilot */}
                   <button
                     type="button"
-                    onClick={handleInterviewerInterject}
-                    className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/30 rounded-lg text-xs font-semibold cursor-pointer"
-                    title="AI Panelist will interject with an urgent clarification"
+                    onClick={() => {
+                      setIsAgentAutopilot((prev) => {
+                        const next = !prev;
+                        appendAgentControlLog(
+                          'Human Recruiter',
+                          next ? 'Enabled Agentic Room Autopilot' : 'Switched to Supervised Co-Pilot',
+                          next
+                            ? 'Room Controller Agent can now autonomously switch panelists and answer modes.'
+                            : 'Room Controller Agent will propose actions for recruiter approval.',
+                          'manual'
+                        );
+                        return next;
+                      });
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer flex items-center gap-1 ${
+                      isAgentAutopilot
+                        ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/40'
+                        : 'bg-slate-800 text-slate-300 border-slate-700'
+                    }`}
+                    title="Toggle autonomous Agentic Room Controller vs Co-Pilot advisory mode"
                   >
-                    Panel Interject
+                    <Bot className="w-3 h-3" />
+                    <span>Room Agent: {isAgentAutopilot ? 'AUTOPILOT' : 'CO-PILOT'}</span>
+                  </button>
+
+                  {/* Toggle Adaptive AI Probing */}
+                  <button
+                    type="button"
+                    onClick={() => setIsAdaptiveProbingEnabled((prev) => !prev)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer flex items-center gap-1 ${
+                      isAdaptiveProbingEnabled
+                        ? 'bg-purple-500/25 text-purple-200 border-purple-400/40'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                    title="Toggle real-time Gemini follow-up probes after candidate answers"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Adaptive AI: {isAdaptiveProbingEnabled ? 'ON' : 'OFF'}</span>
+                  </button>
+
+                  {/* Adaptive Live Interject Button */}
+                  <button
+                    type="button"
+                    onClick={() => void handleInterviewerInterject()}
+                    disabled={isGeneratingAdaptiveProbe}
+                    className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/30 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60 flex items-center gap-1"
+                    title="Analyze live response & resume claims with Gemini to fire a tailored interjection probe"
+                  >
+                    <Zap className="w-3 h-3" />
+                    <span>{isGeneratingAdaptiveProbe ? 'Generating Probe...' : 'AI Live Probe'}</span>
                   </button>
 
                   {/* Finish Session */}
@@ -1831,6 +2532,36 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                   </button>
                 </div>
               </div>
+
+              {adaptiveProbeError && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-3">
+                  <span>
+                    <strong>Adaptive AI Probing Notice:</strong> {adaptiveProbeError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAdaptiveProbeError(null)}
+                    className="font-bold text-amber-800 cursor-pointer shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {roomAgentError && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-3">
+                  <span>
+                    <strong>Live Rubric &amp; Room Controller Notice:</strong> {roomAgentError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRoomAgentError(null)}
+                    className="font-bold text-amber-800 cursor-pointer shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
               {/* Main Split Console */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1851,7 +2582,12 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                         </div>
                       </div>
 
-                      {isAiSpeaking ? (
+                      {isGeneratingAdaptiveProbe ? (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold animate-pulse flex items-center gap-1">
+                          <Sparkles className="w-3 h-3" />
+                          <span>3 AI Agents Deliberating...</span>
+                        </span>
+                      ) : isAiSpeaking ? (
                         <span className="px-2 py-0.5 rounded-full bg-purple-100 text-[#6743ee] text-[10px] font-bold animate-pulse flex items-center gap-1">
                           <Volume2 className="w-3 h-3" />
                           <span>Asking Question...</span>
@@ -1866,20 +2602,32 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     {/* Question Box */}
                     {currentQuestion && (
                       <div className="p-4 bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-xl shadow-xs space-y-2">
-                        <div className="flex items-center justify-between text-[11px] text-indigo-200">
-                          <span className="font-semibold uppercase tracking-wider">
-                            Question {currentQuestionIndex + 1} of {questionPool.length} &bull; {currentQuestion.category}
-                          </span>
+                        <div className="flex items-center justify-between text-[11px] text-indigo-200 gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold uppercase tracking-wider">
+                              Question {currentQuestionIndex + 1} of {questionPool.length} &bull; {currentQuestion.category}
+                            </span>
+                            {currentQuestion.isAdaptiveAI && (
+                              <span className="px-1.5 py-0.5 rounded bg-purple-500/30 border border-purple-300/40 text-purple-100 text-[9px] font-bold uppercase tracking-wider">
+                                AI-Adapted Question
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             onClick={() => speakInterviewerPrompt(currentQuestion.question)}
-                            className="p-1 hover:bg-white/20 rounded transition-colors"
+                            className="p-1 hover:bg-white/20 rounded transition-colors shrink-0"
                             title="Repeat question aloud"
                           >
                             <RotateCcw className="w-3.5 h-3.5" />
                           </button>
                         </div>
                         <p className="font-semibold text-sm leading-snug">{currentQuestion.question}</p>
+                        {currentQuestion.adaptiveRationale && (
+                          <p className="text-[11px] text-purple-200/90 pt-1 border-t border-white/10">
+                            Adaptive Focus: {currentQuestion.adaptiveRationale}
+                          </p>
+                        )}
                         {currentQuestion.contextHint && (
                           <p className="text-[11px] text-indigo-300/80 pt-1 border-t border-white/10 italic">
                             Hint: {currentQuestion.contextHint}
@@ -1888,14 +2636,87 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       </div>
                     )}
 
-                    {/* Adaptive Follow-up Prompt */}
-                    {activeFollowUpPrompt && (
-                      <div className="p-3 bg-purple-50 border border-purple-200 rounded-xl space-y-1 text-xs">
-                        <div className="font-bold text-[#6743ee] flex items-center gap-1">
-                          <Zap className="w-3.5 h-3.5" />
-                          <span>Panel Follow-Up Probe</span>
+                    {/* Real-Time Adaptive AI Follow-Up Probe Card */}
+                    {(activeAdaptiveProbe || activeFollowUpPrompt) && (
+                      <div className="p-3.5 bg-gradient-to-br from-purple-50 to-indigo-50/70 border border-purple-300 rounded-xl space-y-2 text-xs shadow-2xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-bold text-[#6743ee] flex items-center gap-1.5">
+                            <Zap className="w-3.5 h-3.5" />
+                            <span>Live Adaptive Follow-Up Probe</span>
+                          </div>
+                          {activeAdaptiveProbe && (
+                            <span className="px-2 py-0.5 rounded-full bg-white border border-purple-200 text-[#6743ee] text-[10px] font-bold uppercase tracking-wider">
+                              {activeAdaptiveProbe.probeType.replace('_', ' ')}
+                            </span>
+                          )}
                         </div>
-                        <p className="text-slate-700">{activeFollowUpPrompt}</p>
+
+                        <p className="text-slate-900 font-semibold leading-snug">
+                          {activeAdaptiveProbe?.followUpQuestion || activeFollowUpPrompt}
+                        </p>
+
+                        {activeAdaptiveProbe && (
+                          <div className="p-2.5 bg-white/85 border border-purple-200/70 rounded-lg space-y-2 text-[11px]">
+                            <div className="text-slate-700">
+                              <strong className="text-slate-900">Committee Consensus ({activeAdaptiveProbe.targetSignal}):</strong>{' '}
+                              {activeAdaptiveProbe.probeReason}
+                            </div>
+                            {activeAdaptiveProbe.detectedGaps.length > 0 && (
+                              <ul className="list-disc list-inside text-amber-800 space-y-0.5">
+                                {activeAdaptiveProbe.detectedGaps.map((gap, gIdx) => (
+                                  <li key={gIdx}>{gap}</li>
+                                ))}
+                              </ul>
+                            )}
+                            {activeAdaptiveProbe.agentDeliberation &&
+                              activeAdaptiveProbe.agentDeliberation.length > 0 && (
+                                <div className="pt-1.5 border-t border-purple-100 space-y-1">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#6743ee] block">
+                                    Multi-Agent AI Deliberation ({activeAdaptiveProbe.agentDeliberation.length} Agents)
+                                  </span>
+                                  {activeAdaptiveProbe.agentDeliberation.map((ag, aIdx) => (
+                                    <div key={aIdx} className="flex items-start gap-1.5 text-[10px] text-slate-600">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded font-bold shrink-0 uppercase ${
+                                          ag.signal === 'concern'
+                                            ? 'bg-rose-100 text-rose-700'
+                                            : ag.signal === 'probe'
+                                              ? 'bg-amber-100 text-amber-800'
+                                              : 'bg-emerald-100 text-emerald-700'
+                                        }`}
+                                      >
+                                        {ag.agentName}
+                                      </span>
+                                      <span className="leading-snug">{ag.finding}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakInterviewerPrompt(
+                                activeAdaptiveProbe?.followUpQuestion || activeFollowUpPrompt || '',
+                                1.0
+                              )
+                            }
+                            className="text-[11px] font-semibold text-[#6743ee] hover:underline flex items-center gap-1 cursor-pointer"
+                          >
+                            <Volume2 className="w-3 h-3" />
+                            <span>Repeat Probe Aloud</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSkipQuestion}
+                            className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            Skip Probe &rarr; Next Question
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2187,10 +3008,11 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       <button
                         type="button"
                         onClick={handleSkipQuestion}
-                        className="flex items-center gap-1 px-3 py-2 text-slate-500 hover:text-slate-800 text-xs font-semibold cursor-pointer"
+                        disabled={isGeneratingAdaptiveProbe}
+                        className="flex items-center gap-1 px-3 py-2 text-slate-500 hover:text-slate-800 text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
                         <FastForward className="w-3.5 h-3.5" />
-                        <span>Skip Question</span>
+                        <span>{activeAdaptiveProbe ? 'Skip Probe' : 'Skip Question'}</span>
                       </button>
 
                       <button
@@ -2205,13 +3027,368 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
                     <button
                       type="button"
-                      onClick={handleSubmitAnswer}
-                      disabled={!answerInput.trim() && !codeContent.trim()}
+                      onClick={() => void handleSubmitAnswer()}
+                      disabled={isGeneratingAdaptiveProbe || (!answerInput.trim() && !codeContent.trim())}
                       className="px-6 py-2.5 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-bold rounded-xl transition-all shadow-md flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                     >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Submit Answer &amp; Next</span>
+                      {isGeneratingAdaptiveProbe ? (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5 animate-spin" />
+                          <span>Agents Scoring &amp; Deliberating...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-3.5 h-3.5" />
+                          <span>
+                            {activeAdaptiveProbe || activeFollowUpPrompt
+                              ? 'Submit Probe Answer & Next'
+                              : isAdaptiveProbingEnabled
+                                ? 'Submit Answer (Adaptive AI)'
+                                : 'Submit Answer & Next'}
+                          </span>
+                        </>
+                      )}
                     </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* REAL-TIME ANSWER SCORING & AGENTIC ROOM CONTROL COMMAND CENTER */}
+              <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-purple-50 border border-purple-200 text-[#6743ee] flex items-center justify-center">
+                      <Gauge className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="font-bold text-slate-900 text-sm">
+                          Real-Time Answer Scoring &amp; Agentic Room Controller
+                        </h3>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                            isAgentAutopilot
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {isAgentAutopilot ? 'Autopilot Active' : 'Co-Pilot Mode'}
+                        </span>
+                        {isScoringRubricAgent && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-bold animate-pulse">
+                            Scoring Live Answer...
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Live Gemini rubric calibration updating after each response with recruiter next-probe hints and autonomous panel control.
+                      </p>
+                    </div>
+                  </div>
+
+                  {latestRoomAgentResult && (
+                    <div className="flex items-center gap-2.5">
+                      <div className="text-right">
+                        <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400 block">
+                          Turn Composite / Calibration
+                        </span>
+                        <span className="text-xs font-bold text-slate-900">
+                          {latestRoomAgentResult.turnScores.turnComposite100}/100 &bull;{' '}
+                          {latestRoomAgentResult.roomControl.calibrationConfidencePercent}% Confidence
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${
+                          latestRoomAgentResult.turnScores.barStatus === 'Exceeds Bar'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : latestRoomAgentResult.turnScores.barStatus === 'Below Bar'
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : 'bg-purple-50 text-[#6743ee] border-purple-200'
+                        }`}
+                      >
+                        {latestRoomAgentResult.turnScores.barStatus}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Grid: 4 Live Rubric Meters + Agentic Room Controller + Recruiter Next-Probe Hints */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  {/* Left 6 Cols: 4 Live Rubric Dimension Meters */}
+                  <div className="lg:col-span-6 space-y-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-slate-800 uppercase tracking-wider text-[11px]">
+                        Live Rubric Breakdown ({rubricTurnHistory.length}{' '}
+                        {rubricTurnHistory.length === 1 ? 'Turn' : 'Turns'} Scored)
+                      </span>
+                      {runningRubricAverages && (
+                        <span className="text-[11px] text-slate-500">
+                          Showing latest score &amp; running session avg
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {(
+                        [
+                          {
+                            key: 'technicalDepth',
+                            label: 'Technical Depth',
+                            data: latestRoomAgentResult?.turnScores.technicalDepth,
+                            avg: runningRubricAverages?.technicalDepth,
+                          },
+                          {
+                            key: 'systemDesign',
+                            label: 'System Design',
+                            data: latestRoomAgentResult?.turnScores.systemDesign,
+                            avg: runningRubricAverages?.systemDesign,
+                          },
+                          {
+                            key: 'communication',
+                            label: 'Communication',
+                            data: latestRoomAgentResult?.turnScores.communication,
+                            avg: runningRubricAverages?.communication,
+                          },
+                          {
+                            key: 'clarity',
+                            label: 'Clarity',
+                            data: latestRoomAgentResult?.turnScores.clarity,
+                            avg: runningRubricAverages?.clarity,
+                          },
+                        ] as const
+                      ).map((dim) => {
+                        const scoreVal = dim.data?.score ?? 0;
+                        const pct = Math.min(100, Math.max(0, scoreVal * 10));
+                        const barColor =
+                          scoreVal >= 8
+                            ? 'bg-emerald-500'
+                            : scoreVal >= 6.5
+                              ? 'bg-[#6743ee]'
+                              : scoreVal > 0
+                                ? 'bg-amber-500'
+                                : 'bg-slate-200';
+                        return (
+                          <div
+                            key={dim.key}
+                            className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-800">{dim.label}</span>
+                              <div className="flex items-center gap-1.5 font-mono text-xs">
+                                <span className="font-black text-slate-900">
+                                  {dim.data ? `${dim.data.score.toFixed(1)}/10` : '--'}
+                                </span>
+                                {typeof dim.avg === 'number' && rubricTurnHistory.length > 1 && (
+                                  <span className="text-[10px] text-slate-500">
+                                    (avg {dim.avg.toFixed(1)})
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-500 ${barColor}`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <p className="text-[11px] text-slate-600 leading-snug min-h-[2rem]">
+                              {dim.data?.evidence ||
+                                'Waiting for candidate response to score this dimension.'}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Recruiter Suggested Next-Probe Hints */}
+                    <div className="pt-2 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-bold text-slate-800 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                          <Target className="w-3.5 h-3.5 text-[#6743ee]" />
+                          <span>Suggested Next-Probe Hints (For Human Recruiter)</span>
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          Click to fire live into the room
+                        </span>
+                      </div>
+
+                      {!latestRoomAgentResult || latestRoomAgentResult.nextProbeHints.length === 0 ? (
+                        <div className="p-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/40 text-[11px] text-slate-500">
+                          Tactical next-probe hints tailored to gaps in Technical Depth, System Design, Communication, or Clarity will appear here after the first submitted answer.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {latestRoomAgentResult.nextProbeHints.map((hint) => (
+                            <div
+                              key={hint.id}
+                              className="p-3 rounded-xl border border-purple-200/80 bg-purple-50/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                      hint.priority === 'high'
+                                        ? 'bg-rose-100 text-rose-700'
+                                        : 'bg-amber-100 text-amber-800'
+                                    }`}
+                                  >
+                                    {hint.priority}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 text-[#6743ee] text-[9px] font-bold">
+                                    {hint.targetDimension}
+                                  </span>
+                                  <span className="text-xs font-bold text-slate-900">{hint.title}</span>
+                                </div>
+                                <p className="text-[11px] text-slate-700 leading-snug">
+                                  &ldquo;{hint.hintQuestion}&rdquo;
+                                </p>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleFireRecruiterProbeHint(hint, true)}
+                                  className="px-2.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-[11px] font-bold cursor-pointer flex items-center gap-1 shadow-2xs"
+                                >
+                                  <Zap className="w-3 h-3" />
+                                  <span>Ask Probe</span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Right 6 Cols: Agentic Room Controller + Panelist Handoff + Action Log */}
+                  <div className="lg:col-span-6 space-y-3 flex flex-col justify-between">
+                    <div className="space-y-3">
+                      {/* Controller Decision Card */}
+                      <div className="p-4 rounded-xl border border-slate-200 bg-slate-900 text-white space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                            <Bot className="w-3.5 h-3.5" />
+                            <span>Agentic Room Controller Decision</span>
+                          </span>
+                          <span className="text-[10px] font-mono text-emerald-300">
+                            {latestRoomAgentResult
+                              ? `Action: ${latestRoomAgentResult.roomControl.controllerAction.replace(/_/g, ' ')}`
+                              : 'Monitoring Turn 1'}
+                          </span>
+                        </div>
+
+                        {latestRoomAgentResult ? (
+                          <>
+                            <p className="text-xs font-bold text-white">
+                              {latestRoomAgentResult.roomControl.actionLabel}
+                            </p>
+                            <p className="text-[11px] text-slate-300 leading-snug">
+                              {latestRoomAgentResult.roomControl.actionRationale}
+                            </p>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/10 text-[11px]">
+                              <span className="text-slate-300">
+                                Next Lead:{' '}
+                                <strong className="text-white uppercase">
+                                  {latestRoomAgentResult.roomControl.recommendedPanelistId}
+                                </strong>{' '}
+                                &bull; Mode:{' '}
+                                <strong className="text-white uppercase">
+                                  {latestRoomAgentResult.roomControl.recommendedAnswerMode}
+                                </strong>
+                              </span>
+                              {!isAgentAutopilot && (
+                                <button
+                                  type="button"
+                                  onClick={handleExecuteRecommendedAgentAction}
+                                  className="px-2.5 py-1 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                                >
+                                  Execute Agent Action
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <p className="text-[11px] text-slate-300 leading-snug">
+                            As each answer finishes, the Room Controller Agent evaluates rubric balance, assigns the best panelist, adjusts input mode (Voice / Code Sandbox), and steers probing depth.
+                          </p>
+                        )}
+                      </div>
+
+                      {/* 1-Click Panelist Mic Handoff */}
+                      <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-bold text-slate-800 uppercase tracking-wider">
+                            Active Panelist Mic Handoff
+                          </span>
+                          <span className="text-slate-500">
+                            Lead: <strong className="text-slate-800">{activePanelist.name}</strong>
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          {AI_PANEL_INTERVIEWERS.map((p) => {
+                            const isLead = activePanelist.id === p.id;
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => handleManualPanelistHandoff(p.id)}
+                                className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
+                                  isLead
+                                    ? 'border-[#6743ee] bg-purple-50 text-[#6743ee] shadow-2xs'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                <span className="text-[11px] font-bold block truncate">{p.name}</span>
+                                <span className="text-[9px] text-slate-500 block truncate">
+                                  {p.role.split('&')[0]}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Agentic Room Action Log */}
+                    <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold text-slate-800 uppercase tracking-wider">
+                          Agentic Room Action Log
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          {agentControlLog.length} Events
+                        </span>
+                      </div>
+
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {agentControlLog.map((item) => (
+                          <div
+                            key={item.id}
+                            className="p-2 bg-white border border-slate-200 rounded-lg text-[11px] space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                    item.mode === 'autopilot'
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : 'bg-purple-100 text-[#6743ee]'
+                                  }`}
+                                >
+                                  {item.mode}
+                                </span>
+                                <span>{item.action}</span>
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                {item.timestamp}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-slate-600 leading-snug">{item.rationale}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2432,6 +3609,31 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       ))}
                     </ol>
                   </div>
+
+                  {conclusionSummary.agentDebriefs && conclusionSummary.agentDebriefs.length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      <h5 className="font-bold text-slate-800 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-[#6743ee]" />
+                        <span>AI Panel Committee Votes &amp; Agent Debriefs ({conclusionSummary.agentDebriefs.length} Agents)</span>
+                      </h5>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {conclusionSummary.agentDebriefs.map((ag, idx) => (
+                          <div key={idx} className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between gap-1">
+                              <div>
+                                <span className="font-bold text-slate-900 block">{ag.agentName}</span>
+                                <span className="text-[10px] text-slate-500">{ag.agentTitle}</span>
+                              </div>
+                              <span className="px-2 py-0.5 rounded-full bg-purple-100 text-[#6743ee] font-bold text-[10px] shrink-0">
+                                {ag.vote} &bull; {ag.score}%
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 leading-relaxed">{ag.keyObservation}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2602,68 +3804,194 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* MODAL: SHARE CANDIDATE ACCESS LINK                                  */}
+      {/* MODAL: SHARE REAL CANDIDATE GUEST PORTAL ACCESS LINK                */}
       {/* =================================================================== */}
-      {showInviteModal && activeCandidate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 border border-slate-200">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <Share2 className="w-5 h-5 text-[#6743ee]" />
-                <h3 className="font-bold text-slate-900 text-base">Candidate Online Interview Link</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowInviteModal(false)}
-                className="p-1 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {showInviteModal && activeCandidate && (() => {
+        const displayInvite =
+          activeGeneratedInvite && activeGeneratedInvite.candidateId === activeCandidate.candidate_id
+            ? activeGeneratedInvite
+            : guestInvites.find(
+                (g) => g.candidateId === activeCandidate.candidate_id && g.status === 'active'
+              ) || null;
 
-            <p className="text-xs text-slate-600">
-              Send this secure online portal link to <strong>{activeCandidate.name}</strong>. The link grants
-              one-time 48-hour access to complete the AI video &amp; voice assessment asynchronously or synchronously.
-            </p>
-
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-              <span className="text-[10px] font-bold uppercase text-slate-400 block">Personalized Room URL</span>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={`https://recruit.company.com/interview/live/${activeCandidate.candidate_id}?token=eval_live_${activeCandidate.candidate_id.toLowerCase()}`}
-                  className="w-full text-xs bg-white border border-slate-300 rounded-lg px-3 py-2 font-mono text-slate-800"
-                />
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-5 border border-slate-200 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div className="flex items-center gap-2">
+                  <Lock className="w-5 h-5 text-[#6743ee]" />
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-base">
+                      Real Candidate Guest Interview Portal Link
+                    </h3>
+                    <span className="text-[11px] text-slate-500">
+                      Powered by Guest Architect, Conductor &amp; PostgreSQL Evaluator Agents
+                    </span>
+                  </div>
+                </div>
                 <button
                   type="button"
-                  onClick={handleCopyInviteLink}
-                  className="px-3 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                  onClick={() => setShowInviteModal(false)}
+                  className="p-1 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
                 >
-                  {linkCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{linkCopied ? 'Copied' : 'Copy'}</span>
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Generate a live, locked-down assessment route for{' '}
+                <strong>{activeCandidate.name}</strong>. Opening this URL launches a dedicated
+                candidate-only interview room (zero recruiter controls) and sends submitted
+                answers, AI notes, and integrity telemetry straight into your PostgreSQL dashboard.
+              </p>
+
+              {guestLinkError && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                  {guestLinkError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-purple-50/50 border border-purple-200/80 rounded-xl text-xs">
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    {activeCandidate.name} &bull; {brief?.job_title || activeCandidate.role}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Round: <strong className="uppercase">{roundType}</strong> &bull;{' '}
+                    {idToken
+                      ? 'PostgreSQL Auto-Sync Enabled'
+                      : 'Session Sync Enabled (Sign in for permanent DB sync)'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isGeneratingGuestLink}
+                  onClick={() => void handleGenerateGuestInviteLink()}
+                  className="px-3.5 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs disabled:opacity-60 cursor-pointer"
+                >
+                  <Sparkles className={`w-3.5 h-3.5 ${isGeneratingGuestLink ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isGeneratingGuestLink
+                      ? 'Agent Building Packet...'
+                      : displayInvite
+                        ? 'Regenerate New Link'
+                        : 'Generate Live Guest Link'}
+                  </span>
+                </button>
+              </div>
+
+              {displayInvite && (
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase text-slate-500">
+                      Live Working Guest Portal URL (48h One-Time Access)
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold uppercase">
+                      {displayInvite.status}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={displayInvite.portalUrl}
+                      className="w-full text-xs bg-white border border-slate-300 rounded-lg px-3 py-2 font-mono text-slate-800"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopyInviteLink}
+                      className="px-3 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      {linkCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{linkCopied ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+
+                  {activeInviteBrief && (
+                    <p className="text-[11px] text-slate-600 bg-white border border-slate-200 rounded-lg p-2.5 italic">
+                      <strong>Agent Opening Brief:</strong> &ldquo;{activeInviteBrief}&rdquo;
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <a
+                      href={displayInvite.portalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Locked Candidate Portal (New Tab)</span>
+                    </a>
+                    <span className="text-[10px] text-slate-500">
+                      Expires {new Date(displayInvite.expiresAt).toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {guestInvites.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-slate-800">Recent Guest Portal Links</span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshGuestInvites()}
+                      className="text-[11px] font-bold text-[#6743ee] hover:underline cursor-pointer"
+                    >
+                      Refresh Status
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {guestInvites.slice(0, 6).map((inv) => (
+                      <div
+                        key={inv.token}
+                        className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-slate-900 block truncate">
+                            {inv.candidateName} ({inv.roundType})
+                          </span>
+                          <span className="text-[10px] text-slate-500 font-mono truncate block">
+                            {inv.portalUrl}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {inv.status === 'completed' ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                              {inv.recommendedOutcome} ({inv.compositeScore}%) &bull; Trust {inv.integrityTrustIndex}%
+                            </span>
+                          ) : (
+                            <a
+                              href={inv.portalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-1 rounded bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100"
+                            >
+                              Open
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowInviteModal(false)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  Close
                 </button>
               </div>
             </div>
-
-            <div className="text-[11px] text-slate-500 space-y-1">
-              <p>&bull; Target Role: <strong>{brief?.job_title || activeCandidate.role}</strong></p>
-              <p>&bull; Link Expiration: <strong>48 hours from dispatch</strong></p>
-              <p>&bull; Mode: <strong>Supports Async Candidate Portal and Live Recruiter Room</strong></p>
-            </div>
-
-            <div className="flex justify-end pt-2">
-              <button
-                type="button"
-                onClick={() => setShowInviteModal(false)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
-              >
-                Close
-              </button>
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* =================================================================== */}
       {/* MODAL: ZOOM & ONLINE INTERVIEW SCHEDULER                            */}

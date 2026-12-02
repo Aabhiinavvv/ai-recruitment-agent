@@ -1,9 +1,11 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { requireAuth } from './src/middleware/auth.ts';
 import type { AuthRequest } from './src/middleware/auth.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import { getOrCreateUser } from './src/db/users.ts';
 import {
   insertAuditEvent,
@@ -14,8 +16,31 @@ import {
   upsertOutreachDrafts,
   upsertScheduledInterview,
 } from './src/db/records.ts';
+import {
+  completeGuestInviteSubmission,
+  createGuestInviteRecord,
+  getGuestInviteByToken,
+  listFallbackInvitesByTokens,
+  listGuestInvitesByUser,
+  type GuestInviteRecord,
+} from './src/db/guestInvites.ts';
 import { analyzeResumeWithGemini } from './src/services/geminiResumeAnalyzer.ts';
 import { summarizeInterviewWithGemini } from './src/services/geminiInterviewSummarizer.ts';
+import { generateAdaptiveProbeWithGemini } from './src/services/geminiAdaptiveProber.ts';
+import { runRoomControllerAndRubricAgent } from './src/services/geminiRubricAgent.ts';
+import {
+  evaluateGuestSubmissionWithGemini,
+  generateGuestPortalSession,
+  runGuestConductorProbe,
+} from './src/services/geminiGuestPortalAgent.ts';
+import { runFullPipelineAutopilotOrchestrator } from './src/services/geminiPipelineOrchestrator.ts';
+import type {
+  GuestAnswerRecord,
+  GuestIntegrityEvent,
+  GuestInviteSummary,
+  GuestPortalSubmissionPayload,
+  InterviewRoundFeedback,
+} from './src/types/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,6 +55,60 @@ async function resolveDbUserId(req: AuthRequest): Promise<number> {
     typeof req.user.name === 'string' ? req.user.name : null
   );
   return dbUser.id;
+}
+
+function isValidGuestToken(token: unknown): token is string {
+  return typeof token === 'string' && /^[A-Za-z0-9_-]{16,80}$/.test(token);
+}
+
+function toGuestInviteSummary(row: GuestInviteRecord): GuestInviteSummary {
+  const isExpired = row.status === 'active' && new Date() > new Date(row.expiresAt);
+  const status: GuestInviteSummary['status'] =
+    row.status === 'completed' ? 'completed' : isExpired ? 'expired' : 'active';
+  return {
+    token: row.token,
+    candidateId: row.candidateId,
+    candidateName: row.candidateName,
+    companyName: row.companyName,
+    jobTitle: row.jobTitle,
+    roundType: row.roundType,
+    status,
+    portalUrl: `/interview/guest/${row.token}`,
+    expiresAt: new Date(row.expiresAt).toISOString(),
+    submittedAt: row.submittedAt ? new Date(row.submittedAt).toISOString() : null,
+    createdAt: new Date(row.createdAt).toISOString(),
+    compositeScore:
+      row.submissionPayload?.feedbackReport?.conclusion?.compositeScore ??
+      row.submissionPayload?.feedbackReport?.evaluationReport?.compositeScore ??
+      null,
+    recommendedOutcome:
+      row.submissionPayload?.feedbackReport?.conclusion?.recommendedOutcome ??
+      row.submissionPayload?.feedbackReport?.overallRecommendation ??
+      null,
+    integrityTrustIndex: row.submissionPayload?.integrity?.trustIndex ?? null,
+  };
+}
+
+function sendGeminiErrorResponse(
+  res: express.Response,
+  routeLabel: string,
+  error: unknown,
+  fallbackMessage: string
+) {
+  const message = error instanceof Error ? error.message : fallbackMessage;
+  const isConfigOrKeyIssue =
+    message.includes('not configured') ||
+    message.includes('invalid or not set') ||
+    message.includes('GEMINI_API_KEY');
+  const isQuotaIssue = message.includes('429') || message.includes('RESOURCE_EXHAUSTED');
+  const status = isConfigOrKeyIssue ? 503 : isQuotaIssue ? 429 : 500;
+
+  if (status === 503) {
+    console.warn(`${routeLabel} unavailable (${status}): ${message}`);
+  } else {
+    console.error(`${routeLabel} failed:`, error);
+  }
+  res.status(status).json({ error: message });
 }
 
 async function startServer() {
@@ -192,18 +271,12 @@ async function startServer() {
 
       res.json({ insights });
     } catch (error: unknown) {
-      console.error('POST /api/ai/resume-insights failed:', error);
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Failed to generate AI resume insights.';
-      const status =
-        message.includes('not configured')
-          ? 503
-          : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
-            ? 429
-            : 500;
-      res.status(status).json({ error: message });
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/resume-insights',
+        error,
+        'Failed to generate AI resume insights.'
+      );
     }
   });
 
@@ -245,18 +318,174 @@ async function startServer() {
 
       res.json(result);
     } catch (error: unknown) {
-      console.error('POST /api/ai/interview-conclusion failed:', error);
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Failed to generate AI interview notes and conclusion.';
-      const status =
-        message.includes('not configured')
-          ? 503
-          : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
-            ? 429
-            : 500;
-      res.status(status).json({ error: message });
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/interview-conclusion',
+        error,
+        'Failed to generate AI interview notes and conclusion.'
+      );
+    }
+  });
+
+  app.post('/api/ai/adaptive-probe', async (req, res) => {
+    try {
+      const {
+        candidateName,
+        targetRole,
+        roundType,
+        panelistName,
+        panelistFocusArea,
+        mode,
+        currentQuestion,
+        currentCategory,
+        candidateAnswer,
+        resumeExcerpt,
+        resumeSummary,
+        candidateSkills,
+        missingSkills,
+        previousTurns,
+        nextPresetQuestion,
+      } = req.body || {};
+
+      if (typeof currentQuestion !== 'string' || !currentQuestion.trim()) {
+        res.status(400).json({ error: 'Current interview question is required for adaptive probing.' });
+        return;
+      }
+
+      const probeMode = mode === 'live_interject' ? 'live_interject' : 'submit_answer';
+      if (
+        probeMode === 'submit_answer' &&
+        (typeof candidateAnswer !== 'string' || !candidateAnswer.trim())
+      ) {
+        res.status(400).json({ error: 'Candidate answer text is required for post-answer analysis.' });
+        return;
+      }
+
+      const result = await generateAdaptiveProbeWithGemini({
+        candidateName: typeof candidateName === 'string' ? candidateName : 'Candidate',
+        targetRole: typeof targetRole === 'string' ? targetRole : 'Software Engineer',
+        roundType: typeof roundType === 'string' ? roundType : 'technical',
+        panelistName: typeof panelistName === 'string' ? panelistName : 'AI Panelist',
+        panelistFocusArea:
+          typeof panelistFocusArea === 'string' ? panelistFocusArea : undefined,
+        mode: probeMode,
+        currentQuestion,
+        currentCategory: typeof currentCategory === 'string' ? currentCategory : 'Technical',
+        candidateAnswer: typeof candidateAnswer === 'string' ? candidateAnswer : '',
+        resumeExcerpt: typeof resumeExcerpt === 'string' ? resumeExcerpt : undefined,
+        resumeSummary: typeof resumeSummary === 'string' ? resumeSummary : undefined,
+        candidateSkills: Array.isArray(candidateSkills) ? candidateSkills : undefined,
+        missingSkills: Array.isArray(missingSkills) ? missingSkills : undefined,
+        previousTurns: Array.isArray(previousTurns) ? previousTurns : undefined,
+        nextPresetQuestion:
+          typeof nextPresetQuestion === 'string' ? nextPresetQuestion : undefined,
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/adaptive-probe',
+        error,
+        'Failed to generate adaptive follow-up probe.'
+      );
+    }
+  });
+
+  app.post('/api/ai/room-agent-score', async (req, res) => {
+    try {
+      const {
+        candidateName,
+        targetRole,
+        roundType,
+        currentQuestion,
+        currentCategory,
+        candidateAnswer,
+        turnNumber,
+        totalQuestions,
+        integrityTrustScore,
+        missingSkills,
+        previousScores,
+      } = req.body || {};
+
+      if (typeof candidateAnswer !== 'string' || !candidateAnswer.trim()) {
+        res.status(400).json({ error: 'Candidate answer text is required for live rubric scoring.' });
+        return;
+      }
+      if (typeof currentQuestion !== 'string' || !currentQuestion.trim()) {
+        res.status(400).json({ error: 'Current interview question is required.' });
+        return;
+      }
+
+      const result = await runRoomControllerAndRubricAgent({
+        candidateName: typeof candidateName === 'string' ? candidateName : 'Candidate',
+        targetRole: typeof targetRole === 'string' ? targetRole : 'Software Engineer',
+        roundType: typeof roundType === 'string' ? roundType : 'technical',
+        currentQuestion,
+        currentCategory: typeof currentCategory === 'string' ? currentCategory : 'Technical',
+        candidateAnswer,
+        turnNumber: typeof turnNumber === 'number' ? turnNumber : 1,
+        totalQuestions: typeof totalQuestions === 'number' ? totalQuestions : 4,
+        integrityTrustScore:
+          typeof integrityTrustScore === 'number' ? integrityTrustScore : undefined,
+        missingSkills: Array.isArray(missingSkills) ? missingSkills : undefined,
+        previousScores: Array.isArray(previousScores) ? previousScores : undefined,
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/room-agent-score',
+        error,
+        'Failed to score answer and run room controller agent.'
+      );
+    }
+  });
+
+  app.post('/api/ai/autopilot-orchestrator', async (req, res) => {
+    try {
+      const {
+        companyName,
+        jobTitle,
+        requirements,
+        jdApproved,
+        cutoffScore,
+        autoIssueGuestLinks,
+        autoDraftOutreach,
+        candidates,
+        scheduledCount,
+        overdueFollowUpCount,
+      } = req.body || {};
+
+      if (!Array.isArray(candidates) || candidates.length === 0) {
+        res.status(400).json({
+          error: 'At least one candidate is required to run the Multi-Agent Pipeline Orchestrator.',
+        });
+        return;
+      }
+
+      const result = await runFullPipelineAutopilotOrchestrator({
+        companyName: typeof companyName === 'string' && companyName.trim() ? companyName.trim().slice(0, 120) : 'Anthropic Tech',
+        jobTitle: typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim().slice(0, 120) : 'Software Engineer',
+        requirements: typeof requirements === 'string' ? requirements : '',
+        jdApproved: Boolean(jdApproved),
+        cutoffScore: typeof cutoffScore === 'number' && Number.isFinite(cutoffScore) ? Math.max(40, Math.min(95, cutoffScore)) : 75,
+        autoIssueGuestLinks: Boolean(autoIssueGuestLinks),
+        autoDraftOutreach: Boolean(autoDraftOutreach),
+        candidates,
+        scheduledCount: typeof scheduledCount === 'number' ? scheduledCount : 0,
+        overdueFollowUpCount: typeof overdueFollowUpCount === 'number' ? overdueFollowUpCount : 0,
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/autopilot-orchestrator',
+        error,
+        'Failed to run Multi-Agent Pipeline Orchestrator.'
+      );
     }
   });
 
@@ -351,6 +580,504 @@ async function startServer() {
     } catch (error) {
       console.error('POST /api/gmail/send failed:', error);
       res.status(500).json({ error: 'Failed to send email via Gmail.' });
+    }
+  });
+
+  // ============================================================================
+  // REAL CANDIDATE INTERVIEW PORTAL LINKS & MULTI-AGENT GUEST WORKFLOW
+  // ============================================================================
+  app.post('/api/guest-invites', async (req, res) => {
+    try {
+      let resolvedUserId: number | null = null;
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const bearerToken = authHeader.slice('Bearer '.length).trim();
+        if (bearerToken) {
+          try {
+            const decoded = await adminAuth.verifyIdToken(bearerToken);
+            const dbUser = await getOrCreateUser(
+              decoded.uid,
+              decoded.email || '',
+              typeof decoded.name === 'string' ? decoded.name : null
+            );
+            resolvedUserId = dbUser.id;
+          } catch (authErr) {
+            console.error('Invalid Firebase token on POST /api/guest-invites:', authErr);
+            res.status(401).json({ error: 'Unauthorized: Invalid session token' });
+            return;
+          }
+        }
+      }
+
+      const {
+        candidateId,
+        candidateName,
+        candidateEmail,
+        companyName,
+        targetRole,
+        roundType,
+        resumeSummary,
+        candidateSkills,
+        missingSkills,
+      } = req.body || {};
+
+      if (typeof candidateId !== 'string' || !candidateId.trim()) {
+        res.status(400).json({ error: 'Candidate ID is required to generate an interview portal link.' });
+        return;
+      }
+      if (typeof candidateName !== 'string' || !candidateName.trim()) {
+        res.status(400).json({ error: 'Candidate name is required.' });
+        return;
+      }
+
+      const safeCompany = typeof companyName === 'string' && companyName.trim() ? companyName.trim().slice(0, 120) : 'Hiring Team';
+      const safeRole = typeof targetRole === 'string' && targetRole.trim() ? targetRole.trim().slice(0, 120) : 'Software Engineer';
+      const safeRound = typeof roundType === 'string' && roundType.trim() ? roundType.trim().slice(0, 40) : 'technical';
+
+      const sessionPacket = await generateGuestPortalSession({
+        candidateName: candidateName.trim().slice(0, 120),
+        targetRole: safeRole,
+        companyName: safeCompany,
+        roundType: safeRound,
+        resumeSummary: typeof resumeSummary === 'string' ? resumeSummary : undefined,
+        candidateSkills: Array.isArray(candidateSkills) ? candidateSkills.map(String).slice(0, 12) : undefined,
+        missingSkills: Array.isArray(missingSkills) ? missingSkills.map(String).slice(0, 8) : undefined,
+      });
+
+      const token = crypto.randomBytes(24).toString('base64url');
+      const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
+
+      const savedInvite = await createGuestInviteRecord({
+        token,
+        userId: resolvedUserId,
+        candidateId: candidateId.trim().slice(0, 64),
+        candidateName: candidateName.trim().slice(0, 120),
+        candidateEmail: typeof candidateEmail === 'string' ? candidateEmail.trim().slice(0, 180) : '',
+        companyName: safeCompany,
+        jobTitle: safeRole,
+        roundType: safeRound,
+        agentOpeningBrief: sessionPacket.agentOpeningBrief,
+        questions: sessionPacket.questions,
+        expiresAt,
+      });
+
+      res.json({
+        invite: toGuestInviteSummary(savedInvite),
+        agentOpeningBrief: savedInvite.agentOpeningBrief,
+      });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/guest-invites',
+        error,
+        'Failed to create candidate portal invite.'
+      );
+    }
+  });
+
+  app.get('/api/guest-invites', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const userId = await resolveDbUserId(req);
+      const rows = await listGuestInvitesByUser(userId);
+      res.json({ invites: rows.map(toGuestInviteSummary) });
+    } catch (error) {
+      console.error('GET /api/guest-invites failed:', error);
+      res.status(500).json({ error: 'Failed to load guest interview invites.' });
+    }
+  });
+
+  app.post('/api/guest-invites/preview-status', async (req, res) => {
+    try {
+      const { tokens } = req.body || {};
+      const validTokens = Array.isArray(tokens) ? tokens.filter(isValidGuestToken) : [];
+      const rows = await listFallbackInvitesByTokens(validTokens);
+      res.json({ invites: rows.map(toGuestInviteSummary) });
+    } catch (error) {
+      console.error('POST /api/guest-invites/preview-status failed:', error);
+      res.status(500).json({ error: 'Failed to check invite status.' });
+    }
+  });
+
+  app.get('/api/guest-invites/:token/feedback', async (req, res) => {
+    try {
+      const { token } = req.params;
+      if (!isValidGuestToken(token)) {
+        res.status(400).json({ error: 'Invalid invite token format.' });
+        return;
+      }
+
+      const invite = await getGuestInviteByToken(token);
+      if (!invite) {
+        res.status(404).json({ error: 'Interview invite not found.' });
+        return;
+      }
+
+      // Enforce recruiter ownership whenever the invite belongs to an authenticated recruiter workspace
+      if (invite.userId !== null) {
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+          res.status(401).json({ error: 'Unauthorized: Sign in required to read synced candidate evaluation.' });
+          return;
+        }
+        try {
+          const decoded = await adminAuth.verifyIdToken(authHeader.slice('Bearer '.length).trim());
+          const dbUser = await getOrCreateUser(
+            decoded.uid,
+            decoded.email || '',
+            typeof decoded.name === 'string' ? decoded.name : null
+          );
+          if (dbUser.id !== invite.userId) {
+            res.status(403).json({ error: 'Forbidden: You do not own this candidate invite.' });
+            return;
+          }
+        } catch {
+          res.status(401).json({ error: 'Unauthorized: Invalid session token.' });
+          return;
+        }
+      }
+
+      if (invite.status !== 'completed' || !invite.submissionPayload) {
+        res.status(409).json({ error: 'Candidate has not completed this assessment yet.' });
+        return;
+      }
+
+      res.json({
+        candidateId: invite.candidateId,
+        candidateName: invite.candidateName,
+        feedbackReport: invite.submissionPayload.feedbackReport,
+        submission: invite.submissionPayload,
+      });
+    } catch (error) {
+      console.error('GET /api/guest-invites/:token/feedback failed:', error);
+      res.status(500).json({ error: 'Failed to retrieve completed guest assessment.' });
+    }
+  });
+
+  app.get('/api/guest-portal/:token', async (req, res) => {
+    try {
+      const { token } = req.params;
+      if (!isValidGuestToken(token)) {
+        res.status(400).json({ error: 'Invalid interview portal link.' });
+        return;
+      }
+
+      const invite = await getGuestInviteByToken(token);
+      if (!invite) {
+        res.status(404).json({ error: 'Interview portal link not found or revoked.' });
+        return;
+      }
+
+      const candidateFirstName = invite.candidateName.split(' ')[0] || 'Candidate';
+
+      if (invite.status === 'completed') {
+        res.json({
+          status: 'completed',
+          companyName: invite.companyName,
+          jobTitle: invite.jobTitle,
+          candidateFirstName,
+          roundType: invite.roundType,
+          submittedAt: invite.submittedAt ? new Date(invite.submittedAt).toISOString() : undefined,
+        });
+        return;
+      }
+
+      if (new Date() > new Date(invite.expiresAt)) {
+        res.status(410).json({
+          status: 'expired',
+          error: 'This 48-hour candidate interview portal link has expired.',
+        });
+        return;
+      }
+
+      res.json({
+        status: 'active',
+        companyName: invite.companyName,
+        jobTitle: invite.jobTitle,
+        candidateFirstName,
+        roundType: invite.roundType,
+        agentOpeningBrief: invite.agentOpeningBrief,
+        questions: invite.questions,
+        expiresAt: new Date(invite.expiresAt).toISOString(),
+      });
+    } catch (error) {
+      console.error('GET /api/guest-portal/:token failed:', error);
+      res.status(500).json({ error: 'Failed to load candidate interview portal.' });
+    }
+  });
+
+  app.post('/api/guest-portal/:token/probe', async (req, res) => {
+    try {
+      const { token } = req.params;
+      if (!isValidGuestToken(token)) {
+        res.status(400).json({ error: 'Invalid interview portal token.' });
+        return;
+      }
+
+      const invite = await getGuestInviteByToken(token);
+      if (!invite) {
+        res.status(404).json({ error: 'Interview invite not found.' });
+        return;
+      }
+      if (invite.status !== 'active') {
+        res.status(409).json({ error: 'This assessment has already been submitted and locked.' });
+        return;
+      }
+      if (new Date() > new Date(invite.expiresAt)) {
+        res.status(410).json({ error: 'This interview portal link has expired.' });
+        return;
+      }
+
+      const { questionId, candidateAnswer } = req.body || {};
+      if (typeof questionId !== 'string' || typeof candidateAnswer !== 'string' || !candidateAnswer.trim()) {
+        res.status(400).json({ error: 'Question ID and candidate answer are required.' });
+        return;
+      }
+
+      const questionObj = invite.questions.find((q) => q.id === questionId);
+      if (!questionObj) {
+        res.status(400).json({ error: 'Question does not belong to this assessment session.' });
+        return;
+      }
+
+      const probeResult = await runGuestConductorProbe({
+        candidateName: invite.candidateName,
+        targetRole: invite.jobTitle,
+        questionCategory: questionObj.category,
+        questionText: questionObj.question,
+        candidateAnswer,
+      });
+
+      res.json(probeResult);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/guest-portal/:token/probe',
+        error,
+        'Conductor agent error.'
+      );
+    }
+  });
+
+  app.post('/api/guest-portal/:token/submit', async (req, res) => {
+    try {
+      const { token } = req.params;
+      if (!isValidGuestToken(token)) {
+        res.status(400).json({ error: 'Invalid interview portal token.' });
+        return;
+      }
+
+      const invite = await getGuestInviteByToken(token);
+      if (!invite) {
+        res.status(404).json({ error: 'Interview invite not found.' });
+        return;
+      }
+      if (invite.status === 'completed') {
+        res.status(409).json({ error: 'This interview assessment has already been submitted.' });
+        return;
+      }
+      if (new Date() > new Date(invite.expiresAt)) {
+        res.status(410).json({ error: 'This interview portal link has expired.' });
+        return;
+      }
+
+      const { durationSeconds, answers, integrity } = req.body || {};
+      if (!Array.isArray(answers) || answers.length === 0) {
+        res.status(400).json({ error: 'At least one interview response is required to submit.' });
+        return;
+      }
+
+      const sanitizedAnswers: GuestAnswerRecord[] = answers.slice(0, 8).map((a: any, idx: number) => ({
+        questionId: typeof a?.questionId === 'string' ? a.questionId : `gq-${idx + 1}`,
+        category: typeof a?.category === 'string' ? a.category.slice(0, 80) : 'Assessment',
+        question: typeof a?.question === 'string' ? a.question.slice(0, 600) : '',
+        answerText: typeof a?.answerText === 'string' ? a.answerText.slice(0, 6000) : '',
+        answerMode: a?.answerMode === 'code' || a?.answerMode === 'voice' ? a.answerMode : 'text',
+        followUpQuestion: typeof a?.followUpQuestion === 'string' ? a.followUpQuestion.slice(0, 500) : undefined,
+        followUpAnswer: typeof a?.followUpAnswer === 'string' ? a.followUpAnswer.slice(0, 4000) : undefined,
+        durationSec: Math.max(1, Math.min(3600, Math.round(Number(a?.durationSec) || 60))),
+      }));
+
+      const tabSwitches = Math.max(0, Math.min(100, Math.round(Number(integrity?.tabSwitches) || 0)));
+      const pasteCount = Math.max(0, Math.min(100, Math.round(Number(integrity?.pasteCount) || 0)));
+      const cameraVerified = Boolean(integrity?.cameraVerified);
+      const rawEvents: GuestIntegrityEvent[] = Array.isArray(integrity?.events)
+        ? integrity.events.slice(0, 40).map((e: any, idx: number) => ({
+            id: typeof e?.id === 'string' ? e.id.slice(0, 50) : `evt-${idx}`,
+            timestamp: typeof e?.timestamp === 'string' ? e.timestamp.slice(0, 32) : '',
+            type:
+              e?.type === 'tab_switch' ||
+              e?.type === 'paste_detected' ||
+              e?.type === 'camera_lost' ||
+              e?.type === 'focus_restored'
+                ? e.type
+                : 'tab_switch',
+            details: typeof e?.details === 'string' ? e.details.slice(0, 240) : '',
+          }))
+        : [];
+
+      const trustIndex = Math.max(
+        25,
+        Math.min(100, 100 - tabSwitches * 8 - pasteCount * 12 - (cameraVerified ? 0 : 5))
+      );
+      const integrityStatus =
+        trustIndex >= 85 ? 'Verified Optimal' : trustIndex >= 70 ? 'Moderate Variance' : 'Requires Review';
+
+      const normalizedIntegrity = {
+        trustIndex,
+        status: integrityStatus,
+        tabSwitches,
+        pasteCount,
+        cameraVerified,
+        events: rawEvents,
+      };
+
+      const safeDurationSec = Math.max(10, Math.min(7200, Math.round(Number(durationSeconds) || 60)));
+
+      const aiEval = await evaluateGuestSubmissionWithGemini({
+        candidateName: invite.candidateName,
+        targetRole: invite.jobTitle,
+        companyName: invite.companyName,
+        roundType: invite.roundType,
+        durationSeconds: safeDurationSec,
+        answers: sanitizedAnswers,
+        integrity: normalizedIntegrity,
+      });
+
+      const submittedAtIso = new Date().toISOString();
+      const roundLabel =
+        invite.roundType === 'coding'
+          ? 'coding'
+          : invite.roundType === 'system_design'
+            ? 'system_design'
+            : invite.roundType === 'behavioral'
+              ? 'behavioral'
+              : 'technical';
+
+      const feedbackReport: InterviewRoundFeedback = {
+        id: `fb-guest-${invite.token.slice(0, 10)}-${Date.now()}`,
+        candidateId: invite.candidateId,
+        candidateName: invite.candidateName,
+        interviewerName: 'Guest Portal Agent Panel',
+        interviewerRole: 'Locked Candidate Portal + Integrity Proctor',
+        roundName: `Guest Portal AI (${invite.roundType})`,
+        roundType: roundLabel,
+        interviewDate: submittedAtIso.slice(0, 10),
+        durationMinutes: Math.max(1, Math.round(safeDurationSec / 60)),
+        rawNotes: [
+          `[Guest Portal Auto-Submitted | Trust Index: ${trustIndex}% (${integrityStatus}) | Tab Switches: ${tabSwitches} | Pastes: ${pasteCount}]`,
+          aiEval.integrityAuditSummary,
+          aiEval.conclusion.formattedNotesMarkdown,
+        ].join('\n\n'),
+        ratings: aiEval.ratings,
+        overallRecommendation: aiEval.conclusion.recommendedOutcome,
+        auto_notes: aiEval.autoNotes,
+        conclusion: aiEval.conclusion,
+        evaluationReport: {
+          executiveSummary: aiEval.conclusion.finalConclusion,
+          calibratedLevel: aiEval.conclusion.calibratedLevel,
+          hiringVerdict: aiEval.conclusion.recommendedOutcome,
+          compositeScore: aiEval.conclusion.compositeScore,
+          confidenceScorePercent: Math.max(70, Math.min(96, trustIndex)),
+          coreStrengths: aiEval.conclusion.keyStrengths.map((s) => ({
+            title: s.slice(0, 60),
+            evidence: s,
+            signalStrength: 'Strong',
+          })),
+          riskFactorsOrGaps: [
+            ...aiEval.conclusion.areasToProbeOrRisks.map((r) => ({
+              concern: r.slice(0, 60),
+              context: r,
+              severity: 'Medium' as const,
+              mitigation: 'Verify during live panel follow-up.',
+            })),
+            ...(tabSwitches > 0 || pasteCount > 0
+              ? [
+                  {
+                    concern: 'Environmental Integrity Flags',
+                    context: aiEval.integrityAuditSummary,
+                    severity: trustIndex < 70 ? ('High' as const) : ('Low' as const),
+                    mitigation: 'Review timestamped integrity audit log in submission.',
+                  },
+                ]
+              : []),
+          ],
+          competencyEvaluations: [
+            {
+              competency: 'Technical Depth',
+              score: aiEval.ratings.technicalDepth,
+              benchmark: 'Bar: 7.5+',
+              verdict: aiEval.ratings.technicalDepth >= 8 ? 'Exceeds Bar' : aiEval.ratings.technicalDepth >= 6.5 ? 'Meets Bar' : 'Below Bar',
+              observations: aiEval.turnEvaluations[0]?.feedback || 'Assessed across submitted responses.',
+            },
+            {
+              competency: 'System Architecture',
+              score: aiEval.ratings.systemArchitecture,
+              benchmark: 'Bar: 7.5+',
+              verdict: aiEval.ratings.systemArchitecture >= 8 ? 'Exceeds Bar' : aiEval.ratings.systemArchitecture >= 6.5 ? 'Meets Bar' : 'Below Bar',
+              observations: 'Evaluated architectural trade-offs and edge-case depth.',
+            },
+            {
+              competency: 'Communication & Clarity',
+              score: aiEval.ratings.communicationClarity,
+              benchmark: 'Bar: 7.0+',
+              verdict: aiEval.ratings.communicationClarity >= 8 ? 'Exceeds Bar' : aiEval.ratings.communicationClarity >= 6.5 ? 'Meets Bar' : 'Below Bar',
+              observations: 'Evaluated structure and articulation clarity.',
+            },
+          ],
+          questionDeepDives: sanitizedAnswers.map((ans, idx) => ({
+            topic: ans.category,
+            candidateResponseSummary: ans.answerText.slice(0, 260),
+            technicalTradeoffsNoted: aiEval.turnEvaluations[idx]?.feedback || '',
+            verdict: `${aiEval.turnEvaluations[idx]?.scoreOutOf10 ?? 7}/10`,
+          })),
+          onboardingFocusAreas: aiEval.conclusion.recommendedNextSteps,
+          recommendedNextSteps: aiEval.conclusion.recommendedNextSteps.join(' '),
+          generatedAt: submittedAtIso,
+          engineVersion: aiEval.conclusion.engine,
+        },
+        createdAt: submittedAtIso,
+        updatedAt: submittedAtIso,
+      };
+
+      const submissionPayload: GuestPortalSubmissionPayload = {
+        submittedAt: submittedAtIso,
+        durationSeconds: safeDurationSec,
+        answers: sanitizedAnswers,
+        integrity: normalizedIntegrity,
+        feedbackReport,
+      };
+
+      const auditEvent = {
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        actor: 'Guest Portal Agent',
+        action: `Candidate submitted locked guest interview (${aiEval.conclusion.recommendedOutcome}, ${aiEval.conclusion.compositeScore}/100, Trust: ${trustIndex}%)`,
+        subject: `${invite.candidateName} (${invite.candidateId})`,
+      };
+
+      await completeGuestInviteSubmission({
+        token,
+        submissionPayload,
+        candidateFeedback: feedbackReport,
+        auditEvent,
+      });
+
+      const receiptCode = `GUEST-${invite.candidateId}-${token.slice(0, 6).toUpperCase()}`;
+      res.json({
+        ok: true,
+        receiptCode,
+        submittedAt: submittedAtIso,
+      });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/guest-portal/:token/submit',
+        error,
+        'Failed to evaluate and submit guest interview.'
+      );
     }
   });
 

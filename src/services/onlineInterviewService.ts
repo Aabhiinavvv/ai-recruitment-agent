@@ -22,6 +22,8 @@ export interface OnlineInterviewQuestion {
   starterCode?: string;
   codeLanguage?: string;
   testCases?: Array<{ input: string; expected: string; description: string }>;
+  isAdaptiveAI?: boolean;
+  adaptiveRationale?: string;
 }
 
 export interface CandidateAnswerEvaluation {

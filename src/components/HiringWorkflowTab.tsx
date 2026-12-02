@@ -9,6 +9,7 @@ import {
   EmailDraftType,
   ScheduledInterview,
   InterviewRoundFeedback,
+  GuestInviteSummary,
 } from '../types';
 import { ROLE_REQUIREMENTS } from '../data/roles';
 import { SAMPLE_RESUME_PRESETS, SampleResumePreset } from '../data/sampleResumes';
@@ -20,6 +21,23 @@ import { extractTextFromResumeFile } from '../services/resumeFileReader';
 import { generateResumeAIInsights } from '../services/resumeInsightsApi';
 import { buildLocalResumeInsights } from '../services/localResumeInsights';
 import { computeResumeATSScore, getAtsBadgeColors, getCandidateATSScore } from '../services/atsScoringEngine';
+import { useAuth } from '../contexts/AuthContext';
+import { createGuestInviteApi } from '../services/guestPortalApi';
+import {
+  GmailAuthError,
+  isValidEmailAddress,
+  sendCandidateEmailViaGmail,
+} from '../services/gmailService';
+import {
+  AutopilotPolicy,
+  DEFAULT_AUTOPILOT_POLICY,
+  PipelineAutopilotResult,
+  runPipelineAutopilotOrchestrator,
+} from '../services/autopilotOrchestratorApi';
+import {
+  AutonomousCommandCenter,
+  ExecutedDirectiveLogItem,
+} from './AutonomousCommandCenter';
 import { CandidateResumeInsightsPanel } from './CandidateResumeInsightsPanel';
 import { CandidateATSScorePanel } from './CandidateATSScorePanel';
 import { TeamSkillsGapAnalysis } from './TeamSkillsGapAnalysis';
@@ -93,6 +111,13 @@ interface HiringWorkflowTabProps {
   scheduledInterviews?: ScheduledInterview[];
   onConfirmScheduledInterview?: (scheduled: ScheduledInterview) => void;
   onLaunchOnlineInterview?: (interview: ScheduledInterview) => void;
+  isSystemAutopilot?: boolean;
+  onToggleSystemAutopilot?: (enabled: boolean) => void;
+  autopilotPolicy?: AutopilotPolicy;
+  onUpdateAutopilotPolicy?: (next: AutopilotPolicy) => void;
+  guestInvites?: GuestInviteSummary[];
+  onRegisterGuestInvite?: (invite: GuestInviteSummary) => void;
+  onIncrementAutopilotActions?: (count?: number) => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -129,7 +154,16 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   scheduledInterviews: controlledScheduledInterviews,
   onConfirmScheduledInterview: onExternalConfirmScheduledInterview,
   onLaunchOnlineInterview,
+  isSystemAutopilot: controlledSystemAutopilot,
+  onToggleSystemAutopilot,
+  autopilotPolicy: controlledAutopilotPolicy,
+  onUpdateAutopilotPolicy,
+  guestInvites: controlledGuestInvites,
+  onRegisterGuestInvite,
+  onIncrementAutopilotActions,
 }) => {
+  const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
+
   // Top-level workspace section
   const [workspaceSection, setWorkspaceSection] = useState<'pipeline' | 'intake' | 'brief' | 'activity'>('pipeline');
 
@@ -262,6 +296,35 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   // HR Report & Audit Log Export State
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
 
+  // Full-System Autonomous Multi-Agent Orchestrator State
+  const [localSystemAutopilot, setLocalSystemAutopilot] = useState<boolean>(true);
+  const effectiveSystemAutopilot =
+    controlledSystemAutopilot !== undefined ? controlledSystemAutopilot : localSystemAutopilot;
+  const handleToggleSystemAutopilot = (enabled: boolean) => {
+    setLocalSystemAutopilot(enabled);
+    onToggleSystemAutopilot?.(enabled);
+  };
+
+  const [localPolicy, setLocalPolicy] = useState<AutopilotPolicy>(DEFAULT_AUTOPILOT_POLICY);
+  const effectivePolicy = controlledAutopilotPolicy || localPolicy;
+  const handleUpdatePolicy = (next: AutopilotPolicy) => {
+    setLocalPolicy(next);
+    onUpdateAutopilotPolicy?.(next);
+  };
+
+  const [localGuestInvites, setLocalGuestInvites] = useState<GuestInviteSummary[]>([]);
+  const effectiveGuestInvites = controlledGuestInvites ?? localGuestInvites;
+  const registerGuestInvite = (inv: GuestInviteSummary) => {
+    setLocalGuestInvites((prev) => [inv, ...prev.filter((i) => i.token !== inv.token)]);
+    onRegisterGuestInvite?.(inv);
+  };
+
+  const [isRunningAutopilot, setIsRunningAutopilot] = useState<boolean>(false);
+  const [autopilotError, setAutopilotError] = useState<string | null>(null);
+  const [lastAutopilotResult, setLastAutopilotResult] = useState<PipelineAutopilotResult | null>(null);
+  const [executedDirectives, setExecutedDirectives] = useState<ExecutedDirectiveLogItem[]>([]);
+  const [recentAutoActionsNotice, setRecentAutoActionsNotice] = useState<string | null>(null);
+
   const appendAudit = (actor: string, action: string, subject: string) => {
     const newEvent: AuditEvent = {
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
@@ -270,6 +333,468 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       subject,
     };
     setEvents((prev) => [...prev, newEvent]);
+  };
+
+  const dispatchDraftOrSendGmail = async (
+    cand: Candidate,
+    draft: OutreachDraft,
+    reasonCategory: string
+  ): Promise<boolean> => {
+    let finalDraft = draft;
+    let sentViaGmail = false;
+
+    if (
+      effectivePolicy.autoSendGmailWhenConnected &&
+      gmailAccessToken &&
+      isValidEmailAddress(cand.email)
+    ) {
+      try {
+        const res = await sendCandidateEmailViaGmail({
+          to: cand.email,
+          subject: draft.subject,
+          body: draft.body,
+          accessToken: gmailAccessToken,
+        });
+        sentViaGmail = true;
+        finalDraft = {
+          ...draft,
+          status: 'Sent / Dispatched',
+          sent_at: new Date().toISOString(),
+          reminder_days: 3,
+          response_status: 'waiting',
+          delivery_channel: 'gmail',
+          gmail_message_id: res.id,
+        };
+      } catch (err) {
+        if (err instanceof GmailAuthError) {
+          clearGmailAccessToken();
+        }
+      }
+    }
+
+    setOutreachQueue((prev) => [finalDraft, ...prev]);
+    appendAudit(
+      sentViaGmail ? 'Autopilot Gmail Agent' : 'Autopilot Outreach Agent',
+      sentViaGmail
+        ? `Auto-sent ${finalDraft.type} invitation via Gmail to ${cand.email}`
+        : `Auto-queued ${finalDraft.type} email draft (${reasonCategory})`,
+      `${cand.name} (${cand.candidate_id})`
+    );
+    return sentViaGmail;
+  };
+
+  // Automatic Intake Pipeline Chain: automatically triage new resume/LinkedIn candidates
+  const runAutonomousIntakeChain = async (
+    newCandidates: Candidate[],
+    activeBrief: HiringBrief
+  ) => {
+    if (!effectiveSystemAutopilot || !effectivePolicy.autoTriageOnUpload || newCandidates.length === 0) {
+      return;
+    }
+
+    let advancedCount = 0;
+    let guestLinksMinted = 0;
+    let draftsQueued = 0;
+
+    for (const cand of newCandidates) {
+      const atsScore =
+        cand.ats_score ?? getCandidateATSScore(cand, activeBrief).overall_ats_score;
+      const topScore = Math.max(cand.overall_score, atsScore);
+
+      if (topScore >= cutoffScore) {
+        advancedCount += 1;
+        const challenge =
+          cand.rounds?.coding?.challenge ||
+          recruitmentAgent.generateCodingChallenge(activeBrief.job_title, 'Medium');
+
+        setCandidates((prev) =>
+          prev.map((c) => {
+            if (c.candidate_id !== cand.candidate_id) return c;
+            return {
+              ...c,
+              stage: 'Technical',
+              recruiter_decision: 'advance',
+              decision_status: 'Advanced by recruiter',
+              current_round: 'coding',
+              rounds: {
+                ...c.rounds,
+                coding: {
+                  ...c.rounds.coding,
+                  challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+                  challenge,
+                  candidate_submission:
+                    c.rounds.coding?.candidate_submission || challenge.starter_code,
+                },
+              },
+            };
+          })
+        );
+
+        let guestPortalUrl = '';
+        if (effectivePolicy.autoIssueGuestLinks) {
+          try {
+            const created = await createGuestInviteApi(
+              {
+                candidateId: cand.candidate_id,
+                candidateName: cand.name,
+                candidateEmail: cand.email,
+                companyName: activeBrief.company_name,
+                targetRole: activeBrief.job_title,
+                roundType: 'technical',
+                resumeSummary: cand.ai_insights?.briefSummary,
+                candidateSkills:
+                  cand.extracted_skills || Object.keys(cand.skill_scores || {}),
+                missingSkills: cand.missing_skills,
+              },
+              idToken
+            );
+            registerGuestInvite(created.invite);
+            guestPortalUrl = created.invite.portalUrl;
+            guestLinksMinted += 1;
+            appendAudit(
+              'Autopilot Guest Agent',
+              `Auto-minted locked candidate interview portal link`,
+              `${cand.name} (${cand.candidate_id})`
+            );
+          } catch {
+            // Do not fail intake if GEMINI_API_KEY is absent; continue stage progression cleanly
+          }
+        }
+
+        if (effectivePolicy.autoDraftOutreach) {
+          const emailRes = recruitmentAgent.draftFollowUpEmail({
+            candidate: cand,
+            jobTitle: activeBrief.job_title,
+            companyName: activeBrief.company_name,
+            emailType: 'progress',
+            reasonCategory: 'technical_excellence',
+            tone: 'warm',
+            nextRoundName: 'Automated Technical Interview & Coding Assessment',
+            schedulingLink: guestPortalUrl || 'https://calendar.google.com/calendar/u/0/r',
+            includeNextSteps: true,
+          });
+          const bodyWithPortal = guestPortalUrl
+            ? `${emailRes.body}\n\nDirect Guest Interview Room Link (valid 48h):\n${guestPortalUrl}`
+            : emailRes.body;
+
+          await dispatchDraftOrSendGmail(
+            cand,
+            {
+              id: `draft-auto-${Date.now()}-${cand.candidate_id}`,
+              type: 'progress',
+              candidate_id: cand.candidate_id,
+              candidate_name: cand.name,
+              candidate_email: cand.email,
+              candidate_phone: cand.phone,
+              round_name: 'technical',
+              interview_format: guestPortalUrl
+                ? 'Locked AI Guest Portal + Coding'
+                : 'Technical Round',
+              subject: emailRes.subject,
+              body: bodyWithPortal,
+              call_script: emailRes.call_script,
+              availability: 'Self-serve 48-hour AI Guest Portal',
+              status: 'Draft — not sent or scheduled',
+              delivery_channel: 'queue',
+            },
+            'autopilot_shortlist'
+          );
+          draftsQueued += 1;
+        }
+      } else if (cand.overall_score < Math.max(40, cutoffScore - 15) && atsScore < cutoffScore) {
+        setCandidates((prev) =>
+          prev.map((c) => {
+            if (c.candidate_id !== cand.candidate_id) return c;
+            return {
+              ...c,
+              stage: 'Rejected',
+              recruiter_decision: 'reject',
+              decision_status: 'Not proceeding (recruiter decision)',
+            };
+          })
+        );
+        if (effectivePolicy.autoDraftOutreach) {
+          const rejectRes = recruitmentAgent.draftFollowUpEmail({
+            candidate: cand,
+            jobTitle: activeBrief.job_title,
+            companyName: activeBrief.company_name,
+            emailType: 'rejection',
+            reasonCategory: 'rubric_score_threshold',
+            tone: 'constructive',
+            includeTalentPoolNote: true,
+          });
+          await dispatchDraftOrSendGmail(
+            cand,
+            {
+              id: `draft-auto-rej-${Date.now()}-${cand.candidate_id}`,
+              type: 'rejection',
+              candidate_id: cand.candidate_id,
+              candidate_name: cand.name,
+              candidate_email: cand.email,
+              candidate_phone: cand.phone,
+              subject: rejectRes.subject,
+              body: rejectRes.body,
+              call_script: rejectRes.call_script,
+              availability: 'N/A',
+              status: 'Draft — not sent or scheduled',
+              delivery_channel: 'queue',
+            },
+            'autopilot_cutoff_filter'
+          );
+          draftsQueued += 1;
+        }
+      }
+    }
+
+    const totalActions = advancedCount + guestLinksMinted + draftsQueued;
+    if (totalActions > 0) {
+      onIncrementAutopilotActions?.(totalActions);
+      setRecentAutoActionsNotice(
+        `Autopilot processed ${newCandidates.length} new candidate(s): ${advancedCount} advanced to Technical, ${guestLinksMinted} live Guest Portal link(s) minted, ${draftsQueued} outreach item(s) prepared.`
+      );
+      setTimeout(() => setRecentAutoActionsNotice(null), 9000);
+    }
+  };
+
+  // Full-System Multi-Agent Orchestrator Trigger
+  const handleRunFullSystemAutopilot = async () => {
+    if (isRunningAutopilot || candidates.length === 0) return;
+    setIsRunningAutopilot(true);
+    setAutopilotError(null);
+
+    try {
+      const activeBrief: HiringBrief = brief || {
+        company_name: companyName,
+        job_title: jobTitle,
+        location,
+        headcount,
+        salary_budget: salaryBudget,
+        timeline,
+        requirements: requirementsText,
+        jd: '',
+        status: 'Approved by recruiter — publishing integration required',
+      };
+
+      const activeGuestCandidateIds = new Set(
+        effectiveGuestInvites.filter((i) => i.status === 'active').map((i) => i.candidateId)
+      );
+      const completedGuestCandidateIds = new Set(
+        effectiveGuestInvites.filter((i) => i.status === 'completed').map((i) => i.candidateId)
+      );
+
+      const result = await runPipelineAutopilotOrchestrator({
+        brief: activeBrief,
+        candidates,
+        outreachQueue,
+        scheduledInterviews,
+        cutoffScore,
+        autoIssueGuestLinks: effectivePolicy.autoIssueGuestLinks,
+        autoDraftOutreach: effectivePolicy.autoDraftOutreach,
+        activeGuestCandidateIds,
+        completedGuestCandidateIds,
+      });
+
+      // 1. JD Architect Agent: auto-approve brief if still draft
+      if (brief && !brief.status.includes('Approved')) {
+        setBrief({
+          ...brief,
+          status: 'Approved by recruiter — publishing integration required',
+        });
+        appendAudit(
+          'Autopilot JD Agent',
+          `Validated & approved hiring brief (${result.jdAudit.headline})`,
+          activeBrief.job_title
+        );
+      }
+
+      const directiveMap = new Map(result.candidateDirectives.map((d) => [d.candidateId, d]));
+      const executionLogs: ExecutedDirectiveLogItem[] = [];
+      let actionsAppliedCount = 0;
+
+      // 2. Apply candidate stage transitions & coding challenge assignments cleanly
+      setCandidates((prev) =>
+        prev.map((c) => {
+          const dir = directiveMap.get(c.candidate_id);
+          if (!dir) return c;
+          const prevStage = getCandidateStage(c);
+          let nextDecisionStatus = c.decision_status;
+          let nextRecruiterDecision = c.recruiter_decision;
+          let nextRound = c.current_round;
+
+          if (dir.targetStage === 'Offered') {
+            nextDecisionStatus = 'Hired by recruiter';
+            nextRecruiterDecision = 'advance';
+          } else if (dir.targetStage === 'Rejected') {
+            nextDecisionStatus = 'Not proceeding (recruiter decision)';
+            nextRecruiterDecision = 'reject';
+          } else if (dir.targetStage === 'Technical') {
+            nextDecisionStatus = 'Advanced by recruiter';
+            nextRecruiterDecision = 'advance';
+            nextRound = 'coding';
+          } else if (dir.targetStage === 'Interview') {
+            nextDecisionStatus = 'Advanced by recruiter';
+            nextRecruiterDecision = 'advance';
+            nextRound = 'technical';
+          }
+
+          let updatedRounds = c.rounds;
+          if (dir.assignCodingChallenge && !c.rounds?.coding?.challenge) {
+            const challenge = recruitmentAgent.generateCodingChallenge(
+              activeBrief.job_title,
+              'Medium'
+            );
+            updatedRounds = {
+              ...c.rounds,
+              coding: {
+                ...c.rounds.coding,
+                challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+                challenge,
+                candidate_submission:
+                  c.rounds.coding?.candidate_submission || challenge.starter_code,
+              },
+            };
+          }
+
+          if (prevStage !== dir.targetStage || (dir.assignCodingChallenge && !c.rounds?.coding?.challenge)) {
+            actionsAppliedCount += 1;
+          }
+
+          return {
+            ...c,
+            stage: dir.targetStage,
+            decision_status: nextDecisionStatus,
+            recruiter_decision: nextRecruiterDecision,
+            current_round: nextRound,
+            rounds: updatedRounds,
+          };
+        })
+      );
+
+      // 3. Guest Portal & Outreach Dispatcher Agent: issue real guest links + queue/send emails
+      for (const dir of result.candidateDirectives) {
+        const cand = candidates.find((c) => c.candidate_id === dir.candidateId);
+        if (!cand) continue;
+        const fromStage = getCandidateStage(cand);
+
+        let existingActiveLink = effectiveGuestInvites.find(
+          (i) => i.candidateId === cand.candidate_id && i.status === 'active'
+        )?.portalUrl;
+
+        let mintedUrl: string | undefined = existingActiveLink;
+        if (
+          dir.shouldGenerateGuestLink &&
+          effectivePolicy.autoIssueGuestLinks &&
+          !existingActiveLink &&
+          !completedGuestCandidateIds.has(cand.candidate_id)
+        ) {
+          try {
+            const created = await createGuestInviteApi(
+              {
+                candidateId: cand.candidate_id,
+                candidateName: cand.name,
+                candidateEmail: cand.email,
+                companyName: activeBrief.company_name,
+                targetRole: activeBrief.job_title,
+                roundType: dir.recommendedRoundType,
+                resumeSummary: cand.ai_insights?.briefSummary,
+                candidateSkills:
+                  cand.extracted_skills || Object.keys(cand.skill_scores || {}),
+                missingSkills: cand.missing_skills,
+              },
+              idToken
+            );
+            registerGuestInvite(created.invite);
+            mintedUrl = created.invite.portalUrl;
+            actionsAppliedCount += 1;
+          } catch (guestErr) {
+            console.warn('Could not mint guest link for', cand.name, guestErr);
+          }
+        }
+
+        let outreachQueued = false;
+        let gmailSent = false;
+        const alreadyQueuedForStage = outreachQueue.some(
+          (d) =>
+            d.candidate_id === cand.candidate_id &&
+            d.type === (dir.outreachType === 'rejection' ? 'rejection' : 'progress')
+        );
+
+        if (
+          dir.shouldQueueOutreach &&
+          effectivePolicy.autoDraftOutreach &&
+          dir.outreachType !== 'none' &&
+          !alreadyQueuedForStage
+        ) {
+          const finalBody = mintedUrl
+            ? dir.outreachBody.includes('[GUEST_PORTAL_LINK]')
+              ? dir.outreachBody.replace('[GUEST_PORTAL_LINK]', mintedUrl)
+              : `${dir.outreachBody}\n\nYour Locked Candidate Interview Link (48h validity):\n${mintedUrl}`
+            : dir.outreachBody.replace('[GUEST_PORTAL_LINK]', '').trim();
+
+          const draftObj: OutreachDraft = {
+            id: `draft-orch-${Date.now()}-${cand.candidate_id}`,
+            type: dir.outreachType === 'rejection' ? 'rejection' : 'progress',
+            candidate_id: cand.candidate_id,
+            candidate_name: cand.name,
+            candidate_email: cand.email,
+            candidate_phone: cand.phone,
+            round_name:
+              dir.recommendedRoundType === 'coding'
+                ? 'coding'
+                : dir.recommendedRoundType === 'behavioral'
+                  ? 'hr'
+                  : 'technical',
+            interview_format: mintedUrl
+              ? `Locked AI Guest Portal (${dir.recommendedRoundType})`
+              : `${dir.targetStage} Stage Update`,
+            subject: dir.outreachSubject,
+            body: finalBody,
+            call_script: `Hi ${cand.name}, calling from ${activeBrief.company_name} with an update on your ${activeBrief.job_title} application.`,
+            availability: mintedUrl ? '48-hour AI Guest Portal' : 'Upcoming weekdays',
+            status: 'Draft — not sent or scheduled',
+            delivery_channel: 'queue',
+          };
+
+          gmailSent = await dispatchDraftOrSendGmail(
+            cand,
+            draftObj,
+            `orchestrator_${dir.action}`
+          );
+          outreachQueued = true;
+          actionsAppliedCount += 1;
+        }
+
+        executionLogs.push({
+          candidateId: cand.candidate_id,
+          candidateName: cand.name,
+          fromStage,
+          toStage: dir.targetStage,
+          action: dir.action,
+          rationale: dir.rationale,
+          codingAssigned: Boolean(dir.assignCodingChallenge && !cand.rounds?.coding?.challenge),
+          guestLinkUrl: mintedUrl,
+          outreachQueued,
+          gmailSent,
+        });
+      }
+
+      setLastAutopilotResult(result);
+      setExecutedDirectives(executionLogs);
+      onIncrementAutopilotActions?.(Math.max(1, actionsAppliedCount));
+      appendAudit(
+        'Multi-Agent Orchestrator',
+        `Executed full-system pipeline run (${executionLogs.length} candidates evaluated, ${executionLogs.filter((l) => l.guestLinkUrl).length} guest links active)`,
+        activeBrief.job_title
+      );
+    } catch (err: unknown) {
+      setAutopilotError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to run Multi-Agent Pipeline Orchestrator.'
+      );
+    } finally {
+      setIsRunningAutopilot(false);
+    }
   };
 
   // Sorted & filtered candidates
@@ -442,7 +967,17 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       !autoAnalyzedIdsRef.current.has(activeCandidate.candidate_id) &&
       !analyzingInsightIds[activeCandidate.candidate_id]
     ) {
-      void runResumeAIAnalysis(activeCandidate, false);
+      autoAnalyzedIdsRef.current.add(activeCandidate.candidate_id);
+      const baselineInsights = buildLocalResumeInsights(activeCandidate, brief);
+      setCandidates((prev) =>
+        prev.map((c) => {
+          if (c.candidate_id !== activeCandidate.candidate_id || c.ai_insights) return c;
+          return {
+            ...c,
+            ai_insights: baselineInsights,
+          };
+        })
+      );
     }
   }, [activeCandidate?.candidate_id]);
 
@@ -609,6 +1144,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       );
 
       void runResumeAIAnalysis(screenedCandidate, true);
+      void runAutonomousIntakeChain([screenedCandidate], activeBrief);
     } finally {
       setIsReadingResumeFile(false);
     }
@@ -699,6 +1235,18 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       auditDescription,
       `${newCandidates.length} Candidates (${newCandidates.map((c) => c.name).join(', ')})`
     );
+    const activeBrief: HiringBrief = brief || {
+      company_name: companyName,
+      job_title: jobTitle,
+      location,
+      headcount,
+      salary_budget: salaryBudget,
+      timeline,
+      requirements: requirementsText,
+      jd: '',
+      status: 'Approved by recruiter — publishing integration required',
+    };
+    void runAutonomousIntakeChain(stamped, activeBrief);
     if (newCandidates.length > 0) {
       focusSelectedCandidateDetails(newCandidates[0].candidate_id);
     }
@@ -1291,6 +1839,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     );
 
     void runResumeAIAnalysis(screenedCandidate, true);
+    void runAutonomousIntakeChain([screenedCandidate], activeBrief);
 
     handleClearScreeningForm();
 
@@ -1660,6 +2209,25 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Multi-Agent Autonomous Pipeline Command Center */}
+      <AutonomousCommandCenter
+        isSystemAutopilot={effectiveSystemAutopilot}
+        onToggleSystemAutopilot={handleToggleSystemAutopilot}
+        policy={effectivePolicy}
+        onUpdatePolicy={handleUpdatePolicy}
+        isGmailConnected={Boolean(gmailAccessToken)}
+        userEmail={user?.email}
+        candidateCount={candidates.length}
+        isRunning={isRunningAutopilot}
+        error={autopilotError}
+        onDismissError={() => setAutopilotError(null)}
+        onRunFullSystemAutopilot={handleRunFullSystemAutopilot}
+        lastRunResult={lastAutopilotResult}
+        executedDirectives={executedDirectives}
+        recentAutoActionsNotice={recentAutoActionsNotice}
+        guestInvites={effectiveGuestInvites}
+      />
 
       {/* Workspace Section Tabs */}
       <nav
@@ -2934,6 +3502,19 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                     <div className="text-[11px] text-slate-700 pt-1 border-t border-purple-100">
                                       <strong className="text-slate-900">Next Steps:</strong>{' '}
                                       {rep.conclusion.recommendedNextSteps.join(' • ')}
+                                    </div>
+                                  )}
+                                  {rep.conclusion.agentDebriefs && rep.conclusion.agentDebriefs.length > 0 && (
+                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1.5 border-t border-purple-100">
+                                      {rep.conclusion.agentDebriefs.map((ag, aIdx) => (
+                                        <div key={aIdx} className="p-2 bg-white border border-purple-100 rounded-lg text-[11px] space-y-0.5">
+                                          <div className="font-bold text-slate-900 flex items-center justify-between gap-1">
+                                            <span>{ag.agentName}</span>
+                                            <span className="text-[#6743ee]">{ag.vote} ({ag.score}%)</span>
+                                          </div>
+                                          <p className="text-slate-600 line-clamp-2">{ag.keyObservation}</p>
+                                        </div>
+                                      ))}
                                     </div>
                                   )}
                                 </div>

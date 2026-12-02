@@ -8,6 +8,8 @@ import {
   ChevronDown,
   ChevronRight,
   Sliders,
+  Bot,
+  Zap,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -22,6 +24,9 @@ interface SidebarProps {
   onLoadSamples: () => void;
   onOpenFairness: () => void;
   onOpenResumeTools: () => void;
+  isSystemAutopilot?: boolean;
+  onToggleSystemAutopilot?: (enabled: boolean) => void;
+  autopilotActionsCount?: number;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -35,12 +40,73 @@ export const Sidebar: React.FC<SidebarProps> = ({
   setCutoffScore,
   onOpenFairness,
   onOpenResumeTools,
+  isSystemAutopilot = true,
+  onToggleSystemAutopilot,
+  autopilotActionsCount = 0,
 }) => {
   const [showModelSettings, setShowModelSettings] = useState<boolean>(false);
 
   return (
     <aside className="w-full lg:w-64 bg-white border-r border-slate-200 p-5 shrink-0 flex flex-col justify-between">
       <div className="space-y-6">
+        {/* Global Multi-Agent System Mode */}
+        {onToggleSystemAutopilot && (
+          <div
+            className={`p-3 rounded-xl border transition-colors ${
+              isSystemAutopilot
+                ? 'bg-indigo-50/70 border-indigo-200'
+                : 'bg-slate-50 border-slate-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`p-1.5 rounded-lg shrink-0 ${
+                    isSystemAutopilot
+                      ? 'bg-[#6743ee] text-white'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  <Bot className="w-3.5 h-3.5" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900 truncate">
+                    System Autopilot
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {isSystemAutopilot ? 'Full-pipeline agents ON' : 'Supervised manual mode'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isSystemAutopilot}
+                onClick={() => onToggleSystemAutopilot(!isSystemAutopilot)}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  isSystemAutopilot ? 'bg-[#6743ee]' : 'bg-slate-300'
+                }`}
+                title="Toggle autonomous multi-agent execution across the entire system"
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    isSystemAutopilot ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+            {autopilotActionsCount > 0 && (
+              <div className="mt-2 pt-2 border-t border-indigo-200/70 flex items-center justify-between text-[10px] text-indigo-800 font-medium">
+                <span className="flex items-center gap-1">
+                  <Zap className="w-3 h-3 text-[#6743ee]" />
+                  Autonomous actions
+                </span>
+                <span className="font-mono font-bold tabular-nums">{autopilotActionsCount}</span>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Primary Navigation */}
         <div>
           <div className="text-[11px] font-semibold text-slate-400 px-3 mb-2">

@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import type {
+  AgentCommitteeDebrief,
   AutoInterviewNoteItem,
   InterviewConclusionSummary,
   InterviewRecommendationType,
@@ -56,6 +57,12 @@ const VALID_RECOMMENDATIONS = new Set<InterviewRecommendationType>([
   'No Hire',
 ]);
 
+function normalizeVote(raw?: string): InterviewRecommendationType {
+  return VALID_RECOMMENDATIONS.has(raw as InterviewRecommendationType)
+    ? (raw as InterviewRecommendationType)
+    : 'Hire';
+}
+
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -106,6 +113,14 @@ function formatGeminiError(err: unknown): Error {
   return err instanceof Error ? err : new Error(raw || 'Failed to synthesize interview conclusion.');
 }
 
+interface SpecialistDebriefOutput {
+  vote?: string;
+  score?: number;
+  keyObservation?: string;
+  notableStrengths?: string[];
+  flaggedRisks?: string[];
+}
+
 interface GeminiInterviewPayload {
   headlineVerdict?: string;
   finalConclusion?: string;
@@ -126,6 +141,27 @@ interface GeminiInterviewPayload {
   }>;
 }
 
+const PANEL_AGENTS = [
+  {
+    agentName: 'Dr. Sarah Lin',
+    agentTitle: 'Architecture & Systems Agent',
+    instruction:
+      'You are Dr. Sarah Lin (Principal Systems Architect AI Agent). Evaluate the interview transcript strictly for distributed systems depth, scalability trade-offs, data modeling, and architectural rigor. Vote fairly based strictly on the transcript evidence.',
+  },
+  {
+    agentName: 'Marcus Reynolds',
+    agentTitle: 'Execution & Edge-Case Agent',
+    instruction:
+      'You are Marcus Reynolds (Staff Performance & Execution AI Agent). Evaluate the interview transcript strictly for code/problem-solving correctness, edge cases, failure recovery, latency/performance awareness, and session integrity signals.',
+  },
+  {
+    agentName: 'Elena Rostova',
+    agentTitle: 'Leadership & Calibration Agent',
+    instruction:
+      'You are Elena Rostova (VP of Engineering & Level Bar AI Agent). Evaluate the interview transcript strictly for communication clarity, structured STAR reasoning, ownership mindset, collaboration, and engineering level calibration.',
+  },
+] as const;
+
 export async function summarizeInterviewWithGemini(
   input: SummarizeInterviewInput
 ): Promise<{
@@ -140,7 +176,9 @@ export async function summarizeInterviewWithGemini(
   const hasRaw = Boolean(input.rawNotes && input.rawNotes.trim());
 
   if (!hasTurns && !hasRaw) {
-    throw new Error('Interview transcript turns or raw notes are required to generate interview notes and conclusion.');
+    throw new Error(
+      'Interview transcript turns or raw notes are required to generate interview notes and conclusion.'
+    );
   }
 
   const transcriptBlock = hasTurns
@@ -158,8 +196,7 @@ export async function summarizeInterviewWithGemini(
         .join('\n\n---\n\n')
     : `Raw Interview Notes:\n${(input.rawNotes || '').trim().slice(0, 14000)}`;
 
-  const prompt = [
-    `Generate structured interview notes and a decisive final interview conclusion for the following completed interview.`,
+  const baseTranscriptPrompt = [
     `Candidate Name: ${input.candidateName}`,
     `Target Role: ${input.targetRole}`,
     `Round: ${input.roundLabel}`,
@@ -178,18 +215,96 @@ export async function summarizeInterviewWithGemini(
     .filter(Boolean)
     .join('\n');
 
-  let response;
+  const specialistSchema = {
+    type: Type.OBJECT,
+    properties: {
+      vote: {
+        type: Type.STRING,
+        description: 'Must be one of: Strong Hire, Hire, Lean Hire, Lean No Hire, No Hire',
+      },
+      score: {
+        type: Type.NUMBER,
+        description: 'Score from 0 to 100 from this agent perspective.',
+      },
+      keyObservation: {
+        type: Type.STRING,
+        description: 'Concise 1-2 sentence assessment from this agent lens.',
+      },
+      notableStrengths: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+      flaggedRisks: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+    },
+    required: ['vote', 'score', 'keyObservation', 'notableStrengths', 'flaggedRisks'],
+  };
+
   try {
-    response = await withRetry(() =>
+    // STAGE 1: Run all 3 Specialist Panel AI Agents concurrently
+    const specialistResults = await Promise.all(
+      PANEL_AGENTS.map(async (agent) => {
+        const res = await withRetry(() =>
+          ai.models.generateContent({
+            model,
+            contents: baseTranscriptPrompt,
+            config: {
+              systemInstruction: agent.instruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: specialistSchema,
+            },
+          })
+        );
+        const parsed = JSON.parse((res.text ?? '{}').trim()) as SpecialistDebriefOutput;
+        const debrief: AgentCommitteeDebrief = {
+          agentName: agent.agentName,
+          agentTitle: agent.agentTitle,
+          vote: normalizeVote(parsed.vote),
+          score: Math.max(0, Math.min(100, Math.round(Number(parsed.score) || 76))),
+          keyObservation: String(parsed.keyObservation || '').trim(),
+        };
+        return {
+          debrief,
+          strengths: Array.isArray(parsed.notableStrengths) ? parsed.notableStrengths : [],
+          risks: Array.isArray(parsed.flaggedRisks) ? parsed.flaggedRisks : [],
+        };
+      })
+    );
+
+    const agentDebriefs: AgentCommitteeDebrief[] = specialistResults.map((r) => r.debrief);
+
+    // STAGE 2: Committee Chair & Scribe Agent synthesizes specialist votes + transcript into final Notes & Conclusion
+    const committeeMemos = specialistResults
+      .map(
+        (r) =>
+          `[${r.debrief.agentName} — ${r.debrief.agentTitle}] Vote: ${r.debrief.vote} (${r.debrief.score}/100)\n` +
+          `Observation: ${r.debrief.keyObservation}\n` +
+          `Strengths: ${r.strengths.join('; ')}\n` +
+          `Risks: ${r.risks.join('; ')}`
+      )
+      .join('\n\n');
+
+    const chairPrompt = [
+      `Synthesize the 3 Specialist Panel Agent evaluations and the interview transcript into final structured question notes and a decisive Committee Hiring Conclusion.`,
+      baseTranscriptPrompt,
+      '',
+      '--- SPECIALIST COMMITTEE AGENT DEBRIEFS ---',
+      committeeMemos,
+    ].join('\n\n');
+
+    const chairRes = await withRetry(() =>
       ai.models.generateContent({
         model,
-        contents: prompt,
+        contents: chairPrompt,
         config: {
           systemInstruction:
-            'You are an executive technical hiring committee scribe and calibration chair. ' +
-            'Strictly ground every statement in the provided interview transcript and notes (never invent facts). ' +
+            'You are Agent 4: Hiring Committee Chair & Executive Scribe. ' +
+            'Strictly ground every statement in the transcript and the 3 specialist panel agents memos (never invent facts). ' +
             'Produce: (1) questionNotes — concise bulleted notes per question/topic capturing what the candidate actually demonstrated and any concerns or follow-ups; ' +
-            '(2) headlineVerdict, finalConclusion (2-4 clear sentences wrapping up the entire interview), recommendedOutcome (one of: Strong Hire, Hire, Lean Hire, Lean No Hire, No Hire), compositeScore (0-100), calibratedLevel, keyStrengths, areasToProbeOrRisks, decisionRationale, and concrete recommendedNextSteps.',
+            '(2) headlineVerdict, finalConclusion (2-4 clear sentences synthesizing committee consensus), recommendedOutcome (Strong Hire | Hire | Lean Hire | Lean No Hire | No Hire), compositeScore (0-100 calibrated across the 3 agent scores), calibratedLevel, keyStrengths, areasToProbeOrRisks, decisionRationale, and concrete recommendedNextSteps.',
           thinkingConfig: {
             thinkingLevel: ThinkingLevel.MEDIUM,
           },
@@ -203,7 +318,8 @@ export async function summarizeInterviewWithGemini(
               },
               finalConclusion: {
                 type: Type.STRING,
-                description: '2-4 sentence executive conclusion summarizing overall interview performance and final verdict.',
+                description:
+                  '2-4 sentence executive conclusion summarizing overall interview performance and committee verdict.',
               },
               recommendedOutcome: {
                 type: Type.STRING,
@@ -220,25 +336,20 @@ export async function summarizeInterviewWithGemini(
               keyStrengths: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
-                description: '3 to 4 concrete strengths evidenced in the interview.',
               },
               areasToProbeOrRisks: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
-                description: '2 to 4 risks, gaps, or areas to probe next.',
               },
               decisionRationale: {
                 type: Type.STRING,
-                description: 'Clear 1-2 sentence rationale behind the final hiring recommendation.',
               },
               recommendedNextSteps: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
-                description: '2 to 3 concrete next actions for the hiring team.',
               },
               questionNotes: {
                 type: Type.ARRAY,
-                description: 'Structured notes for each question or topic covered.',
                 items: {
                   type: Type.OBJECT,
                   properties: {
@@ -282,76 +393,84 @@ export async function summarizeInterviewWithGemini(
         },
       })
     );
+
+    const rawJson = (chairRes.text ?? '{}').trim();
+    const parsed = JSON.parse(rawJson) as GeminiInterviewPayload;
+
+    const outcome = normalizeVote(parsed.recommendedOutcome);
+    const avgAgentScore = Math.round(
+      agentDebriefs.reduce((acc, d) => acc + d.score, 0) / Math.max(1, agentDebriefs.length)
+    );
+    const compositeScore = Math.max(
+      0,
+      Math.min(100, Math.round(Number(parsed.compositeScore) || avgAgentScore))
+    );
+
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const rawQuestionNotes = Array.isArray(parsed.questionNotes) ? parsed.questionNotes : [];
+    const autoNotes: AutoInterviewNoteItem[] = rawQuestionNotes.map((qn, idx) => ({
+      id: `ai-note-${Date.now()}-${idx}`,
+      timestamp: turns[idx]?.timestamp || nowTime,
+      questionCategory: String(
+        qn.questionCategory || turns[idx]?.questionCategory || input.roundLabel
+      ).trim(),
+      questionText: String(
+        qn.questionText || turns[idx]?.questionText || `Topic ${idx + 1}`
+      ).trim(),
+      candidateSummary: String(qn.candidateSummary || '').trim(),
+      keyPointsCaptured: Array.isArray(qn.keyPointsCaptured)
+        ? qn.keyPointsCaptured.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
+        : [],
+      concernsOrFollowUps: Array.isArray(qn.concernsOrFollowUps)
+        ? qn.concernsOrFollowUps.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
+        : [],
+      scoreOutOf10: Math.max(
+        1,
+        Math.min(10, Number(qn.scoreOutOf10) || turns[idx]?.scoreOutOf10 || 7)
+      ),
+      panelistName: turns[idx]?.panelistName,
+      mode: turns[idx]?.mode,
+    }));
+
+    const baseConclusion: Omit<InterviewConclusionSummary, 'formattedNotesMarkdown'> = {
+      headlineVerdict: String(parsed.headlineVerdict || `${outcome} (${compositeScore}/100)`).trim(),
+      finalConclusion: String(parsed.finalConclusion || '').trim(),
+      recommendedOutcome: outcome,
+      compositeScore,
+      calibratedLevel: String(parsed.calibratedLevel || 'L5 Senior Track').trim(),
+      keyStrengths: Array.isArray(parsed.keyStrengths)
+        ? parsed.keyStrengths.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
+        : [],
+      areasToProbeOrRisks: Array.isArray(parsed.areasToProbeOrRisks)
+        ? parsed.areasToProbeOrRisks.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
+        : [],
+      decisionRationale: String(parsed.decisionRationale || '').trim(),
+      recommendedNextSteps: Array.isArray(parsed.recommendedNextSteps)
+        ? parsed.recommendedNextSteps.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
+        : [],
+      agentDebriefs,
+      engine: `4-Agent Committee (${model})`,
+      generatedAt: new Date().toISOString(),
+    };
+
+    const formattedNotesMarkdown = formatInterviewNotesAndConclusionMarkdown({
+      candidateName: input.candidateName,
+      roleTitle: input.targetRole,
+      roundLabel: input.roundLabel,
+      durationMinutes: input.durationMinutes,
+      notes: autoNotes,
+      conclusion: baseConclusion,
+      recruiterScratchpad: input.recruiterScratchpad,
+    });
+
+    return {
+      autoNotes,
+      conclusion: {
+        ...baseConclusion,
+        formattedNotesMarkdown,
+      },
+    };
   } catch (err: unknown) {
     throw formatGeminiError(err);
   }
-
-  const rawJson = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawJson) as GeminiInterviewPayload;
-
-  const outcome = VALID_RECOMMENDATIONS.has(parsed.recommendedOutcome as InterviewRecommendationType)
-    ? (parsed.recommendedOutcome as InterviewRecommendationType)
-    : 'Hire';
-
-  const compositeScore = Math.max(
-    0,
-    Math.min(100, Math.round(Number(parsed.compositeScore) || 78))
-  );
-
-  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const rawQuestionNotes = Array.isArray(parsed.questionNotes) ? parsed.questionNotes : [];
-  const autoNotes: AutoInterviewNoteItem[] = rawQuestionNotes.map((qn, idx) => ({
-    id: `ai-note-${Date.now()}-${idx}`,
-    timestamp: turns[idx]?.timestamp || nowTime,
-    questionCategory: String(qn.questionCategory || turns[idx]?.questionCategory || input.roundLabel).trim(),
-    questionText: String(qn.questionText || turns[idx]?.questionText || `Topic ${idx + 1}`).trim(),
-    candidateSummary: String(qn.candidateSummary || '').trim(),
-    keyPointsCaptured: Array.isArray(qn.keyPointsCaptured)
-      ? qn.keyPointsCaptured.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
-      : [],
-    concernsOrFollowUps: Array.isArray(qn.concernsOrFollowUps)
-      ? qn.concernsOrFollowUps.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
-      : [],
-    scoreOutOf10: Math.max(1, Math.min(10, Number(qn.scoreOutOf10) || turns[idx]?.scoreOutOf10 || 7)),
-    panelistName: turns[idx]?.panelistName,
-    mode: turns[idx]?.mode,
-  }));
-
-  const baseConclusion: Omit<InterviewConclusionSummary, 'formattedNotesMarkdown'> = {
-    headlineVerdict: String(parsed.headlineVerdict || `${outcome} (${compositeScore}/100)`).trim(),
-    finalConclusion: String(parsed.finalConclusion || '').trim(),
-    recommendedOutcome: outcome,
-    compositeScore,
-    calibratedLevel: String(parsed.calibratedLevel || 'L5 Senior Track').trim(),
-    keyStrengths: Array.isArray(parsed.keyStrengths)
-      ? parsed.keyStrengths.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
-      : [],
-    areasToProbeOrRisks: Array.isArray(parsed.areasToProbeOrRisks)
-      ? parsed.areasToProbeOrRisks.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
-      : [],
-    decisionRationale: String(parsed.decisionRationale || '').trim(),
-    recommendedNextSteps: Array.isArray(parsed.recommendedNextSteps)
-      ? parsed.recommendedNextSteps.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
-      : [],
-    engine: model,
-    generatedAt: new Date().toISOString(),
-  };
-
-  const formattedNotesMarkdown = formatInterviewNotesAndConclusionMarkdown({
-    candidateName: input.candidateName,
-    roleTitle: input.targetRole,
-    roundLabel: input.roundLabel,
-    durationMinutes: input.durationMinutes,
-    notes: autoNotes,
-    conclusion: baseConclusion,
-    recruiterScratchpad: input.recruiterScratchpad,
-  });
-
-  return {
-    autoNotes,
-    conclusion: {
-      ...baseConclusion,
-      formattedNotesMarkdown,
-    },
-  };
 }

@@ -6,11 +6,18 @@ import { AIInterviewTab } from './components/AIInterviewTab';
 import { ArchitectureTab } from './components/ArchitectureTab';
 import { FairnessModal } from './components/FairnessModal';
 import { ResumeToolsModal } from './components/ResumeToolsModal';
-import { Candidate, HiringBrief, OutreachDraft, AuditEvent, InterviewRoundFeedback, ScheduledInterview } from './types';
+import { GuestCandidatePortal } from './components/GuestCandidatePortal';
+import { Candidate, HiringBrief, OutreachDraft, AuditEvent, InterviewRoundFeedback, ScheduledInterview, GuestInviteSummary } from './types';
 import { ROLE_REQUIREMENTS, SAMPLE_CANDIDATES } from './data/roles';
 import { recruitmentAgent } from './services/recruitmentAgent';
 import { generateInterviewEmailConfirmation, getFormatDisplayLabel } from './services/interviewSchedulerService';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { AutopilotPolicy, DEFAULT_AUTOPILOT_POLICY } from './services/autopilotOrchestratorApi';
+import {
+  fetchGuestInviteFeedbackApi,
+  fetchPreviewGuestInvitesApi,
+  fetchRecruiterGuestInvitesApi,
+} from './services/guestPortalApi';
 import {
   fetchWorkspaceRecords,
   saveAuditEventApi,
@@ -196,6 +203,13 @@ function AppContent() {
   );
   const [activeScheduledSessionId, setActiveScheduledSessionId] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Full-System Autonomous Multi-Agent State
+  const [isSystemAutopilot, setIsSystemAutopilot] = useState<boolean>(true);
+  const [autopilotPolicy, setAutopilotPolicy] = useState<AutopilotPolicy>(DEFAULT_AUTOPILOT_POLICY);
+  const [autopilotActionsCount, setAutopilotActionsCount] = useState<number>(0);
+  const [guestInvites, setGuestInvites] = useState<GuestInviteSummary[]>([]);
+  const syncedGuestTokensRef = useRef<Set<string>>(new Set());
 
   const hydratedUidRef = useRef<string | null>(null);
   const suppressNextSyncRef = useRef<boolean>(false);
@@ -447,6 +461,20 @@ function AppContent() {
     );
   };
 
+  const handleRegisterGuestInvite = (invite: GuestInviteSummary) => {
+    setGuestInvites((prev) => [invite, ...prev.filter((i) => i.token !== invite.token)]);
+    if (!idToken && typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem('recruiter_preview_guest_tokens');
+        const existing: string[] = raw ? JSON.parse(raw) : [];
+        const updated = [invite.token, ...existing.filter((t) => t !== invite.token)].slice(0, 30);
+        window.localStorage.setItem('recruiter_preview_guest_tokens', JSON.stringify(updated));
+      } catch {
+        // ignore storage quota issues
+      }
+    }
+  };
+
   const handleSaveInterviewFeedback = (candidateId: string, feedback: InterviewRoundFeedback) => {
     setCandidates((prev) =>
       prev.map((c) => {
@@ -457,14 +485,96 @@ function AppContent() {
           existsIdx >= 0
             ? currentReports.map((r) => (r.id === feedback.id ? { ...r, ...feedback } : r))
             : [feedback, ...currentReports];
+
+        // When System Autopilot is ON, auto-advance candidate stage cleanly from guest/AI verdict
+        let nextStage = c.stage;
+        let nextDecisionStatus = c.decision_status;
+        if (isSystemAutopilot) {
+          if (feedback.overallRecommendation === 'Strong Hire') {
+            nextStage = 'Offered';
+            nextDecisionStatus = 'Hired by recruiter';
+          } else if (feedback.overallRecommendation === 'No Hire') {
+            nextStage = 'Rejected';
+            nextDecisionStatus = 'Not proceeding (recruiter decision)';
+          } else if (!nextStage || nextStage === 'Screening' || nextStage === 'Technical') {
+            nextStage = 'Interview';
+            nextDecisionStatus = 'Advanced by recruiter';
+          }
+        } else if (c.stage === 'Screening') {
+          nextStage = 'Interview';
+        }
+
         return {
           ...c,
           interview_feedback_reports: updatedReports,
-          stage: c.stage === 'Screening' ? 'Interview' : c.stage,
+          stage: nextStage,
+          decision_status: nextDecisionStatus,
         };
       })
     );
   };
+
+  // Autonomous Watchdog: Sync completed Guest Portal interviews directly into candidate profiles even across tabs
+  useEffect(() => {
+    if (!isSystemAutopilot || !autopilotPolicy.autoSyncGuestWatchdog) return;
+    let cancelled = false;
+
+    const runWatchdog = async () => {
+      try {
+        let fetched: GuestInviteSummary[] = [];
+        if (idToken) {
+          fetched = await fetchRecruiterGuestInvitesApi(idToken);
+        } else if (typeof window !== 'undefined') {
+          const raw = window.localStorage.getItem('recruiter_preview_guest_tokens');
+          const tokens: string[] = raw ? JSON.parse(raw) : [];
+          const combined = Array.from(new Set([...tokens, ...guestInvites.map((g) => g.token)]));
+          if (combined.length > 0) {
+            fetched = await fetchPreviewGuestInvitesApi(combined);
+          }
+        }
+        if (cancelled || fetched.length === 0) return;
+
+        setGuestInvites((prev) => {
+          const byToken = new Map(prev.map((i) => [i.token, i]));
+          fetched.forEach((f) => byToken.set(f.token, f));
+          return Array.from(byToken.values());
+        });
+
+        const newlyCompleted = fetched.filter(
+          (inv) => inv.status === 'completed' && !syncedGuestTokensRef.current.has(inv.token)
+        );
+        for (const inv of newlyCompleted) {
+          if (cancelled) break;
+          try {
+            const detail = await fetchGuestInviteFeedbackApi(inv.token, idToken);
+            syncedGuestTokensRef.current.add(inv.token);
+            if (detail.candidateId) {
+              handleSaveInterviewFeedback(detail.candidateId, detail.feedbackReport);
+              setAutopilotActionsCount((n) => n + 1);
+              appendAudit(
+                'Autopilot Watchdog',
+                `Auto-synced submitted guest interview & updated stage (${detail.feedbackReport.overallRecommendation}, Trust: ${detail.submission.integrity.trustIndex}%)`,
+                `${detail.candidateName} (${detail.candidateId})`
+              );
+            }
+          } catch {
+            // already handled or waiting
+          }
+        }
+      } catch {
+        // non-fatal background check
+      }
+    };
+
+    void runWatchdog();
+    const timer = setInterval(() => {
+      void runWatchdog();
+    }, 25000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isSystemAutopilot, autopilotPolicy.autoSyncGuestWatchdog, idToken]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f8fafc] text-slate-900">
@@ -492,6 +602,9 @@ function AppContent() {
           onLoadSamples={handleLoadSamples}
           onOpenFairness={() => setIsFairnessOpen(true)}
           onOpenResumeTools={() => setIsResumeToolsOpen(true)}
+          isSystemAutopilot={isSystemAutopilot}
+          onToggleSystemAutopilot={setIsSystemAutopilot}
+          autopilotActionsCount={autopilotActionsCount}
         />
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto space-y-4">
@@ -543,6 +656,13 @@ function AppContent() {
               scheduledInterviews={scheduledInterviews}
               onConfirmScheduledInterview={handleConfirmScheduledInterview}
               onLaunchOnlineInterview={handleLaunchOnlineInterview}
+              isSystemAutopilot={isSystemAutopilot}
+              onToggleSystemAutopilot={setIsSystemAutopilot}
+              autopilotPolicy={autopilotPolicy}
+              onUpdateAutopilotPolicy={setAutopilotPolicy}
+              guestInvites={guestInvites}
+              onRegisterGuestInvite={handleRegisterGuestInvite}
+              onIncrementAutopilotActions={(count = 1) => setAutopilotActionsCount((n) => n + count)}
             />
           )}
 
@@ -558,6 +678,9 @@ function AppContent() {
               scheduledInterviews={scheduledInterviews}
               activeScheduledSessionId={activeScheduledSessionId}
               onConfirmSchedule={handleConfirmScheduledInterview}
+              isSystemAutopilot={isSystemAutopilot}
+              sharedGuestInvites={guestInvites}
+              onRegisterGuestInvite={handleRegisterGuestInvite}
             />
           )}
 
@@ -584,7 +707,25 @@ function AppContent() {
   );
 }
 
+function getGuestTokenFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(
+    /^\/interview\/guest\/([A-Za-z0-9_-]{16,80})\/?$/
+  );
+  if (pathMatch?.[1]) return pathMatch[1];
+  const params = new URLSearchParams(window.location.search);
+  const queryTok = params.get('guestToken');
+  if (queryTok && /^[A-Za-z0-9_-]{16,80}$/.test(queryTok)) return queryTok;
+  return null;
+}
+
 export function App() {
+  const [guestToken] = useState<string | null>(() => getGuestTokenFromLocation());
+
+  if (guestToken) {
+    return <GuestCandidatePortal token={guestToken} />;
+  }
+
   return (
     <AuthProvider>
       <AppContent />

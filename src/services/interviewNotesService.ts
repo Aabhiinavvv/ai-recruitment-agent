@@ -179,6 +179,16 @@ export function formatInterviewNotesAndConclusionMarkdown(params: {
     '',
     '### Recommended Next Steps',
     ...conclusion.recommendedNextSteps.map((step, i) => `${i + 1}. ${step}`),
+    ...(conclusion.agentDebriefs && conclusion.agentDebriefs.length > 0
+      ? [
+          '',
+          '### AI Committee Agent Votes',
+          ...conclusion.agentDebriefs.map(
+            (ag) =>
+              `- **${ag.agentName}** (${ag.agentTitle}): ${ag.vote} (${ag.score}/100) — ${ag.keyObservation}`
+          ),
+        ]
+      : []),
     '',
     '## Auto-Captured Question Notes',
   ];
