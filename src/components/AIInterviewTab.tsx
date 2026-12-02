@@ -51,8 +51,16 @@ import {
   AlertCircle,
   TrendingUp,
   Calendar,
+  Download,
 } from 'lucide-react';
-import { Candidate, HiringBrief, InterviewRoundFeedback, ScheduledInterview } from '../types';
+import {
+  AutoInterviewNoteItem,
+  Candidate,
+  HiringBrief,
+  InterviewConclusionSummary,
+  InterviewRoundFeedback,
+  ScheduledInterview,
+} from '../types';
 import {
   onlineInterviewService,
   OnlineInterviewQuestion,
@@ -63,6 +71,11 @@ import {
   IntegrityAuditEvent,
   IntegrityReport,
 } from '../services/onlineInterviewService';
+import {
+  buildLiveAutoNoteItem,
+  buildLocalInterviewNotesAndConclusion,
+} from '../services/interviewNotesService';
+import { fetchAIInterviewConclusion } from '../services/interviewConclusionApi';
 import { PracticeInterviewMode } from './PracticeInterviewMode';
 import { InterviewSchedulerModal } from './InterviewSchedulerModal';
 import { formatTime12h, getFormatDisplayLabel } from '../services/interviewSchedulerService';
@@ -183,6 +196,15 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
   const [zoomLinkCopied, setZoomLinkCopied] = useState<boolean>(false);
   const [feedbackSaved, setFeedbackSaved] = useState<boolean>(false);
+
+  // Auto-Generated Interview Notes & Conclusion State
+  const [autoNotes, setAutoNotes] = useState<AutoInterviewNoteItem[]>([]);
+  const [recruiterScratchpad, setRecruiterScratchpad] = useState<string>('');
+  const [conclusionSummary, setConclusionSummary] = useState<InterviewConclusionSummary | null>(null);
+  const [isSynthesizingConclusion, setIsSynthesizingConclusion] = useState<boolean>(false);
+  const [conclusionError, setConclusionError] = useState<string | null>(null);
+  const [autoSavedReportId, setAutoSavedReportId] = useState<string | null>(null);
+  const [notesCopied, setNotesCopied] = useState<boolean>(false);
 
   const activeCandidateScheduledSession = useMemo(() => {
     if (activeScheduledSessionId) {
@@ -629,6 +651,13 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setLatestEvaluation(null);
     setCurrentQuestionIndex(0);
     setIntegrityEvents([]);
+    setAutoNotes([]);
+    setRecruiterScratchpad('');
+    setConclusionSummary(null);
+    setConclusionError(null);
+    setIsSynthesizingConclusion(false);
+    setAutoSavedReportId(null);
+    setFeedbackSaved(false);
 
     const firstQ = questionPool[0];
     if (firstQ) {
@@ -651,6 +680,142 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
   };
 
+  const getRoundDisplayLabel = () => {
+    if (roundType === 'system_design') return 'System Design & Scale';
+    if (roundType === 'coding') return 'Live Coding Sandbox';
+    if (roundType === 'behavioral') return 'Behavioral & Leadership';
+    return 'Technical Deep-Dive';
+  };
+
+  const runAIInterviewSynthesis = async (
+    turnsSnapshot: typeof history,
+    notesSnapshot: AutoInterviewNoteItem[],
+    reportId: string,
+    durationMins: number
+  ) => {
+    if (!activeCandidate || turnsSnapshot.length === 0) return;
+
+    setIsSynthesizingConclusion(true);
+    setConclusionError(null);
+
+    try {
+      const aiResult = await fetchAIInterviewConclusion({
+        candidateName: activeCandidate.name,
+        targetRole: brief?.job_title || activeCandidate.role,
+        roundLabel: getRoundDisplayLabel(),
+        durationMinutes: durationMins,
+        integrityTrustScore: integrityReport.trustIndex,
+        recruiterScratchpad,
+        turns: turnsSnapshot.map((h, i) => ({
+          questionCategory: h.question.category,
+          questionText: h.question.question,
+          answerText: h.answer,
+          scoreOutOf10: h.evaluation.score,
+          panelFeedback: h.evaluation.feedback,
+          timestamp: notesSnapshot[i]?.timestamp,
+          panelistName: notesSnapshot[i]?.panelistName,
+          mode: notesSnapshot[i]?.mode,
+        })),
+      });
+
+      const mergedNotes =
+        aiResult.autoNotes.length > 0 ? aiResult.autoNotes : notesSnapshot;
+      setAutoNotes(mergedNotes);
+      setConclusionSummary(aiResult.conclusion);
+
+      if (onSaveFeedback) {
+        const updatedReport = onlineInterviewService.generateFinalReport(
+          activeCandidate,
+          brief || null,
+          turnsSnapshot,
+          durationMins,
+          integrityReport.trustIndex,
+          {
+            id: reportId,
+            roundLabel: `Online AI ${getRoundDisplayLabel()}`,
+            autoNotes: mergedNotes,
+            conclusion: aiResult.conclusion,
+            recruiterScratchpad,
+            durationSeconds: sessionTimer,
+          }
+        );
+        onSaveFeedback(activeCandidate.candidate_id, updatedReport);
+        setFeedbackSaved(true);
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to synthesize AI conclusion right now.';
+      setConclusionError(msg);
+    } finally {
+      setIsSynthesizingConclusion(false);
+    }
+  };
+
+  const finalizeSession = (
+    turnsSnapshot: typeof history,
+    notesSnapshot: AutoInterviewNoteItem[]
+  ) => {
+    setIsTimerRunning(false);
+    setPhase('completed');
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop();
+    }
+
+    const durationMins = Math.max(1, Math.round(sessionTimer / 60));
+    const roundLabel = getRoundDisplayLabel();
+    const reportId = autoSavedReportId || `fb-online-${Date.now()}`;
+    setAutoSavedReportId(reportId);
+
+    const baseline = buildLocalInterviewNotesAndConclusion({
+      candidate: activeCandidate,
+      brief: brief || null,
+      history: turnsSnapshot,
+      existingNotes: notesSnapshot,
+      roundLabel,
+      durationSeconds: sessionTimer,
+      integrityTrustScore: integrityReport.trustIndex,
+      recruiterScratchpad,
+    });
+
+    setAutoNotes(baseline.autoNotes);
+    setConclusionSummary(baseline.conclusion);
+
+    if (activeCandidate && onSaveFeedback) {
+      const baselineReport = onlineInterviewService.generateFinalReport(
+        activeCandidate,
+        brief || null,
+        turnsSnapshot,
+        durationMins,
+        integrityReport.trustIndex,
+        {
+          id: reportId,
+          roundLabel: `Online AI ${roundLabel}`,
+          autoNotes: baseline.autoNotes,
+          conclusion: baseline.conclusion,
+          recruiterScratchpad,
+          durationSeconds: sessionTimer,
+        }
+      );
+      onSaveFeedback(activeCandidate.candidate_id, baselineReport);
+      setFeedbackSaved(true);
+    }
+
+    if (onAppendAudit && activeCandidate) {
+      onAppendAudit(
+        'AI Interviewer',
+        `Completed interview (${roundLabel}) with auto-captured notes & conclusion (${baseline.conclusion.recommendedOutcome}, ${baseline.conclusion.compositeScore}/100)`,
+        `${activeCandidate.name} (${activeCandidate.candidate_id})`
+      );
+    }
+
+    if (turnsSnapshot.length > 0) {
+      void runAIInterviewSynthesis(turnsSnapshot, baseline.autoNotes, reportId, durationMins);
+    }
+  };
+
   // Submit Answer & Evaluate
   const handleSubmitAnswer = () => {
     if (!currentQuestion) return;
@@ -670,14 +835,29 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       activeCandidate
     );
 
+    const nowTs = Date.now();
     const historyItem = {
       question: currentQuestion,
       answer: candidateResponse,
       evaluation,
-      timestamp: Date.now(),
+      timestamp: nowTs,
     };
 
-    setHistory((prev) => [...prev, historyItem]);
+    const newNoteItem = buildLiveAutoNoteItem({
+      question: currentQuestion,
+      answer: candidateResponse,
+      evaluation,
+      timestamp: nowTs,
+      panelistName: activePanelist.name,
+      mode: answerMode,
+      sandboxResult,
+    });
+
+    const nextHistory = [...history, historyItem];
+    const nextNotes = [...autoNotes, newNoteItem];
+
+    setHistory(nextHistory);
+    setAutoNotes(nextNotes);
     setLatestEvaluation(evaluation);
     setAnswerInput('');
     setSandboxResult(null);
@@ -702,7 +882,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
         }
       }, 900);
     } else {
-      handleFinishInterview();
+      finalizeSession(nextHistory, nextNotes);
     }
   };
 
@@ -719,37 +899,36 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
         if (nextQ.starterCode) setCodeContent(nextQ.starterCode);
       }
     } else {
-      handleFinishInterview();
+      finalizeSession(history, autoNotes);
     }
   };
 
   // Finish Interview
   const handleFinishInterview = () => {
-    setIsTimerRunning(false);
-    setPhase('completed');
-    if (window.speechSynthesis) window.speechSynthesis.cancel();
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-    }
-
-    if (onAppendAudit && activeCandidate) {
-      onAppendAudit(
-        'AI Interviewer',
-        `Completed live online interview session (${roundType})`,
-        `${activeCandidate.name} (${activeCandidate.candidate_id})`
-      );
-    }
+    finalizeSession(history, autoNotes);
   };
 
-  // Save report to Candidate Record
+  // Save / Re-sync report to Candidate Record
   const handleSaveToCandidateRecord = () => {
     if (!activeCandidate) return;
+    const durationMins = Math.max(1, Math.round(sessionTimer / 60));
+    const reportId = autoSavedReportId || `fb-online-${Date.now()}`;
+    setAutoSavedReportId(reportId);
+
     const finalReport = onlineInterviewService.generateFinalReport(
       activeCandidate,
       brief || null,
       history,
-      Math.max(5, Math.round(sessionTimer / 60)),
-      integrityReport.trustIndex
+      durationMins,
+      integrityReport.trustIndex,
+      {
+        id: reportId,
+        roundLabel: `Online AI ${getRoundDisplayLabel()}`,
+        autoNotes,
+        conclusion: conclusionSummary || undefined,
+        recruiterScratchpad,
+        durationSeconds: sessionTimer,
+      }
     );
 
     if (onSaveFeedback) {
@@ -760,10 +939,32 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     if (onAppendAudit) {
       onAppendAudit(
         'System',
-        `Standardized evaluation synced to candidate feedback portfolio (Score: ${finalReport.ratings.technicalDepth * 10}%, Trust: ${integrityReport.trustIndex}%)`,
+        `Standardized evaluation, auto-notes & conclusion synced to candidate portfolio (Score: ${finalReport.evaluationReport?.compositeScore ?? 80}%, Trust: ${integrityReport.trustIndex}%)`,
         `${activeCandidate.name}`
       );
     }
+  };
+
+  const handleCopyNotesMarkdown = () => {
+    if (!conclusionSummary?.formattedNotesMarkdown) return;
+    navigator.clipboard.writeText(conclusionSummary.formattedNotesMarkdown);
+    setNotesCopied(true);
+    setTimeout(() => setNotesCopied(false), 2200);
+  };
+
+  const handleDownloadNotesMarkdown = () => {
+    if (!conclusionSummary?.formattedNotesMarkdown || !activeCandidate) return;
+    const blob = new Blob([conclusionSummary.formattedNotesMarkdown], {
+      type: 'text/markdown;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeCandidate.name.toLowerCase().replace(/\s+/g, '-')}-interview-notes.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   // Copy candidate online portal link
@@ -1742,6 +1943,62 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* Live Auto-Captured Interview Notes */}
+                  <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                        <FileText className="w-4 h-4 text-[#6743ee]" />
+                        <span>Live Auto-Captured Notes</span>
+                      </div>
+                      <span className="text-[10px] font-bold text-[#6743ee] bg-purple-50 px-2 py-0.5 rounded-full border border-purple-200">
+                        {autoNotes.length} {autoNotes.length === 1 ? 'Note' : 'Notes'} Logged
+                      </span>
+                    </div>
+
+                    {autoNotes.length === 0 ? (
+                      <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5 leading-relaxed">
+                        Structured notes automatically capture key points, code results, and follow-up flags as each answer is submitted.
+                      </p>
+                    ) : (
+                      <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                        {autoNotes.map((n, idx) => (
+                          <div
+                            key={n.id}
+                            className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] space-y-1"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-slate-800">
+                                Q{idx + 1} &bull; {n.questionCategory}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-500">
+                                {n.timestamp} &bull; {n.scoreOutOf10}/10
+                              </span>
+                            </div>
+                            <p className="text-slate-600 line-clamp-2">{n.keyPointsCaptured[0] || n.candidateSummary}</p>
+                            {n.concernsOrFollowUps.length > 0 && (
+                              <p className="text-amber-700 font-medium">
+                                Follow-up: {n.concernsOrFollowUps[0]}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                        Recruiter Quick Scratchpad (included in final conclusion)
+                      </label>
+                      <textarea
+                        value={recruiterScratchpad}
+                        onChange={(e) => setRecruiterScratchpad(e.target.value)}
+                        rows={2}
+                        placeholder="Add optional observation or follow-up reminder..."
+                        className="w-full text-[11px] p-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-[#6743ee]"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* Right: Candidate Response Console & Feature 3 Code Sandbox (7 cols) */}
@@ -1970,16 +2227,23 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     <Award className="w-6 h-6" />
                   </div>
                   <div>
-                    <h3 className="font-bold text-slate-900 text-lg">
-                      Multi-Agent Committee Evaluation Complete
-                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-bold text-slate-900 text-lg">
+                        Interview Notes &amp; Final Conclusion Ready
+                      </h3>
+                      {feedbackSaved && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                          Auto-Saved to Candidate Profile
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-slate-500">
                       {activeCandidate.name} &bull; {brief?.job_title || activeCandidate.role} &bull; Session Time: {formatTimer(sessionTimer)}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setPhase('lobby')}
@@ -1988,17 +2252,72 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     Start Another Round
                   </button>
 
+                  {conclusionSummary && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleCopyNotesMarkdown}
+                        className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {notesCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{notesCopied ? 'Copied Notes' : 'Copy Notes'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleDownloadNotesMarkdown}
+                        className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download .md</span>
+                      </button>
+                    </>
+                  )}
+
+                  {history.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isSynthesizingConclusion}
+                      onClick={() =>
+                        void runAIInterviewSynthesis(
+                          history,
+                          autoNotes,
+                          autoSavedReportId || `fb-online-${Date.now()}`,
+                          Math.max(1, Math.round(sessionTimer / 60))
+                        )
+                      }
+                      className="px-3 py-2 bg-purple-50 hover:bg-purple-100 text-[#6743ee] border border-purple-200 rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                    >
+                      <Sparkles className={`w-3.5 h-3.5 ${isSynthesizingConclusion ? 'animate-spin' : ''}`} />
+                      <span>{isSynthesizingConclusion ? 'Synthesizing...' : 'Regenerate AI Conclusion'}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleSaveToCandidateRecord}
-                    disabled={feedbackSaved}
-                    className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                    className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>{feedbackSaved ? 'Saved to Portfolio' : 'Sync to Candidate Record'}</span>
+                    <span>{feedbackSaved ? 'Synced to Portfolio' : 'Sync to Candidate Record'}</span>
                   </button>
                 </div>
               </div>
+
+              {conclusionError && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start justify-between gap-3">
+                  <div>
+                    <strong className="font-bold">Gemini AI Conclusion Notice:</strong> {conclusionError} Baseline auto-captured rubric notes &amp; conclusion are active below.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setConclusionError(null)}
+                    className="text-amber-800 font-semibold shrink-0 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
               {/* Metric Overview Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -2007,9 +2326,10 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     Composite Score
                   </span>
                   <div className="text-3xl font-extrabold text-[#6743ee] mt-1">
-                    {history.length > 0
-                      ? Math.round((history.reduce((acc, h) => acc + h.evaluation.score, 0) / history.length) * 10)
-                      : 85}%
+                    {conclusionSummary?.compositeScore ??
+                      (history.length > 0
+                        ? Math.round((history.reduce((acc, h) => acc + h.evaluation.score, 0) / history.length) * 10)
+                        : activeCandidate.overall_score || 75)}%
                   </div>
                   <span className="text-[11px] text-slate-500 mt-0.5 block">{history.length} responses evaluated</span>
                 </div>
@@ -2019,9 +2339,13 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     Hiring Verdict
                   </span>
                   <div className="text-xl font-extrabold text-emerald-800 mt-1">
-                    Strong Hire
+                    {conclusionSummary?.recommendedOutcome || 'Pending Calibration'}
                   </div>
-                  <span className="text-[11px] text-emerald-600 mt-0.5 block">3-Agent Panel Consensus</span>
+                  <span className="text-[11px] text-emerald-600 mt-0.5 block">
+                    {isSynthesizingConclusion
+                      ? 'Refining with Gemini AI...'
+                      : conclusionSummary?.engine || 'Baseline Rubric Verdict'}
+                  </span>
                 </div>
 
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl">
@@ -2029,9 +2353,11 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     Calibrated Level
                   </span>
                   <div className="text-base font-bold text-slate-900 mt-1">
-                    L6 Staff Track
+                    {conclusionSummary?.calibratedLevel || 'Calibrating Track'}
                   </div>
-                  <span className="text-[11px] text-slate-500 mt-0.5 block">Top quartile candidate</span>
+                  <span className="text-[11px] text-slate-500 mt-0.5 block">
+                    {getRoundDisplayLabel()}
+                  </span>
                 </div>
 
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl">
@@ -2044,6 +2370,112 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                   <span className="text-[11px] text-slate-500 mt-0.5 block">{integrityEvents.length} Integrity flags</span>
                 </div>
               </div>
+
+              {/* Automated Final Interview Conclusion */}
+              {conclusionSummary && (
+                <div className="p-5 rounded-2xl bg-gradient-to-br from-purple-50/60 via-white to-indigo-50/50 border border-purple-200 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-100 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-[#6743ee]" />
+                      <h4 className="font-bold text-slate-900 text-sm">
+                        Automated Interview Conclusion
+                      </h4>
+                    </div>
+                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-100 text-[#6743ee]">
+                      {conclusionSummary.headlineVerdict}
+                    </span>
+                  </div>
+
+                  <p className="text-xs sm:text-sm text-slate-800 leading-relaxed font-medium">
+                    {conclusionSummary.finalConclusion}
+                  </p>
+
+                  <div className="p-3 bg-white/90 border border-slate-200 rounded-xl text-xs text-slate-700">
+                    <strong className="text-slate-900">Decision Rationale:</strong> {conclusionSummary.decisionRationale}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                    <div className="p-3.5 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-2">
+                      <h5 className="font-bold text-emerald-900 uppercase tracking-wider text-[11px]">
+                        Key Strengths Evidenced
+                      </h5>
+                      <ul className="list-disc list-inside space-y-1 text-emerald-950">
+                        {conclusionSummary.keyStrengths.map((s, idx) => (
+                          <li key={idx}>{s}</li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="p-3.5 bg-amber-50/60 border border-amber-200 rounded-xl space-y-2">
+                      <h5 className="font-bold text-amber-900 uppercase tracking-wider text-[11px]">
+                        Risks &amp; Probe Areas
+                      </h5>
+                      <ul className="list-disc list-inside space-y-1 text-amber-950">
+                        {conclusionSummary.areasToProbeOrRisks.length > 0 ? (
+                          conclusionSummary.areasToProbeOrRisks.map((r, idx) => (
+                            <li key={idx}>{r}</li>
+                          ))
+                        ) : (
+                          <li>No blocking risks surfaced in this round.</li>
+                        )}
+                      </ul>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 bg-white border border-purple-200/80 rounded-xl space-y-1.5 text-xs">
+                    <h5 className="font-bold text-[#6743ee] uppercase tracking-wider text-[11px]">
+                      Recommended Next Steps
+                    </h5>
+                    <ol className="list-decimal list-inside space-y-1 text-slate-800">
+                      {conclusionSummary.recommendedNextSteps.map((step, idx) => (
+                        <li key={idx}>{step}</li>
+                      ))}
+                    </ol>
+                  </div>
+                </div>
+              )}
+
+              {/* Structured Auto-Generated Interview Notes */}
+              {autoNotes.length > 0 && (
+                <div className="space-y-3">
+                  <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-[#6743ee]" />
+                    <span>Auto-Generated Interview Notes ({autoNotes.length} Topics)</span>
+                  </h4>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {autoNotes.map((note, idx) => (
+                      <div key={note.id} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">
+                            Q{idx + 1} ({note.questionCategory})
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full font-bold bg-purple-100 text-[#6743ee] text-[11px]">
+                            {note.scoreOutOf10}/10 &bull; {note.timestamp}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-semibold text-slate-700">{note.questionText}</p>
+                        <p className="text-[11px] text-slate-600 bg-white p-2 rounded-lg border border-slate-200/80">
+                          {note.candidateSummary}
+                        </p>
+                        {note.keyPointsCaptured.length > 0 && (
+                          <ul className="list-disc list-inside text-[11px] text-emerald-900 space-y-0.5">
+                            {note.keyPointsCaptured.map((kp, kIdx) => (
+                              <li key={kIdx}>{kp}</li>
+                            ))}
+                          </ul>
+                        )}
+                        {note.concernsOrFollowUps.length > 0 && (
+                          <ul className="list-disc list-inside text-[11px] text-amber-800 space-y-0.5">
+                            {note.concernsOrFollowUps.map((cf, cIdx) => (
+                              <li key={cIdx}>Probe: {cf}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Evaluated Questions History */}
               <div className="space-y-4 pt-2">

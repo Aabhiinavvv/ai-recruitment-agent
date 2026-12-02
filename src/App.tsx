@@ -452,9 +452,14 @@ function AppContent() {
       prev.map((c) => {
         if (c.candidate_id !== candidateId) return c;
         const currentReports = c.interview_feedback_reports || [];
+        const existsIdx = currentReports.findIndex((r) => r.id === feedback.id);
+        const updatedReports =
+          existsIdx >= 0
+            ? currentReports.map((r) => (r.id === feedback.id ? { ...r, ...feedback } : r))
+            : [feedback, ...currentReports];
         return {
           ...c,
-          interview_feedback_reports: [feedback, ...currentReports],
+          interview_feedback_reports: updatedReports,
           stage: c.stage === 'Screening' ? 'Interview' : c.stage,
         };
       })

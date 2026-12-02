@@ -15,6 +15,7 @@ import {
   upsertScheduledInterview,
 } from './src/db/records.ts';
 import { analyzeResumeWithGemini } from './src/services/geminiResumeAnalyzer.ts';
+import { summarizeInterviewWithGemini } from './src/services/geminiInterviewSummarizer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -196,6 +197,59 @@ async function startServer() {
         error instanceof Error
           ? error.message
           : 'Failed to generate AI resume insights.';
+      const status =
+        message.includes('not configured')
+          ? 503
+          : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+            ? 429
+            : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/interview-conclusion', async (req, res) => {
+    try {
+      const {
+        candidateName,
+        targetRole,
+        roundLabel,
+        durationMinutes,
+        integrityTrustScore,
+        recruiterScratchpad,
+        rawNotes,
+        turns,
+      } = req.body || {};
+
+      const hasTurns = Array.isArray(turns) && turns.length > 0;
+      const hasRaw = typeof rawNotes === 'string' && rawNotes.trim().length > 0;
+
+      if (!hasTurns && !hasRaw) {
+        res.status(400).json({
+          error: 'Interview transcript turns or raw notes are required to generate notes and conclusion.',
+        });
+        return;
+      }
+
+      const result = await summarizeInterviewWithGemini({
+        candidateName: typeof candidateName === 'string' ? candidateName : 'Candidate',
+        targetRole: typeof targetRole === 'string' ? targetRole : 'Software Engineer',
+        roundLabel: typeof roundLabel === 'string' ? roundLabel : 'Technical Interview',
+        durationMinutes: typeof durationMinutes === 'number' ? durationMinutes : 25,
+        integrityTrustScore:
+          typeof integrityTrustScore === 'number' ? integrityTrustScore : undefined,
+        recruiterScratchpad:
+          typeof recruiterScratchpad === 'string' ? recruiterScratchpad : undefined,
+        rawNotes: typeof rawNotes === 'string' ? rawNotes : undefined,
+        turns: Array.isArray(turns) ? turns : undefined,
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      console.error('POST /api/ai/interview-conclusion failed:', error);
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Failed to generate AI interview notes and conclusion.';
       const status =
         message.includes('not configured')
           ? 503

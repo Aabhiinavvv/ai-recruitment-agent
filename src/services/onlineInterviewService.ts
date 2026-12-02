@@ -1,11 +1,14 @@
 import {
+  AutoInterviewNoteItem,
   Candidate,
   HiringBrief,
+  InterviewConclusionSummary,
   InterviewRoundFeedback,
   InterviewCompetencyScores,
   StandardizedEvaluationReport,
   InterviewRecommendationType,
 } from '../types';
+import { buildLocalInterviewNotesAndConclusion } from './interviewNotesService';
 
 export interface OnlineInterviewQuestion {
   id: string;
@@ -621,12 +624,38 @@ class SlidingWindowRateLimiter:
       timestamp: number;
     }>,
     sessionDurationMinutes: number = 25,
-    integrityTrustScore: number = 98
+    integrityTrustScore: number = 98,
+    options?: {
+      id?: string;
+      roundLabel?: string;
+      autoNotes?: AutoInterviewNoteItem[];
+      conclusion?: InterviewConclusionSummary;
+      recruiterScratchpad?: string;
+      durationSeconds?: number;
+    }
   ): InterviewRoundFeedback {
+    const builtBaseline =
+      !options?.autoNotes || !options?.conclusion
+        ? buildLocalInterviewNotesAndConclusion({
+            candidate,
+            brief,
+            history,
+            existingNotes: options?.autoNotes,
+            roundLabel: options?.roundLabel || 'Online AI Technical Interview',
+            durationSeconds: options?.durationSeconds ?? sessionDurationMinutes * 60,
+            integrityTrustScore,
+            recruiterScratchpad: options?.recruiterScratchpad,
+          })
+        : null;
+
+    const finalAutoNotes = options?.autoNotes || builtBaseline?.autoNotes || [];
+    const finalConclusion = options?.conclusion || builtBaseline?.conclusion;
+
     const avgScore =
-      history.length > 0
+      finalConclusion?.compositeScore ??
+      (history.length > 0
         ? Math.round((history.reduce((sum, h) => sum + h.evaluation.score, 0) / history.length) * 10)
-        : 80;
+        : 80);
 
     const avgRatings: InterviewCompetencyScores = {
       technicalDepth: Math.round(
@@ -646,47 +675,63 @@ class SlidingWindowRateLimiter:
       ),
     };
 
-    let verdict: InterviewRecommendationType = 'Hire';
-    if (avgScore >= 90) verdict = 'Strong Hire';
-    else if (avgScore >= 78) verdict = 'Hire';
-    else if (avgScore >= 68) verdict = 'Lean Hire';
-    else verdict = 'Lean No Hire';
+    let verdict: InterviewRecommendationType =
+      finalConclusion?.recommendedOutcome || 'Hire';
+    if (!finalConclusion) {
+      if (avgScore >= 90) verdict = 'Strong Hire';
+      else if (avgScore >= 78) verdict = 'Hire';
+      else if (avgScore >= 68) verdict = 'Lean Hire';
+      else verdict = 'Lean No Hire';
+    }
 
-    let calibratedLevel = 'L5 / Senior Software Engineer';
-    if (avgScore >= 90) calibratedLevel = 'L6 / Staff / Principal Track';
-    else if (avgScore < 75) calibratedLevel = 'L4 / Mid-Level Software Engineer';
+    let calibratedLevel =
+      finalConclusion?.calibratedLevel || 'L5 / Senior Software Engineer';
+    if (!finalConclusion) {
+      if (avgScore >= 90) calibratedLevel = 'L6 / Staff / Principal Track';
+      else if (avgScore < 75) calibratedLevel = 'L4 / Mid-Level Software Engineer';
+    }
 
     const standardizedReport: StandardizedEvaluationReport = {
-      executiveSummary: `${candidate.name} completed an interactive online AI interview session with the 3-agent technical committee (Dr. Sarah Lin, Marcus Reynolds, Elena Rostova) for the ${brief?.job_title || candidate.role} position. Demonstrating a composite interview score of ${avgScore}/100 and an integrity trust index of ${integrityTrustScore}%, the candidate calibrated at ${calibratedLevel}. The assessment exhibited rigorous domain competence, rapid problem deconstruction, and structured technical prose.`,
+      executiveSummary:
+        finalConclusion?.finalConclusion ||
+        `${candidate.name} completed an interactive online AI interview session with the 3-agent technical committee (Dr. Sarah Lin, Marcus Reynolds, Elena Rostova) for the ${brief?.job_title || candidate.role} position. Demonstrating a composite interview score of ${avgScore}/100 and an integrity trust index of ${integrityTrustScore}%, the candidate calibrated at ${calibratedLevel}.`,
       calibratedLevel,
       hiringVerdict: verdict,
       compositeScore: avgScore,
       confidenceScorePercent: Math.min(98, Math.round(integrityTrustScore * 0.95)),
-      coreStrengths: [
-        {
-          title: 'Direct Architectural & Technical Rigor',
-          evidence: `Consistently demonstrated clear mental models across ${history.length} evaluated interview topics with panel consensus.`,
-          signalStrength: avgScore >= 85 ? 'Exceptional' : 'Strong',
-        },
-        {
-          title: 'Structured Communication & Trade-Off Awareness',
-          evidence:
-            'Articulated technical choices with explicit consideration of latency, concurrency, and reliability constraints.',
-          signalStrength: 'Strong',
-        },
-      ],
-      riskFactorsOrGaps:
-        avgScore < 80
-          ? [
+      coreStrengths:
+        finalConclusion && finalConclusion.keyStrengths.length > 0
+          ? finalConclusion.keyStrengths.map((s, idx) => ({
+              title: `Strength ${idx + 1}`,
+              evidence: s,
+              signalStrength: avgScore >= 85 ? 'Exceptional' : 'Strong',
+            }))
+          : [
               {
-                concern: 'Edge Case & Disaster Recovery Depth',
-                context:
-                  'Candidate answers focused on the happy path; probe deeper on fallback handling during follow-up.',
-                severity: 'Medium',
-                mitigation: 'Pair candidate with a senior architect during final technical debrief.',
+                title: 'Direct Architectural & Technical Rigor',
+                evidence: `Consistently demonstrated clear mental models across ${history.length} evaluated interview topics with panel consensus.`,
+                signalStrength: avgScore >= 85 ? 'Exceptional' : 'Strong',
               },
-            ]
-          : [],
+            ],
+      riskFactorsOrGaps:
+        finalConclusion && finalConclusion.areasToProbeOrRisks.length > 0
+          ? finalConclusion.areasToProbeOrRisks.map((r) => ({
+              concern: r,
+              context: 'Flagged during automated session conclusion synthesis.',
+              severity: avgScore < 75 ? 'High' : 'Medium',
+              mitigation: 'Probe specifically during debrief or next panel round.',
+            }))
+          : avgScore < 80
+            ? [
+                {
+                  concern: 'Edge Case & Disaster Recovery Depth',
+                  context:
+                    'Candidate answers focused on the happy path; probe deeper on fallback handling during follow-up.',
+                  severity: 'Medium',
+                  mitigation: 'Pair candidate with a senior architect during final technical debrief.',
+                },
+              ]
+            : [],
       competencyEvaluations: [
         {
           competency: 'Technical Depth',
@@ -721,29 +766,34 @@ class SlidingWindowRateLimiter:
         'Establish initial benchmark deliverable targeting end of Month 1 to validate end-to-end service delivery velocity.',
       ],
       recommendedNextSteps:
-        verdict === 'Strong Hire' || verdict === 'Hire'
+        finalConclusion?.recommendedNextSteps?.join(' ') ||
+        (verdict === 'Strong Hire' || verdict === 'Hire'
           ? `Advance candidate to final executive/offer review. Performance comfortably exceeds bar for ${calibratedLevel}.`
-          : `Conduct targeted secondary screen on specific gap competencies before extending offer.`,
+          : `Conduct targeted secondary screen on specific gap competencies before extending offer.`),
       generatedAt: new Date().toLocaleString(),
-      engineVersion: 'AI Online Multi-Agent Panel Interviewer v4.2',
+      engineVersion: finalConclusion?.engine || 'AI Online Multi-Agent Panel Interviewer v4.2',
     };
 
+    const fallbackRawNotes = history
+      .map((h, i) => `[Q${i + 1} (${h.question.interviewerId || 'AI'}): ${h.question.question}]\nAns: ${h.answer}\nScore: ${h.evaluation.score}/10`)
+      .join('\n\n');
+
     return {
-      id: `fb-online-${Date.now()}`,
+      id: options?.id || `fb-online-${Date.now()}`,
       candidateId: candidate.candidate_id,
       candidateName: candidate.name,
       interviewerName: 'AI Virtual Committee (Sarah Lin, Marcus Reynolds, Elena Rostova)',
       interviewerRole: 'Multi-Agent Technical Hiring Panel',
-      roundName: 'Online Live AI Technical & Multi-Agent Committee Interview',
+      roundName: options?.roundLabel || 'Online Live AI Technical & Multi-Agent Committee Interview',
       roundType: 'technical',
       interviewDate: new Date().toISOString().split('T')[0],
       durationMinutes: sessionDurationMinutes,
-      rawNotes: history
-        .map((h, i) => `[Q${i + 1} (${h.question.interviewerId || 'AI'}): ${h.question.question}]\nAns: ${h.answer}\nScore: ${h.evaluation.score}/10`)
-        .join('\n\n'),
+      rawNotes: finalConclusion?.formattedNotesMarkdown || fallbackRawNotes,
       ratings: avgRatings,
       overallRecommendation: verdict,
       evaluationReport: standardizedReport,
+      auto_notes: finalAutoNotes,
+      conclusion: finalConclusion,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };

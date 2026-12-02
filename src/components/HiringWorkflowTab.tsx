@@ -2902,24 +2902,73 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
                       {activeCandidate.interview_feedback_reports &&
                       activeCandidate.interview_feedback_reports.length > 0 ? (
-                        <div className="space-y-2.5">
+                        <div className="space-y-3">
                           {activeCandidate.interview_feedback_reports.map((rep) => (
                             <div
                               key={rep.id}
-                              className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-1.5"
+                              className="p-4 bg-white border border-slate-200 rounded-xl space-y-2.5"
                             >
-                              <div className="flex items-center justify-between">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-semibold text-slate-900">
                                   {rep.roundName} — {rep.overallRecommendation}
                                 </span>
-                                <span className="text-slate-500 tabular-nums">
-                                  Score: {rep.evaluationReport?.compositeScore ?? 85}/100
+                                <span className="text-slate-500 tabular-nums text-xs">
+                                  Score: {rep.conclusion?.compositeScore ?? rep.evaluationReport?.compositeScore ?? 85}/100
                                 </span>
                               </div>
-                              {rep.evaluationReport?.executiveSummary && (
-                                <p className="text-slate-600">
-                                  {rep.evaluationReport.executiveSummary}
-                                </p>
+
+                              {rep.conclusion ? (
+                                <div className="p-3 bg-purple-50/60 border border-purple-200/80 rounded-lg space-y-1.5 text-xs">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-[#6743ee]">
+                                      Interview Conclusion: {rep.conclusion.headlineVerdict}
+                                    </span>
+                                    <span className="text-[10px] text-slate-500">
+                                      {rep.conclusion.engine}
+                                    </span>
+                                  </div>
+                                  <p className="text-slate-700 leading-relaxed">
+                                    {rep.conclusion.finalConclusion}
+                                  </p>
+                                  {rep.conclusion.recommendedNextSteps.length > 0 && (
+                                    <div className="text-[11px] text-slate-700 pt-1 border-t border-purple-100">
+                                      <strong className="text-slate-900">Next Steps:</strong>{' '}
+                                      {rep.conclusion.recommendedNextSteps.join(' • ')}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                rep.evaluationReport?.executiveSummary && (
+                                  <p className="text-slate-600 text-xs">
+                                    {rep.evaluationReport.executiveSummary}
+                                  </p>
+                                )
+                              )}
+
+                              {rep.auto_notes && rep.auto_notes.length > 0 && (
+                                <div className="space-y-1.5 pt-1">
+                                  <span className="text-[11px] font-bold text-slate-700 block">
+                                    Auto-Captured Interview Notes ({rep.auto_notes.length})
+                                  </span>
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                    {rep.auto_notes.map((n, nIdx) => (
+                                      <div
+                                        key={n.id || nIdx}
+                                        className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg text-[11px] space-y-1"
+                                      >
+                                        <div className="flex items-center justify-between font-semibold text-slate-800">
+                                          <span>
+                                            Q{nIdx + 1}: {n.questionCategory}
+                                          </span>
+                                          <span className="text-[#6743ee]">{n.scoreOutOf10}/10</span>
+                                        </div>
+                                        <p className="text-slate-600 line-clamp-2">
+                                          {n.keyPointsCaptured[0] || n.candidateSummary}
+                                        </p>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
                               )}
                             </div>
                           ))}

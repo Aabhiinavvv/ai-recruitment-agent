@@ -497,6 +497,34 @@ export interface StandardizedEvaluationReport {
   engineVersion: string;
 }
 
+export interface AutoInterviewNoteItem {
+  id: string;
+  timestamp: string;
+  questionCategory: string;
+  questionText: string;
+  candidateSummary: string;
+  keyPointsCaptured: string[];
+  concernsOrFollowUps: string[];
+  scoreOutOf10: number;
+  panelistName?: string;
+  mode?: 'voice' | 'text' | 'code';
+}
+
+export interface InterviewConclusionSummary {
+  headlineVerdict: string;
+  finalConclusion: string;
+  recommendedOutcome: InterviewRecommendationType;
+  compositeScore: number;
+  calibratedLevel: string;
+  keyStrengths: string[];
+  areasToProbeOrRisks: string[];
+  decisionRationale: string;
+  recommendedNextSteps: string[];
+  formattedNotesMarkdown: string;
+  engine: string;
+  generatedAt: string;
+}
+
 export interface InterviewRoundFeedback {
   id: string;
   candidateId: string;
@@ -511,6 +539,8 @@ export interface InterviewRoundFeedback {
   ratings: InterviewCompetencyScores;
   overallRecommendation: InterviewRecommendationType;
   evaluationReport?: StandardizedEvaluationReport;
+  auto_notes?: AutoInterviewNoteItem[];
+  conclusion?: InterviewConclusionSummary;
   createdAt: string;
   updatedAt: string;
 }

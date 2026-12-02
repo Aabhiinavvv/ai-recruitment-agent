@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { 
+  AutoInterviewNoteItem,
   Candidate, 
   HiringBrief, 
+  InterviewConclusionSummary,
   InterviewRoundFeedback, 
   StandardizedEvaluationReport, 
   InterviewCompetencyScores, 
@@ -13,6 +15,8 @@ import {
   formatStandardizedReportMarkdown,
   getRecommendationColorTokens 
 } from '../services/interviewFeedbackService';
+import { synthesizeNotesAndConclusionFromRawText } from '../services/interviewNotesService';
+import { fetchAIInterviewConclusion } from '../services/interviewConclusionApi';
 import { 
   X, 
   Sparkles, 
@@ -82,8 +86,12 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
 
   const [recommendation, setRecommendation] = useState<InterviewRecommendationType>('Strong Hire');
   
-  // Generated Report state
+  // Generated Report + Auto Notes & Conclusion state
   const [currentReport, setCurrentReport] = useState<StandardizedEvaluationReport | null>(null);
+  const [autoNotes, setAutoNotes] = useState<AutoInterviewNoteItem[]>([]);
+  const [conclusionSummary, setConclusionSummary] = useState<InterviewConclusionSummary | null>(null);
+  const [isSynthesizingConclusion, setIsSynthesizingConclusion] = useState<boolean>(false);
+  const [conclusionError, setConclusionError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'form' | 'report'>('form');
   const [isCopied, setIsCopied] = useState<boolean>(false);
@@ -113,9 +121,14 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
     setRawNotes(fb.rawNotes);
     setRatings(fb.ratings);
     setRecommendation(fb.overallRecommendation);
+    setAutoNotes(fb.auto_notes || []);
+    setConclusionSummary(fb.conclusion || null);
+    setConclusionError(null);
     if (fb.evaluationReport) {
       setCurrentReport(fb.evaluationReport);
       setActiveTab('report');
+    } else {
+      setCurrentReport(null);
     }
   };
 
@@ -128,6 +141,9 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
     setRecommendation(preset.recommendation);
     setRawNotes(preset.notes);
     setCurrentReport(null);
+    setAutoNotes([]);
+    setConclusionSummary(null);
+    setConclusionError(null);
     setIsSaved(false);
     if (switchToForm) {
       setActiveTab('form');
@@ -138,11 +154,71 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
     setRatings(prev => ({ ...prev, [key]: value }));
   };
 
+  const computeCompositeFromRatings = () => {
+    const vals = Object.values(ratings);
+    return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10);
+  };
+
+  const handleAutoSummarizeNotesAndConclusion = async () => {
+    if (!rawNotes.trim()) return;
+    setIsSynthesizingConclusion(true);
+    setConclusionError(null);
+
+    const composite = computeCompositeFromRatings();
+    const baseline = synthesizeNotesAndConclusionFromRawText({
+      candidate,
+      brief,
+      roundName,
+      durationMinutes,
+      rawNotes,
+      compositeScore: composite,
+      recommendation,
+    });
+    setAutoNotes(baseline.autoNotes);
+    setConclusionSummary(baseline.conclusion);
+
+    try {
+      const aiResult = await fetchAIInterviewConclusion({
+        candidateName: candidate.name,
+        targetRole: brief?.job_title || candidate.role,
+        roundLabel: roundName,
+        durationMinutes,
+        rawNotes,
+      });
+      if (aiResult.autoNotes.length > 0) setAutoNotes(aiResult.autoNotes);
+      setConclusionSummary(aiResult.conclusion);
+    } catch (err: unknown) {
+      setConclusionError(
+        err instanceof Error
+          ? `${err.message} Showing baseline structured notes & conclusion below.`
+          : 'AI synthesis unavailable. Showing baseline structured notes & conclusion below.'
+      );
+    } finally {
+      setIsSynthesizingConclusion(false);
+    }
+  };
+
   const handleGenerateReport = () => {
     if (!rawNotes.trim()) return;
 
     setIsGenerating(true);
-    // Simulate high-fidelity AI synthesis processing
+    const composite = computeCompositeFromRatings();
+    const baseline = synthesizeNotesAndConclusionFromRawText({
+      candidate,
+      brief,
+      roundName,
+      durationMinutes,
+      rawNotes,
+      compositeScore: composite,
+      recommendation,
+    });
+
+    if (!conclusionSummary) {
+      setAutoNotes(baseline.autoNotes);
+      setConclusionSummary(baseline.conclusion);
+    }
+
+    // Generate standardized report immediately and also trigger AI enrichment if desired
     setTimeout(() => {
       const report = generateStandardizedEvaluationReport(
         candidate,
@@ -161,10 +237,24 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
       setIsGenerating(false);
       setActiveTab('report');
       setIsSaved(false);
-    }, 450);
+    }, 350);
   };
 
   const handleSaveToCandidate = () => {
+    const composite = computeCompositeFromRatings();
+    const fallbackStructured =
+      !conclusionSummary && rawNotes.trim()
+        ? synthesizeNotesAndConclusionFromRawText({
+            candidate,
+            brief,
+            roundName,
+            durationMinutes,
+            rawNotes,
+            compositeScore: composite,
+            recommendation,
+          })
+        : null;
+
     const feedbackPayload: InterviewRoundFeedback = {
       id: selectedReportId === 'new' ? `feedback-${Date.now()}` : selectedReportId,
       candidateId: candidate.candidate_id,
@@ -179,6 +269,8 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
       ratings,
       overallRecommendation: recommendation,
       evaluationReport: currentReport || undefined,
+      auto_notes: autoNotes.length > 0 ? autoNotes : fallbackStructured?.autoNotes,
+      conclusion: conclusionSummary || fallbackStructured?.conclusion,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -543,15 +635,30 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
 
               {/* Raw Interview Notes Editor */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                     <BookOpen className="w-4 h-4 text-[#6743ee]" />
                     <span>Raw Interview Notes & Transcript Observations</span>
                     <span className="text-[11px] font-normal text-slate-400">(Required for AI report synthesis)</span>
                   </label>
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    {rawNotes.length} characters • ~{rawNotes.split(/\s+/).filter(Boolean).length} words
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-slate-400 font-mono">
+                      {rawNotes.length} chars • ~{rawNotes.split(/\s+/).filter(Boolean).length} words
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleAutoSummarizeNotesAndConclusion()}
+                      disabled={!rawNotes.trim() || isSynthesizingConclusion}
+                      className="px-3 py-1 bg-purple-50 hover:bg-purple-100 text-[#6743ee] border border-purple-200 rounded-lg text-[11px] font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Sparkles className={`w-3 h-3 ${isSynthesizingConclusion ? 'animate-spin' : ''}`} />
+                      <span>
+                        {isSynthesizingConclusion
+                          ? 'Summarizing...'
+                          : 'Auto-Generate Notes & Conclusion'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   value={rawNotes}
@@ -561,6 +668,25 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
                   placeholder="Paste freeform interview notes, questions asked, candidate answers, code structure, trade-offs analyzed, edge case handling, and communication vibes..."
                 />
               </div>
+
+              {conclusionError && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                  {conclusionError}
+                </div>
+              )}
+
+              {conclusionSummary && (
+                <div className="p-4 bg-purple-50/50 border border-purple-200 rounded-xl space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#6743ee] flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Auto-Generated Conclusion Preview: {conclusionSummary.headlineVerdict}
+                    </span>
+                    <span className="text-[10px] text-slate-500">{conclusionSummary.engine}</span>
+                  </div>
+                  <p className="text-slate-700 leading-relaxed">{conclusionSummary.finalConclusion}</p>
+                </div>
+              )}
 
               {/* Generate Standardized Report Primary Action Banner */}
               <div className="p-4 bg-gradient-to-r from-purple-50 via-indigo-50 to-purple-50 border border-purple-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
@@ -761,6 +887,32 @@ export const InterviewFeedbackModal: React.FC<InterviewFeedbackModalProps> = ({
                         </div>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {/* Auto-Captured Notes & Final Conclusion */}
+                {conclusionSummary && (
+                  <div className="p-4 bg-purple-50/50 border border-purple-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-xs font-bold text-[#5b43d6] uppercase tracking-wider flex items-center gap-1.5">
+                        <Sparkles className="w-4 h-4 text-[#6743ee]" />
+                        Automated Interview Conclusion
+                      </h4>
+                      <span className="text-[10px] text-slate-500">{conclusionSummary.engine}</span>
+                    </div>
+                    <p className="text-xs text-slate-800 leading-relaxed">{conclusionSummary.finalConclusion}</p>
+                    {autoNotes.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        {autoNotes.map((n, idx) => (
+                          <div key={n.id || idx} className="p-2.5 bg-white border border-purple-100 rounded-lg text-[11px] space-y-1">
+                            <div className="font-bold text-slate-800">
+                              Topic {idx + 1}: {n.questionCategory} ({n.scoreOutOf10}/10)
+                            </div>
+                            <p className="text-slate-600">{n.candidateSummary}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
