@@ -14,6 +14,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import {
   fetchGuestPortalSessionApi,
   GuestPortalPublicSession,
   requestGuestConductorProbeApi,
+  runGuestSandboxCodeApi,
   submitGuestPortalAssessmentApi,
 } from '../services/guestPortalApi';
 import type {
@@ -53,6 +55,29 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
   const [conductorAck, setConductorAck] = useState<string | null>(null);
   const [activeFollowUpQuestion, setActiveFollowUpQuestion] = useState<string | null>(null);
   const [pendingMainAnswer, setPendingMainAnswer] = useState<string>('');
+  const [pendingCodeSummary, setPendingCodeSummary] =
+    useState<GuestAnswerRecord['codeExecutionSummary']>(undefined);
+  const [isRunningGuestCode, setIsRunningGuestCode] = useState<boolean>(false);
+  const [guestCodeExecResult, setGuestCodeExecResult] = useState<{
+    success: boolean;
+    language: string;
+    runtimeEngine: string;
+    stdout: string;
+    executionTimeMs: number;
+    compileError?: string;
+    totalPassed: number;
+    totalTests: number;
+    testResults: Array<{
+      id?: string;
+      description: string;
+      input: string;
+      expected: string;
+      actual: string;
+      passed: boolean;
+      durationMs?: number;
+      isEdgeCase?: boolean;
+    }>;
+  } | null>(null);
 
   // Completed answers array
   const [answersRecord, setAnswersRecord] = useState<GuestAnswerRecord[]>([]);
@@ -340,10 +365,34 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
     }
   };
 
+  const handleRunGuestCode = async () => {
+    if (!currentQuestion || !codeText.trim() || isRunningGuestCode) return undefined;
+    setIsRunningGuestCode(true);
+    setErrorMsg(null);
+    try {
+      const execution = await runGuestSandboxCodeApi(token, {
+        questionId: currentQuestion.id,
+        code: codeText,
+        language: currentQuestion.codeLanguage || 'typescript',
+      });
+      setGuestCodeExecResult(execution);
+      return execution;
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to execute code in sandbox right now.'
+      );
+      return undefined;
+    } finally {
+      setIsRunningGuestCode(false);
+    }
+  };
+
   const advanceOrFinish = async (updatedRecords: GuestAnswerRecord[]) => {
     setConductorAck(null);
     setActiveFollowUpQuestion(null);
     setPendingMainAnswer('');
+    setPendingCodeSummary(undefined);
+    setGuestCodeExecResult(null);
     setAnswerText('');
 
     if (currentIdx < questions.length - 1) {
@@ -366,6 +415,29 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
 
   const handleSubmitCurrentResponse = async () => {
     if (!currentQuestion || isProbingTurn) return;
+
+    let effectiveCodeExec = guestCodeExecResult;
+    const guestLang = (currentQuestion.codeLanguage || 'typescript').toLowerCase();
+    if (
+      answerMode === 'code' &&
+      !activeFollowUpQuestion &&
+      !effectiveCodeExec &&
+      codeText.trim() &&
+      (guestLang === 'typescript' || guestLang === 'javascript')
+    ) {
+      const ran = await handleRunGuestCode();
+      if (ran) effectiveCodeExec = ran;
+    }
+
+    const codeExecSummary: GuestAnswerRecord['codeExecutionSummary'] = effectiveCodeExec
+      ? {
+          passed: effectiveCodeExec.totalPassed,
+          total: effectiveCodeExec.totalTests,
+          executionTimeMs: effectiveCodeExec.executionTimeMs,
+          language: effectiveCodeExec.language,
+          compileError: effectiveCodeExec.compileError,
+        }
+      : pendingCodeSummary;
 
     const combinedResponse =
       answerMode === 'code'
@@ -396,6 +468,7 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
         followUpQuestion: activeFollowUpQuestion,
         followUpAnswer: combinedResponse,
         durationSec: turnDuration,
+        ...(codeExecSummary ? { codeExecutionSummary: codeExecSummary } : {}),
       };
       const nextRecords = [...answersRecord, record];
       setAnswersRecord(nextRecords);
@@ -414,6 +487,7 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
 
       if (probe.needsFollowUp && probe.followUpQuestion.trim()) {
         setPendingMainAnswer(combinedResponse);
+        setPendingCodeSummary(codeExecSummary);
         setConductorAck(probe.acknowledgment);
         setActiveFollowUpQuestion(probe.followUpQuestion);
         setAnswerText('');
@@ -427,6 +501,7 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
           answerText: combinedResponse,
           answerMode,
           durationSec: turnDuration,
+          ...(codeExecSummary ? { codeExecutionSummary: codeExecSummary } : {}),
         };
         const nextRecords = [...answersRecord, record];
         setAnswersRecord(nextRecords);
@@ -446,6 +521,7 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
         answerText: combinedResponse,
         answerMode,
         durationSec: turnDuration,
+        ...(codeExecSummary ? { codeExecutionSummary: codeExecSummary } : {}),
       };
       const nextRecords = [...answersRecord, record];
       setAnswersRecord(nextRecords);
@@ -807,14 +883,54 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
                   </div>
 
                   {currentQuestion.answerType === 'code' && !activeFollowUpQuestion && (
-                    <textarea
-                      value={codeText}
-                      onChange={(e) => setCodeText(e.target.value)}
-                      onPaste={handleAnswerPaste}
-                      rows={8}
-                      placeholder="Write your solution code here..."
-                      className="w-full text-xs p-3 bg-slate-950 text-emerald-400 font-mono rounded-xl border border-slate-800 focus:outline-none focus:ring-1 focus:ring-[#6743ee] leading-relaxed"
-                    />
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          Isolated Node VM Verification ({(currentQuestion.codeLanguage || 'typescript').toUpperCase()})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRunGuestCode()}
+                          disabled={isRunningGuestCode || !codeText.trim()}
+                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-white" />
+                          <span>{isRunningGuestCode ? 'Executing VM...' : 'Run Code & Verify Tests'}</span>
+                        </button>
+                      </div>
+
+                      <textarea
+                        value={codeText}
+                        onChange={(e) => setCodeText(e.target.value)}
+                        onPaste={handleAnswerPaste}
+                        rows={8}
+                        placeholder="Write your solution code here..."
+                        className="w-full text-xs p-3 bg-slate-950 text-emerald-400 font-mono rounded-xl border border-slate-800 focus:outline-none focus:ring-1 focus:ring-[#6743ee] leading-relaxed"
+                      />
+
+                      {guestCodeExecResult && (
+                        <div className="p-3 bg-slate-900 text-slate-200 rounded-xl text-xs space-y-2 font-mono border border-slate-800">
+                          <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                            <span className="font-bold text-slate-400 text-[10px] uppercase flex items-center gap-1">
+                              <Terminal className="w-3 h-3 text-emerald-400" />
+                              {guestCodeExecResult.runtimeEngine} ({guestCodeExecResult.executionTimeMs}ms)
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                guestCodeExecResult.success
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-rose-500/20 text-rose-300'
+                              }`}
+                            >
+                              {guestCodeExecResult.totalPassed} / {guestCodeExecResult.totalTests} Passed
+                            </span>
+                          </div>
+                          <pre className="text-[11px] leading-snug whitespace-pre-wrap text-slate-300 max-h-32 overflow-y-auto">
+                            {guestCodeExecResult.stdout}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   <textarea

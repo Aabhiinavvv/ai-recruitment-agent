@@ -64,6 +64,7 @@ export function buildLiveAutoNoteItem(params: {
   answer: string;
   evaluation: CandidateAnswerEvaluation;
   timestamp?: number;
+  recordingOffsetSec?: number;
   panelistName?: string;
   mode?: 'voice' | 'text' | 'code';
   sandboxResult?: SandboxExecutionResult | null;
@@ -73,6 +74,7 @@ export function buildLiveAutoNoteItem(params: {
     answer,
     evaluation,
     timestamp = Date.now(),
+    recordingOffsetSec,
     panelistName,
     mode = 'text',
     sandboxResult,
@@ -123,6 +125,7 @@ export function buildLiveAutoNoteItem(params: {
   return {
     id: `note-${timestamp}-${Math.random().toString(36).slice(2, 6)}`,
     timestamp: timeLabel,
+    ...(typeof recordingOffsetSec === 'number' ? { recordingOffsetSec } : {}),
     questionCategory: question.category,
     questionText: question.question,
     candidateSummary: cleanExcerpt(answer, 210),

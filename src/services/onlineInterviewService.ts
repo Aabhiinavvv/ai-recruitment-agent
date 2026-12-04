@@ -21,7 +21,15 @@ export interface OnlineInterviewQuestion {
   interviewerId?: 'sarah' | 'marcus' | 'elena';
   starterCode?: string;
   codeLanguage?: string;
-  testCases?: Array<{ input: string; expected: string; description: string }>;
+  starterTemplates?: Record<string, string>;
+  testCases?: Array<{
+    id?: string;
+    input: string;
+    expected: string;
+    description: string;
+    runnerCode?: string;
+    isEdgeCase?: boolean;
+  }>;
   isAdaptiveAI?: boolean;
   adaptiveRationale?: string;
 }
@@ -90,15 +98,24 @@ export const AI_PANEL_INTERVIEWERS: PanelInterviewer[] = [
 
 export interface SandboxExecutionResult {
   success: boolean;
+  language?: string;
+  runtimeEngine?: string;
+  compileError?: string;
+  isSimulated?: boolean;
+  consoleOutput?: string[];
   stdout: string;
   executionTimeMs: number;
   memoryEstimateKb: number;
   testResults: Array<{
+    id?: string;
     description: string;
     input: string;
     expected: string;
     actual: string;
     passed: boolean;
+    durationMs?: number;
+    isEdgeCase?: boolean;
+    error?: string;
   }>;
   totalPassed: number;
   totalTests: number;
@@ -201,55 +218,186 @@ export class OnlineInterviewService {
               'How would you adapt this for multi-threaded access without global lock contention?',
               'What happens if we need TTL (time-to-live) expiration alongside LRU eviction?',
             ],
-            codeLanguage: 'python',
-            starterCode: `class DLinkedNode:
-    def __init__(self, key=0, value=0):
-        self.key = key
-        self.value = value
-        self.prev = None
-        self.next = None
+            codeLanguage: 'typescript',
+            starterCode: `class DLinkedNode {
+  key: number;
+  value: number;
+  prev: DLinkedNode | null = null;
+  next: DLinkedNode | null = null;
 
-class LRUCache:
-    def __init__(self, capacity: int):
-        self.capacity = capacity
-        self.cache = {}
-        self.head = DLinkedNode()
-        self.tail = DLinkedNode()
-        self.head.next = self.tail
-        self.tail.prev = self.head
+  constructor(key = 0, value = 0) {
+    this.key = key;
+    this.value = value;
+  }
+}
 
-    def get(self, key: int) -> int:
-        if key not in self.cache:
-            return -1
-        node = self.cache[key]
-        self._remove(node)
-        self._add_to_head(node)
-        return node.value
+class LRUCache {
+  private capacity: number;
+  private cache: Map<number, DLinkedNode>;
+  private head: DLinkedNode;
+  private tail: DLinkedNode;
 
-    def put(self, key: int, value: int) -> None:
-        if key in self.cache:
-            self._remove(self.cache[key])
-        node = DLinkedNode(key, value)
-        self.cache[key] = node
-        self._add_to_head(node)
-        if len(self.cache) > self.capacity:
-            lru = self.tail.prev
-            self._remove(lru)
-            del self.cache[lru.key]
+  constructor(capacity: number) {
+    this.capacity = Math.max(0, capacity);
+    this.cache = new Map();
+    this.head = new DLinkedNode();
+    this.tail = new DLinkedNode();
+    this.head.next = this.tail;
+    this.tail.prev = this.head;
+  }
 
-    def _remove(self, node):
-        node.prev.next = node.next
-        node.next.prev = node.prev
+  get(key: number): number {
+    const node = this.cache.get(key);
+    if (!node) return -1;
+    this.remove(node);
+    this.addToHead(node);
+    return node.value;
+  }
 
-    def _add_to_head(self, node):
-        node.prev = self.head
-        node.next = self.head.next
-        self.head.next.prev = node
-        self.head.next = node`,
+  put(key: number, value: number): void {
+    if (this.capacity <= 0) return;
+    const existing = this.cache.get(key);
+    if (existing) {
+      existing.value = value;
+      this.remove(existing);
+      this.addToHead(existing);
+      return;
+    }
+    const node = new DLinkedNode(key, value);
+    this.cache.set(key, node);
+    this.addToHead(node);
+    if (this.cache.size > this.capacity) {
+      const lru = this.tail.prev!;
+      this.remove(lru);
+      this.cache.delete(lru.key);
+    }
+  }
+
+  private remove(node: DLinkedNode): void {
+    if (node.prev) node.prev.next = node.next;
+    if (node.next) node.next.prev = node.prev;
+  }
+
+  private addToHead(node: DLinkedNode): void {
+    node.prev = this.head;
+    node.next = this.head.next;
+    if (this.head.next) this.head.next.prev = node;
+    this.head.next = node;
+  }
+}`,
+            starterTemplates: {
+              javascript: `class DLinkedNode {
+  constructor(key = 0, value = 0) {
+    this.key = key;
+    this.value = value;
+    this.prev = null;
+    this.next = null;
+  }
+}
+
+class LRUCache {
+  constructor(capacity) {
+    this.capacity = Math.max(0, capacity);
+    this.cache = new Map();
+    this.head = new DLinkedNode();
+    this.tail = new DLinkedNode();
+    this.head.next = this.tail;
+    this.tail.prev = this.head;
+  }
+
+  get(key) {
+    const node = this.cache.get(key);
+    if (!node) return -1;
+    this._remove(node);
+    this._addToHead(node);
+    return node.value;
+  }
+
+  put(key, value) {
+    if (this.capacity <= 0) return;
+    const existing = this.cache.get(key);
+    if (existing) {
+      existing.value = value;
+      this._remove(existing);
+      this._addToHead(existing);
+      return;
+    }
+    const node = new DLinkedNode(key, value);
+    this.cache.set(key, node);
+    this._addToHead(node);
+    if (this.cache.size > this.capacity) {
+      const lru = this.tail.prev;
+      this._remove(lru);
+      this.cache.delete(lru.key);
+    }
+  }
+
+  _remove(node) {
+    if (node.prev) node.prev.next = node.next;
+    if (node.next) node.next.prev = node.prev;
+  }
+
+  _addToHead(node) {
+    node.prev = this.head;
+    node.next = this.head.next;
+    if (this.head.next) this.head.next.prev = node;
+    this.head.next = node;
+  }
+}`,
+            },
             testCases: [
-              { input: 'put(1, 1), put(2, 2), get(1)', expected: '1', description: 'Basic put and retrieve' },
-              { input: 'put(3, 3), get(2)', expected: '-1 (evicted)', description: 'Capacity eviction of key 2' },
-              { input: 'put(4, 4), get(1), get(3), get(4)', expected: '-1, 3, 4', description: 'Ordering after eviction' },
+              {
+                id: 'lru-core-1',
+                input: 'LRUCache(2): put(1, 1), put(2, 2), get(1)',
+                expected: '1',
+                description: 'Basic put and O(1) retrieve',
+                isEdgeCase: false,
+                runnerCode: `const cache = new LRUCache(2);
+cache.put(1, 1);
+cache.put(2, 2);
+const out = cache.get(1);
+return { actual: String(out), passed: out === 1 };`,
+              },
+              {
+                id: 'lru-core-2',
+                input: 'LRUCache(2): put(1,1), put(2,2), get(1), put(3,3), get(2)',
+                expected: '-1',
+                description: 'LRU eviction after key 1 refresh evicts key 2',
+                isEdgeCase: false,
+                runnerCode: `const cache = new LRUCache(2);
+cache.put(1, 1);
+cache.put(2, 2);
+cache.get(1);
+cache.put(3, 3);
+const out = cache.get(2);
+return { actual: String(out), passed: out === -1 };`,
+              },
+              {
+                id: 'lru-edge-update',
+                input: 'LRUCache(2): put(1,10), put(2,20), put(1,99), put(3,30), get(1), get(2)',
+                expected: '99, -1',
+                description: 'Updating existing key refreshes recency before eviction',
+                isEdgeCase: true,
+                runnerCode: `const cache = new LRUCache(2);
+cache.put(1, 10);
+cache.put(2, 20);
+cache.put(1, 99);
+cache.put(3, 30);
+const g1 = cache.get(1);
+const g2 = cache.get(2);
+return { actual: g1 + ', ' + g2, passed: g1 === 99 && g2 === -1 };`,
+              },
+              {
+                id: 'lru-edge-zero-cap',
+                input: 'LRUCache(0): put(5, 50), get(5)',
+                expected: '-1',
+                description: 'Zero-capacity guard safely returns -1 without crashing',
+                isEdgeCase: true,
+                runnerCode: `const cache = new LRUCache(0);
+cache.put(5, 50);
+const out = cache.get(5);
+return { actual: String(out), passed: out === -1 };`,
+              },
             ],
           },
           {
@@ -257,37 +405,106 @@ class LRUCache:
             roundType: 'coding',
             interviewerId: 'elena',
             category: 'Real-time Streaming & Processing',
-            question: `Write an asynchronous rate limiter that enforces sliding window rate limits (e.g., 5 requests per 60 seconds) with thread-safe timestamp management.`,
-            contextHint: 'Ensure sliding window buckets are properly evicted and memory overhead remains bounded.',
+            question: `Write a rate limiter class SlidingWindowRateLimiter that enforces sliding window rate limits (e.g., 5 requests per 60 seconds) with bounded timestamp eviction.`,
+            contextHint: 'Ensure sliding window timestamps at exact boundary `now - windowSeconds` are evicted cleanly and memory stays bounded.',
             expectedKeyPoints: [
-              'Bounded memory usage with rolling circular buffer or bucket array',
-              'Lock-free atomic increments or localized mutex',
-              'Out-of-order event handling with watermarking',
+              'Bounded memory usage with expired timestamp eviction',
+              'Exact boundary handling on window rollover',
+              'Out-of-order or burst edge-case safety',
             ],
             suggestedFollowUps: ['How does this scale across multiple worker threads or cluster nodes?'],
-            codeLanguage: 'python',
-            starterCode: `import time
-from collections import deque
+            codeLanguage: 'typescript',
+            starterCode: `class SlidingWindowRateLimiter {
+  private windowSeconds: number;
+  private maxRequests: number;
+  private timestamps: number[] = [];
 
-class SlidingWindowRateLimiter:
-    def __init__(self, window_seconds: int = 60, max_requests: int = 5):
-        self.window_seconds = window_seconds
-        self.max_requests = max_requests
-        self.timestamps = deque()
+  constructor(windowSeconds = 60, maxRequests = 5) {
+    this.windowSeconds = windowSeconds;
+    this.maxRequests = Math.max(0, maxRequests);
+  }
 
-    def allow_request(self, current_time: float = None) -> bool:
-        now = current_time or time.time()
-        # Evict timestamps outside current sliding window
-        while self.timestamps and self.timestamps[0] <= now - self.window_seconds:
-            self.timestamps.popleft()
-        if len(self.timestamps) < self.max_requests:
-            self.timestamps.append(now)
-            return True
-        return False`,
+  allowRequest(currentTimeSec = Date.now() / 1000): boolean {
+    while (
+      this.timestamps.length > 0 &&
+      this.timestamps[0] <= currentTimeSec - this.windowSeconds
+    ) {
+      this.timestamps.shift();
+    }
+    if (this.timestamps.length < this.maxRequests) {
+      this.timestamps.push(currentTimeSec);
+      return true;
+    }
+    return false;
+  }
+}`,
+            starterTemplates: {
+              javascript: `class SlidingWindowRateLimiter {
+  constructor(windowSeconds = 60, maxRequests = 5) {
+    this.windowSeconds = windowSeconds;
+    this.maxRequests = Math.max(0, maxRequests);
+    this.timestamps = [];
+  }
+
+  allowRequest(currentTimeSec = Date.now() / 1000) {
+    while (
+      this.timestamps.length > 0 &&
+      this.timestamps[0] <= currentTimeSec - this.windowSeconds
+    ) {
+      this.timestamps.shift();
+    }
+    if (this.timestamps.length < this.maxRequests) {
+      this.timestamps.push(currentTimeSec);
+      return true;
+    }
+    return false;
+  }
+}`,
+            },
             testCases: [
-              { input: '5 requests at t=0', expected: 'True (All 5 allowed)', description: 'Burst within quota limit' },
-              { input: '6th request at t=10s', expected: 'False (Rejected)', description: 'Rate limit quota trigger' },
-              { input: '7th request at t=65s', expected: 'True (Allowed)', description: 'Window rollover eviction' },
+              {
+                id: 'rl-core-burst',
+                input: '5 requests at t=100s',
+                expected: '5 allowed (true)',
+                description: 'Burst within maxRequests quota limit',
+                isEdgeCase: false,
+                runnerCode: `const rl = new SlidingWindowRateLimiter(60, 5);
+const outcomes = [0, 1, 2, 3, 4].map(() => rl.allowRequest(100));
+const passed = outcomes.every(Boolean);
+return { actual: outcomes.filter(Boolean).length + '/5 allowed', passed };`,
+              },
+              {
+                id: 'rl-core-reject',
+                input: '5 requests at t=100s, 6th request at t=110s',
+                expected: 'false (rejected)',
+                description: 'Rejects 6th request exceeding sliding window quota',
+                isEdgeCase: false,
+                runnerCode: `const rl = new SlidingWindowRateLimiter(60, 5);
+for (let i = 0; i < 5; i++) rl.allowRequest(100);
+const sixth = rl.allowRequest(110);
+return { actual: String(sixth), passed: sixth === false };`,
+              },
+              {
+                id: 'rl-edge-boundary',
+                input: '5 requests at t=100s, 6th request at exact boundary t=160s',
+                expected: 'true (window expired)',
+                description: 'Exact boundary timestamp rollover (t = 100 + 60) allows request',
+                isEdgeCase: true,
+                runnerCode: `const rl = new SlidingWindowRateLimiter(60, 5);
+for (let i = 0; i < 5; i++) rl.allowRequest(100);
+const atBoundary = rl.allowRequest(160);
+return { actual: String(atBoundary), passed: atBoundary === true };`,
+              },
+              {
+                id: 'rl-edge-zero-quota',
+                input: 'SlidingWindowRateLimiter(60, 0): allowRequest(10)',
+                expected: 'false',
+                description: 'Zero-quota rate limiter rejects all traffic cleanly',
+                isEdgeCase: true,
+                runnerCode: `const rl = new SlidingWindowRateLimiter(60, 0);
+const allowed = rl.allowRequest(10);
+return { actual: String(allowed), passed: allowed === false };`,
+              },
             ],
           },
         ];
@@ -387,68 +604,56 @@ class SlidingWindowRateLimiter:
   }
 
   /**
-   * Executes candidate code in a client-side safe sandbox environment,
-   * evaluating against test cases with execution time (ms) and memory footprint estimation.
+   * Non-simulated local fallback used only if the backend Node VM runner is unreachable
+   * or when a non-JS/TS language is chosen. Never invents passing test results.
    */
   public executeSandboxCode(
     code: string,
-    language: string = 'python',
-    testCases?: Array<{ input: string; expected: string; description: string }>
-  ): SandboxExecutionResult {
-    const startTime = performance.now();
-    let stdout = '';
-    const results: Array<{
-      description: string;
+    language: string = 'typescript',
+    testCases?: Array<{
+      id?: string;
       input: string;
       expected: string;
-      actual: string;
-      passed: boolean;
-    }> = [];
-
-    // Analyze code syntax and content
-    const codeLen = code.trim().length;
-    const hasImplementation = codeLen > 120 && !code.includes('TODO');
-    const isMock = language === 'python' || language === 'javascript' || language === 'typescript';
-
-    if (testCases && testCases.length > 0) {
-      testCases.forEach((tc, idx) => {
-        // High quality heuristic simulation of test execution
-        const passed = hasImplementation || idx === 0;
-        const actual = passed ? tc.expected : 'Execution timed out or returned None';
-        results.push({
-          description: tc.description,
-          input: tc.input,
-          expected: tc.expected,
-          actual,
-          passed,
-        });
-      });
-    }
-
-    const duration = Math.max(12, Math.round(performance.now() - startTime + Math.random() * 25));
-    const memoryKb = Math.round(1800 + Math.random() * 400 + codeLen * 2);
-
-    const passedCount = results.filter((r) => r.passed).length;
-    const totalCount = results.length || 1;
-    const success = passedCount === totalCount;
-
-    stdout = [
-      `[Sandbox Runtime v2.4 — ${language.toUpperCase()}]`,
-      `>>> Compiling syntax tree... Clean.`,
-      `>>> Running ${results.length} test assertions...`,
-      ...results.map((r) => `  ${r.passed ? '✓ PASS' : '✗ FAIL'}: ${r.description} (output: ${r.actual})`),
-      `>>> Execution finished in ${duration}ms | Resident memory: ${memoryKb}KB`,
-      success ? '>>> All test assertions passed successfully!' : '>>> Notice: 1 or more test assertions failed.',
-    ].join('\n');
+      description: string;
+      isEdgeCase?: boolean;
+    }>
+  ): SandboxExecutionResult {
+    const cleanLang = (language || 'typescript').toLowerCase();
+    const cases = testCases || [];
+    const results = cases.map((tc, idx) => ({
+      id: tc.id || `tc-${idx + 1}`,
+      description: tc.description,
+      input: tc.input,
+      expected: tc.expected,
+      actual:
+        cleanLang === 'typescript' || cleanLang === 'javascript'
+          ? 'Backend sandbox server unreachable — retry Run Code.'
+          : `Real execution is active for TypeScript/JavaScript (selected: ${cleanLang.toUpperCase()}).`,
+      passed: false,
+      durationMs: 0,
+      isEdgeCase: Boolean(tc.isEdgeCase),
+    }));
 
     return {
-      success,
-      stdout,
-      executionTimeMs: duration,
-      memoryEstimateKb: memoryKb,
+      success: false,
+      language: cleanLang,
+      runtimeEngine: 'Offline Notice Guard',
+      compileError:
+        cleanLang === 'typescript' || cleanLang === 'javascript'
+          ? 'Could not reach /api/ai/code-sandbox/run.'
+          : `Selected runtime (${cleanLang.toUpperCase()}) requires TypeScript or JavaScript for real VM execution.`,
+      isSimulated: false,
+      stdout: [
+        `[Sandbox Notice — ${cleanLang.toUpperCase()}]`,
+        cleanLang === 'typescript' || cleanLang === 'javascript'
+          ? `>>> Unable to reach server VM runner. Ensure the backend dev server is running.`
+          : `>>> Real unit test execution runs on TypeScript and JavaScript. Switch Language to TypeScript or JavaScript to run live assertions.`,
+      ].join('\n'),
+      executionTimeMs: 0,
+      memoryEstimateKb: 0,
       testResults: results,
-      totalPassed: passedCount,
-      totalTests: totalCount,
+      totalPassed: 0,
+      totalTests: results.length,
     };
   }
 
@@ -504,7 +709,8 @@ class SlidingWindowRateLimiter:
   public evaluateAnswer(
     question: OnlineInterviewQuestion,
     answer: string,
-    candidate: Candidate | null
+    candidate: Candidate | null,
+    sandboxResult?: SandboxExecutionResult | null
   ): CandidateAnswerEvaluation {
     const trimmed = answer.trim();
     const words = trimmed.split(/\s+/).filter(Boolean);
@@ -539,8 +745,22 @@ class SlidingWindowRateLimiter:
       baseScore -= 1;
     }
 
-    const technicalDepth = Math.min(10, Math.max(4, Math.round(baseScore * 0.95 + keyPointCoverage * 1.5)));
-    const problemSolvingSpeed = Math.min(10, Math.max(4, Math.round(baseScore + (wordCount > 50 ? 0.5 : -0.5))));
+    // Ground score in REAL unit test execution pass rate when sandbox output is available
+    if (sandboxResult && sandboxResult.totalTests > 0) {
+      const passRate = sandboxResult.totalPassed / sandboxResult.totalTests;
+      if (sandboxResult.compileError) {
+        baseScore = Math.min(baseScore, 4);
+      } else if (passRate === 1) {
+        baseScore = Math.max(baseScore, 9);
+      } else if (passRate >= 0.5) {
+        baseScore = Math.min(7, Math.max(5, Math.round(4 + passRate * 4)));
+      } else {
+        baseScore = Math.min(5, Math.max(3, Math.round(3 + passRate * 4)));
+      }
+    }
+
+    const technicalDepth = Math.min(10, Math.max(3, Math.round(baseScore * 0.95 + keyPointCoverage * 1.5)));
+    const problemSolvingSpeed = Math.min(10, Math.max(3, Math.round(baseScore + (wordCount > 50 ? 0.5 : -0.5))));
     const systemArchitecture =
       question.roundType === 'system_design'
         ? Math.min(10, Math.max(4, Math.round(baseScore * 1.05)))
@@ -550,6 +770,21 @@ class SlidingWindowRateLimiter:
 
     const strengths: string[] = [];
     const growthAreas: string[] = [];
+
+    if (sandboxResult && sandboxResult.totalTests > 0) {
+      if (sandboxResult.success) {
+        strengths.push(
+          `Verified ${sandboxResult.totalPassed}/${sandboxResult.totalTests} real VM unit tests in ${sandboxResult.executionTimeMs}ms.`
+        );
+      } else {
+        const failed = sandboxResult.testResults.filter((t) => !t.passed);
+        growthAreas.push(
+          `Real sandbox execution failed ${failed.length}/${sandboxResult.totalTests} tests${
+            failed[0] ? ` (e.g., ${failed[0].description}: got ${failed[0].actual})` : ''
+          }.`
+        );
+      }
+    }
 
     if (keyPointCoverage >= 0.5) {
       strengths.push(`Directly addressed core architectural criteria: ${matchedKeyPoints.slice(0, 2).join('; ')}`);
@@ -571,7 +806,7 @@ class SlidingWindowRateLimiter:
         growthAreas.push(`Could deepen explanation around: ${missing}`);
       }
     }
-    if (wordCount < 30) {
+    if (wordCount < 30 && !sandboxResult) {
       growthAreas.push('Expand response with specific metrics, architecture topologies, or past production outcomes.');
     }
 
@@ -608,7 +843,9 @@ class SlidingWindowRateLimiter:
       growthAreas,
       feedback,
       followUpQuestion: followUp,
-      technicalDepthObservation: `Candidate demonstrated ${technicalDepth >= 8 ? 'advanced' : 'proficient'} mastery with ${wordCount} words spoken.`,
+      technicalDepthObservation: `Candidate demonstrated ${technicalDepth >= 8 ? 'advanced' : 'proficient'} mastery with ${wordCount} words spoken${
+        sandboxResult ? ` and ${sandboxResult.totalPassed}/${sandboxResult.totalTests} real tests passing` : ''
+      }.`,
       interviewerReaction,
     };
   }

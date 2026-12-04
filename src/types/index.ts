@@ -500,6 +500,7 @@ export interface StandardizedEvaluationReport {
 export interface AutoInterviewNoteItem {
   id: string;
   timestamp: string;
+  recordingOffsetSec?: number;
   questionCategory: string;
   questionText: string;
   candidateSummary: string;
@@ -601,6 +602,14 @@ export interface GuestPortalQuestion {
   answerType: 'voice_or_text' | 'code';
   starterCode?: string;
   codeLanguage?: string;
+  testCases?: Array<{
+    id?: string;
+    description: string;
+    input: string;
+    expected: string;
+    runnerCode?: string;
+    isEdgeCase?: boolean;
+  }>;
 }
 
 export interface GuestIntegrityEvent {
@@ -628,6 +637,13 @@ export interface GuestAnswerRecord {
   followUpQuestion?: string;
   followUpAnswer?: string;
   durationSec: number;
+  codeExecutionSummary?: {
+    passed: number;
+    total: number;
+    executionTimeMs: number;
+    language: string;
+    compileError?: string;
+  };
 }
 
 export interface GuestPortalSubmissionPayload {

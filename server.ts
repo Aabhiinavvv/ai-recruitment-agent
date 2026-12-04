@@ -34,6 +34,16 @@ import {
   runGuestConductorProbe,
 } from './src/services/geminiGuestPortalAgent.ts';
 import { runFullPipelineAutopilotOrchestrator } from './src/services/geminiPipelineOrchestrator.ts';
+import { runVoiceNotesSafetyAgentWithGemini } from './src/services/geminiVoiceNotesSafetyAgent.ts';
+import { executeRealJsTsSandbox } from './src/services/codeSandboxRunner.ts';
+import {
+  generateExecutableEdgeTestsWithGemini,
+  runCodeVerifierAgentWithGemini,
+} from './src/services/geminiCodeVerifierAgent.ts';
+import {
+  runFollowUpEmailAgentWithGemini,
+  runSideBySideComparisonAgentWithGemini,
+} from './src/services/geminiDebriefFollowUpAgent.ts';
 import type {
   GuestAnswerRecord,
   GuestIntegrityEvent,
@@ -489,6 +499,253 @@ async function startServer() {
     }
   });
 
+  app.post('/api/ai/voice-notes-safety-agent', async (req, res) => {
+    try {
+      const {
+        candidateName,
+        targetRole,
+        panelistName,
+        questionCategory,
+        originalQuestion,
+        candidateAnswer,
+        probeQuestion,
+        probeType,
+        probeRationale,
+        detectedGaps,
+        ttsAvailable,
+        voiceEnabled,
+      } = req.body || {};
+
+      if (typeof probeQuestion !== 'string' || !probeQuestion.trim()) {
+        res.status(400).json({
+          error: 'Probe follow-up question is required for the Voice, Notes & Safety Agent.',
+        });
+        return;
+      }
+
+      const result = await runVoiceNotesSafetyAgentWithGemini({
+        candidateName: typeof candidateName === 'string' && candidateName.trim() ? candidateName.trim().slice(0, 120) : 'Candidate',
+        targetRole: typeof targetRole === 'string' && targetRole.trim() ? targetRole.trim().slice(0, 120) : 'Software Engineer',
+        panelistName: typeof panelistName === 'string' && panelistName.trim() ? panelistName.trim().slice(0, 80) : 'AI Panelist',
+        questionCategory: typeof questionCategory === 'string' && questionCategory.trim() ? questionCategory.trim().slice(0, 80) : 'Technical',
+        originalQuestion: typeof originalQuestion === 'string' ? originalQuestion : '',
+        candidateAnswer: typeof candidateAnswer === 'string' ? candidateAnswer : '',
+        probeQuestion,
+        probeType: typeof probeType === 'string' ? probeType : 'follow_up',
+        probeRationale: typeof probeRationale === 'string' ? probeRationale : '',
+        detectedGaps: Array.isArray(detectedGaps) ? detectedGaps.map(String).slice(0, 5) : undefined,
+        ttsAvailable: Boolean(ttsAvailable),
+        voiceEnabled: Boolean(voiceEnabled),
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/voice-notes-safety-agent',
+        error,
+        'Failed to run Voice Playback, Notes Capture & Fallback Safety Agent.'
+      );
+    }
+  });
+
+  app.post('/api/ai/code-sandbox/run', async (req, res) => {
+    try {
+      const {
+        code,
+        language,
+        testCases,
+        questionPrompt,
+        targetRole,
+        candidateName,
+        runAgentReview,
+      } = req.body || {};
+
+      if (typeof code !== 'string' || !code.trim()) {
+        res.status(400).json({ error: 'Code source is required to execute tests.' });
+        return;
+      }
+
+      const execution = executeRealJsTsSandbox({
+        code,
+        language: typeof language === 'string' ? language : 'typescript',
+        testCases: Array.isArray(testCases) ? testCases : [],
+      });
+
+      let agentReport = null;
+      let agentError: string | undefined;
+
+      if (
+        runAgentReview !== false &&
+        (execution.language === 'typescript' || execution.language === 'javascript')
+      ) {
+        try {
+          agentReport = await runCodeVerifierAgentWithGemini({
+            questionPrompt:
+              typeof questionPrompt === 'string' && questionPrompt.trim()
+                ? questionPrompt
+                : 'Technical Coding Assessment',
+            targetRole:
+              typeof targetRole === 'string' && targetRole.trim()
+                ? targetRole
+                : 'Software Engineer',
+            candidateName:
+              typeof candidateName === 'string' && candidateName.trim()
+                ? candidateName
+                : 'Candidate',
+            language: execution.language,
+            code,
+            execution,
+          });
+        } catch (err: unknown) {
+          agentError =
+            err instanceof Error
+              ? err.message
+              : 'Code Verifier Agent unavailable right now.';
+        }
+      }
+
+      res.json({
+        execution,
+        agentReport,
+        ...(agentError ? { agentError } : {}),
+      });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/code-sandbox/run failed:', error);
+      res.status(500).json({ error: 'Code sandbox execution failed unexpectedly.' });
+    }
+  });
+
+  app.post('/api/ai/code-sandbox/generate-tests', async (req, res) => {
+    try {
+      const { questionPrompt, code, language } = req.body || {};
+      if (typeof code !== 'string' || !code.trim()) {
+        res.status(400).json({ error: 'Candidate code is required to synthesize edge tests.' });
+        return;
+      }
+
+      const tests = await generateExecutableEdgeTestsWithGemini({
+        questionPrompt:
+          typeof questionPrompt === 'string' && questionPrompt.trim()
+            ? questionPrompt
+            : 'Technical Coding Challenge',
+        code,
+        language: typeof language === 'string' ? language : 'typescript',
+      });
+
+      res.json({ tests });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/code-sandbox/generate-tests',
+        error,
+        'Failed to synthesize executable edge-case unit tests.'
+      );
+    }
+  });
+
+  app.post('/api/ai/debrief-followup-agent/email', async (req, res) => {
+    try {
+      const {
+        candidateName,
+        companyName,
+        targetRole,
+        roundLabel,
+        intent,
+        recommendedOutcome,
+        compositeScore,
+        calibratedLevel,
+        keyStrengths,
+        areasToProbeOrRisks,
+        recommendedNextSteps,
+        recruiterName,
+      } = req.body || {};
+
+      if (typeof candidateName !== 'string' || !candidateName.trim()) {
+        res.status(400).json({ error: 'Candidate name is required to draft follow-up email.' });
+        return;
+      }
+
+      const validIntent =
+        intent === 'pass_invite' || intent === 'constructive_rejection' ? intent : 'auto';
+
+      const result = await runFollowUpEmailAgentWithGemini({
+        candidateName: candidateName.trim().slice(0, 120),
+        companyName:
+          typeof companyName === 'string' && companyName.trim()
+            ? companyName.trim().slice(0, 120)
+            : 'Our Hiring Team',
+        targetRole:
+          typeof targetRole === 'string' && targetRole.trim()
+            ? targetRole.trim().slice(0, 120)
+            : 'Software Engineer',
+        roundLabel:
+          typeof roundLabel === 'string' && roundLabel.trim()
+            ? roundLabel.trim().slice(0, 120)
+            : 'Technical Interview',
+        intent: validIntent,
+        recommendedOutcome:
+          typeof recommendedOutcome === 'string' ? recommendedOutcome : 'Hire',
+        compositeScore:
+          typeof compositeScore === 'number' && Number.isFinite(compositeScore)
+            ? compositeScore
+            : 75,
+        calibratedLevel:
+          typeof calibratedLevel === 'string' ? calibratedLevel : 'Senior Engineer',
+        keyStrengths: Array.isArray(keyStrengths) ? keyStrengths.map(String).slice(0, 6) : [],
+        areasToProbeOrRisks: Array.isArray(areasToProbeOrRisks)
+          ? areasToProbeOrRisks.map(String).slice(0, 6)
+          : [],
+        recommendedNextSteps: Array.isArray(recommendedNextSteps)
+          ? recommendedNextSteps.map(String).slice(0, 5)
+          : [],
+        recruiterName: typeof recruiterName === 'string' ? recruiterName.slice(0, 80) : undefined,
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/debrief-followup-agent/email',
+        error,
+        'Failed to run Follow-Up Email Agent.'
+      );
+    }
+  });
+
+  app.post('/api/ai/debrief-followup-agent/compare', async (req, res) => {
+    try {
+      const { targetRole, companyName, candidates } = req.body || {};
+      if (!Array.isArray(candidates) || candidates.length < 2) {
+        res.status(400).json({
+          error: 'Select at least 2 candidates to run the Side-by-Side Comparison Agent.',
+        });
+        return;
+      }
+
+      const result = await runSideBySideComparisonAgentWithGemini({
+        targetRole:
+          typeof targetRole === 'string' && targetRole.trim()
+            ? targetRole.trim().slice(0, 120)
+            : 'Software Engineer',
+        companyName:
+          typeof companyName === 'string' && companyName.trim()
+            ? companyName.trim().slice(0, 120)
+            : 'Hiring Organization',
+        candidates: candidates.slice(0, 5),
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/debrief-followup-agent/compare',
+        error,
+        'Failed to run Side-by-Side Comparison Agent.'
+      );
+    }
+  });
+
   app.post('/api/gmail/send', async (req, res) => {
     try {
       const authHeader = req.headers.authorization || '';
@@ -858,6 +1115,56 @@ async function startServer() {
     }
   });
 
+  app.post('/api/guest-portal/:token/code-run', async (req, res) => {
+    try {
+      const { token } = req.params;
+      if (!isValidGuestToken(token)) {
+        res.status(400).json({ error: 'Invalid interview portal token.' });
+        return;
+      }
+
+      const invite = await getGuestInviteByToken(token);
+      if (!invite) {
+        res.status(404).json({ error: 'Interview invite not found.' });
+        return;
+      }
+      if (invite.status !== 'active') {
+        res.status(409).json({ error: 'This assessment has already been submitted and locked.' });
+        return;
+      }
+      if (new Date() > new Date(invite.expiresAt)) {
+        res.status(410).json({ error: 'This interview portal link has expired.' });
+        return;
+      }
+
+      const { questionId, code, language } = req.body || {};
+      if (typeof questionId !== 'string' || typeof code !== 'string' || !code.trim()) {
+        res.status(400).json({ error: 'Question ID and code source are required.' });
+        return;
+      }
+
+      const questionObj = invite.questions.find((q) => q.id === questionId);
+      if (!questionObj || questionObj.answerType !== 'code') {
+        res.status(400).json({ error: 'Coding question not found in this invite.' });
+        return;
+      }
+
+      const execution = executeRealJsTsSandbox({
+        code,
+        language:
+          typeof language === 'string' && language.trim()
+            ? language
+            : questionObj.codeLanguage || 'typescript',
+        testCases: questionObj.testCases || [],
+      });
+
+      res.json({ execution });
+    } catch (error) {
+      console.error('POST /api/guest-portal/:token/code-run failed:', error);
+      res.status(500).json({ error: 'Failed to execute code in guest sandbox.' });
+    }
+  });
+
   app.post('/api/guest-portal/:token/submit', async (req, res) => {
     try {
       const { token } = req.params;
@@ -895,6 +1202,18 @@ async function startServer() {
         followUpQuestion: typeof a?.followUpQuestion === 'string' ? a.followUpQuestion.slice(0, 500) : undefined,
         followUpAnswer: typeof a?.followUpAnswer === 'string' ? a.followUpAnswer.slice(0, 4000) : undefined,
         durationSec: Math.max(1, Math.min(3600, Math.round(Number(a?.durationSec) || 60))),
+        codeExecutionSummary:
+          a?.codeExecutionSummary && typeof a.codeExecutionSummary === 'object'
+            ? {
+                passed: Number(a.codeExecutionSummary.passed) || 0,
+                total: Number(a.codeExecutionSummary.total) || 0,
+                executionTimeMs: Number(a.codeExecutionSummary.executionTimeMs) || 0,
+                language: String(a.codeExecutionSummary.language || 'typescript').slice(0, 30),
+                compileError: a.codeExecutionSummary.compileError
+                  ? String(a.codeExecutionSummary.compileError).slice(0, 300)
+                  : undefined,
+              }
+            : undefined,
       }));
 
       const tabSwitches = Math.max(0, Math.min(100, Math.round(Number(integrity?.tabSwitches) || 0)));

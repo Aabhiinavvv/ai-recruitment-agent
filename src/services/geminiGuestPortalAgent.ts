@@ -134,7 +134,7 @@ export async function generateGuestPortalSession(
             'You are Agent 1: Guest Interview Architect. Design a clean, locked-down 4-question online candidate interview packet for an asynchronous/live guest portal. ' +
             'Write an encouraging, professional 2-3 sentence `agentOpeningBrief` welcoming the candidate to the assessment room (NEVER leak internal ATS scores, weaknesses, or private recruiter notes). ' +
             'Generate 4 clear, high-signal questions tailored to the target role and round format. ' +
-            'For `coding` or `technical` rounds, include 1 coding question with `answerType: "code"`, clean starter code, and language (`python` or `javascript` or `typescript`). ' +
+            'For `coding` or `technical` rounds, include 1 coding question with `answerType: "code"`, clean starter code, language set to `"typescript"` or `"javascript"` (so it executes in our real sandbox VM), and 3-4 `testCases` where each testCase `runnerCode` is valid JavaScript wrapped inside `(() => { <runnerCode> })()` that invokes the starter class/function and ends with `return { actual: String(...), passed: boolean };`. ' +
             'Keep each question focused and realistic for a 3-minute candidate response.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
@@ -157,6 +157,20 @@ export async function generateGuestPortalSession(
                     },
                     starterCode: { type: Type.STRING },
                     codeLanguage: { type: Type.STRING },
+                    testCases: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          description: { type: Type.STRING },
+                          input: { type: Type.STRING },
+                          expected: { type: Type.STRING },
+                          runnerCode: { type: Type.STRING },
+                          isEdgeCase: { type: Type.BOOLEAN },
+                        },
+                        required: ['description', 'input', 'expected', 'runnerCode'],
+                      },
+                    },
                   },
                   required: [
                     'category',
@@ -184,30 +198,59 @@ export async function generateGuestPortalSession(
         answerType?: string;
         starterCode?: string;
         codeLanguage?: string;
+        testCases?: Array<{
+          description?: string;
+          input?: string;
+          expected?: string;
+          runnerCode?: string;
+          isEdgeCase?: boolean;
+        }>;
       }>;
     };
 
     const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions.slice(0, 5) : [];
     const questions: GuestPortalQuestion[] = rawQuestions
-      .map((q, idx) => ({
-        id: `gq-${idx + 1}`,
-        category: String(q?.category || 'Technical Assessment').trim(),
-        question: String(q?.question || '').trim(),
-        hintForCandidate: String(
-          q?.hintForCandidate || 'Walk through your reasoning, edge cases, and concrete trade-offs.'
-        ).trim(),
-        recommendedTimeSec: Math.max(
-          90,
-          Math.min(360, Math.round(Number(q?.recommendedTimeSec) || 180))
-        ),
-        answerType: (q?.answerType === 'code' ? 'code' : 'voice_or_text') as
-          | 'voice_or_text'
-          | 'code',
-        starterCode:
-          q?.answerType === 'code' && q?.starterCode ? String(q.starterCode) : undefined,
-        codeLanguage:
-          q?.answerType === 'code' ? String(q?.codeLanguage || 'python') : undefined,
-      }))
+      .map((q, idx) => {
+        const isCode = q?.answerType === 'code';
+        const rawLang = String(q?.codeLanguage || 'typescript').toLowerCase();
+        const safeLang =
+          rawLang.includes('javascript') || rawLang === 'js' ? 'javascript' : 'typescript';
+        const parsedTests = Array.isArray(q?.testCases)
+          ? q.testCases
+              .filter(
+                (t) =>
+                  typeof t?.runnerCode === 'string' &&
+                  t.runnerCode.trim().length > 8 &&
+                  t.runnerCode.includes('return')
+              )
+              .slice(0, 5)
+              .map((t, tIdx) => ({
+                id: `gt-${idx + 1}-${tIdx + 1}`,
+                description: String(t.description || `Unit Test ${tIdx + 1}`).trim(),
+                input: String(t.input || '').trim(),
+                expected: String(t.expected || '').trim(),
+                runnerCode: String(t.runnerCode || '').trim(),
+                isEdgeCase: Boolean(t.isEdgeCase),
+              }))
+          : undefined;
+
+        return {
+          id: `gq-${idx + 1}`,
+          category: String(q?.category || 'Technical Assessment').trim(),
+          question: String(q?.question || '').trim(),
+          hintForCandidate: String(
+            q?.hintForCandidate || 'Walk through your reasoning, edge cases, and concrete trade-offs.'
+          ).trim(),
+          recommendedTimeSec: Math.max(
+            90,
+            Math.min(360, Math.round(Number(q?.recommendedTimeSec) || 180))
+          ),
+          answerType: (isCode ? 'code' : 'voice_or_text') as 'voice_or_text' | 'code',
+          starterCode: isCode && q?.starterCode ? String(q.starterCode) : undefined,
+          codeLanguage: isCode ? safeLang : undefined,
+          testCases: isCode && parsedTests && parsedTests.length > 0 ? parsedTests : undefined,
+        };
+      })
       .filter((q) => q.question.length > 0);
 
     if (questions.length === 0) {
@@ -355,10 +398,17 @@ export async function evaluateGuestSubmissionWithGemini(
 
   const transcriptBlock = input.answers
     .map((a, idx) => {
+      const execPart = a.codeExecutionSummary
+        ? `\nReal Code Sandbox Execution (${a.codeExecutionSummary.language.toUpperCase()}): ${a.codeExecutionSummary.passed}/${a.codeExecutionSummary.total} unit tests passed in ${a.codeExecutionSummary.executionTimeMs}ms${
+            a.codeExecutionSummary.compileError
+              ? ` | Compile Error: ${a.codeExecutionSummary.compileError}`
+              : ''
+          }`
+        : '';
       const followUpPart = a.followUpQuestion
         ? `\nFollow-Up Probe: ${a.followUpQuestion}\nCandidate Follow-Up Answer: ${a.followUpAnswer || '(No follow-up answer provided)'}`
         : '';
-      return `--- Q${idx + 1} (${a.category} | Mode: ${a.answerMode} | Time: ${a.durationSec}s) ---\nQuestion: ${a.question}\nAnswer:\n${a.answerText.slice(0, 3000)}${followUpPart}`;
+      return `--- Q${idx + 1} (${a.category} | Mode: ${a.answerMode} | Time: ${a.durationSec}s) ---\nQuestion: ${a.question}\nAnswer:\n${a.answerText.slice(0, 3000)}${execPart}${followUpPart}`;
     })
     .join('\n\n');
 

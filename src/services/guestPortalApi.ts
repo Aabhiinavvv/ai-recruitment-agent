@@ -172,6 +172,45 @@ export async function requestGuestConductorProbeApi(
   return data;
 }
 
+export async function runGuestSandboxCodeApi(
+  token: string,
+  payload: { questionId: string; code: string; language?: string }
+): Promise<{
+  success: boolean;
+  language: string;
+  runtimeEngine: string;
+  stdout: string;
+  executionTimeMs: number;
+  memoryEstimateKb: number;
+  compileError?: string;
+  testResults: Array<{
+    id?: string;
+    description: string;
+    input: string;
+    expected: string;
+    actual: string;
+    passed: boolean;
+    durationMs?: number;
+    isEdgeCase?: boolean;
+  }>;
+  totalPassed: number;
+  totalTests: number;
+}> {
+  const res = await fetch(`/api/guest-portal/${encodeURIComponent(token)}/code-run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    execution?: any;
+    error?: string;
+  };
+  if (!res.ok || !data.execution) {
+    throw new Error(data.error || 'Failed to execute code in sandbox.');
+  }
+  return data.execution;
+}
+
 export async function submitGuestPortalAssessmentApi(
   token: string,
   payload: {

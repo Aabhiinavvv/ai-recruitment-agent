@@ -56,6 +56,9 @@ import {
   Gauge,
   Target,
   Lock,
+  Mail,
+  ArrowLeftRight,
+  PlayCircle,
 } from 'lucide-react';
 import {
   AutoInterviewNoteItem,
@@ -97,9 +100,38 @@ import {
   fetchRecruiterGuestInvitesApi,
 } from '../services/guestPortalApi';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  buildDeterministicFallbackProbe,
+  buildFallbackVoiceNotesSafetyResult,
+  buildProbeAutoNoteEntry,
+  requestVoiceNotesSafetyAgent,
+  VoiceNotesSafetyAgentResult,
+  VoicePlaybackState,
+} from '../services/voiceNotesSafetyAgent';
+import {
+  buildDeterministicCodeVerifierFallback,
+  CodeVerifierAgentReport,
+  ExecutableUnitTestCase,
+  requestAgentGeneratedEdgeTests,
+  requestRealCodeSandboxRun,
+} from '../services/codeVerifierAgentApi';
 import { PracticeInterviewMode } from './PracticeInterviewMode';
 import { InterviewSchedulerModal } from './InterviewSchedulerModal';
 import { formatTime12h, getFormatDisplayLabel } from '../services/interviewSchedulerService';
+import {
+  GmailAuthError,
+  isValidEmailAddress,
+  sendCandidateEmailViaGmail,
+} from '../services/gmailService';
+import {
+  buildFallbackComparisonReport,
+  buildFallbackFollowUpEmail,
+  CandidateComparisonSnapshot,
+  DebriefFollowUpEmailResult,
+  requestFollowUpEmailAgent,
+  requestSideBySideComparisonAgent,
+  SideBySideComparisonReport,
+} from '../services/debriefFollowUpAgentApi';
 
 interface AIInterviewTabProps {
   brief?: HiringBrief | null;
@@ -120,7 +152,11 @@ interface AIInterviewTabProps {
 type InterviewPhase = 'lobby' | 'in_progress' | 'completed';
 type RoundTypeOption = 'technical' | 'system_design' | 'coding' | 'behavioral';
 type InterviewerMode = 'solo' | 'panel';
-type ViewMode = 'recruiter_console' | 'async_candidate_portal' | 'practice_interview';
+type ViewMode =
+  | 'recruiter_console'
+  | 'async_candidate_portal'
+  | 'practice_interview'
+  | 'compare_candidates';
 
 export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   brief,
@@ -137,7 +173,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   sharedGuestInvites,
   onRegisterGuestInvite,
 }) => {
-  const { idToken } = useAuth();
+  const { user, idToken, gmailAccessToken, connectGmail, clearGmailAccessToken } = useAuth();
 
   // Top-level View Mode: Recruiter Console vs Asynchronous Candidate Self-Serve Portal
   const [viewMode, setViewMode] = useState<ViewMode>('recruiter_console');
@@ -182,12 +218,16 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const [wordsPerMinute, setWordsPerMinute] = useState<number>(0);
   const speechStartTimeRef = useRef<number | null>(null);
 
-  // Feature 3: In-Browser Code Sandbox State
+  // Feature 3: Real Isolated JS/TS Code Sandbox & Verifier Agent State
   const [answerMode, setAnswerMode] = useState<'voice' | 'text' | 'code'>('voice');
   const [codeContent, setCodeContent] = useState<string>('');
-  const [codeLanguage, setCodeLanguage] = useState<string>('python');
+  const [codeLanguage, setCodeLanguage] = useState<string>('typescript');
   const [sandboxResult, setSandboxResult] = useState<SandboxExecutionResult | null>(null);
   const [isExecutingSandbox, setIsExecutingSandbox] = useState<boolean>(false);
+  const [codeVerifierReport, setCodeVerifierReport] = useState<CodeVerifierAgentReport | null>(null);
+  const [codeVerifierNotice, setCodeVerifierNotice] = useState<string | null>(null);
+  const [isGeneratingEdgeTests, setIsGeneratingEdgeTests] = useState<boolean>(false);
+  const [customTestCases, setCustomTestCases] = useState<ExecutableUnitTestCase[]>([]);
 
   // Feature 5: Environmental Integrity & Anti-Cheat State
   const [integrityEvents, setIntegrityEvents] = useState<IntegrityAuditEvent[]>([]);
@@ -240,6 +280,15 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const [activeAdaptiveProbe, setActiveAdaptiveProbe] = useState<AdaptiveProbeResponse | null>(null);
   const [isGeneratingAdaptiveProbe, setIsGeneratingAdaptiveProbe] = useState<boolean>(false);
   const [adaptiveProbeError, setAdaptiveProbeError] = useState<string | null>(null);
+
+  // Voice Playback, Notes Capture & Fallback Safety Agent State
+  const [voicePlaybackState, setVoicePlaybackState] = useState<VoicePlaybackState>('idle');
+  const [voicePlaybackRate, setVoicePlaybackRate] = useState<number>(1.02);
+  const [isAutoCaptureProbeNotes, setIsAutoCaptureProbeNotes] = useState<boolean>(true);
+  const [isPausedOnProbe, setIsPausedOnProbe] = useState<boolean>(false);
+  const [voiceAgentPacket, setVoiceAgentPacket] = useState<VoiceNotesSafetyAgentResult | null>(null);
+  const [fallbackSafetyNotice, setFallbackSafetyNotice] = useState<string | null>(null);
+  const [activeProbeSpokenCaption, setActiveProbeSpokenCaption] = useState<string | null>(null);
 
   // Real-Time Answer Scoring, Rubric Meter & Agentic Room Controller State
   const [isAgentAutopilot, setIsAgentAutopilot] = useState<boolean>(isSystemAutopilot);
@@ -323,6 +372,266 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const micIntervalRef = useRef<any>(null);
 
+  // Post-Interview Recording & Playback State (In-Browser MediaRecorder + Fallback HUD Stream)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingCanvasIntervalRef = useRef<any>(null);
+  const syntheticStreamRef = useRef<MediaStream | null>(null);
+  const recordingStartMsRef = useRef<number | null>(null);
+  const recordedUrlRef = useRef<string | null>(null);
+  const playbackVideoRef = useRef<HTMLVideoElement | null>(null);
+  const liveQuestionHudRef = useRef<{ candidateName: string; qIdx: number; totalQ: number }>({
+    candidateName: 'Candidate',
+    qIdx: 1,
+    totalQ: 1,
+  });
+
+  const [isRecordingSession, setIsRecordingSession] = useState<boolean>(false);
+  const [recordedSessionUrl, setRecordedSessionUrl] = useState<string | null>(null);
+  const [recordedDurationSec, setRecordedDurationSec] = useState<number>(0);
+  const [recordingNotice, setRecordingNotice] = useState<string | null>(null);
+  const [activeSeekNoteId, setActiveSeekNoteId] = useState<string | null>(null);
+
+  // One-Click Candidate Follow-Up Email & Gmail Dispatch Agent State
+  const [followUpIntent, setFollowUpIntent] = useState<
+    'auto' | 'pass_invite' | 'constructive_rejection'
+  >('auto');
+  const [followUpEmailTo, setFollowUpEmailTo] = useState<string>(activeCandidate?.email || '');
+  const [followUpEmailSubject, setFollowUpEmailSubject] = useState<string>('');
+  const [followUpEmailBody, setFollowUpEmailBody] = useState<string>('');
+  const [followUpAgentPacket, setFollowUpAgentPacket] =
+    useState<DebriefFollowUpEmailResult | null>(null);
+  const [isDraftingFollowUpEmail, setIsDraftingFollowUpEmail] = useState<boolean>(false);
+  const [isSendingFollowUpGmail, setIsSendingFollowUpGmail] = useState<boolean>(false);
+  const [followUpEmailNotice, setFollowUpEmailNotice] = useState<string | null>(null);
+  const [followUpEmailSentInfo, setFollowUpEmailSentInfo] = useState<{
+    messageId: string;
+    to: string;
+    sentAt: string;
+  } | null>(null);
+  const hasUserEditedEmailRef = useRef<boolean>(false);
+
+  // Side-by-Side Candidate Comparison Agent State
+  const [comparedCandidateIds, setComparedCandidateIds] = useState<string[]>(() =>
+    candidates.slice(0, 3).map((c) => c.candidate_id)
+  );
+  const [comparisonReport, setComparisonReport] =
+    useState<SideBySideComparisonReport | null>(null);
+  const [isComparingCandidates, setIsComparingCandidates] = useState<boolean>(false);
+  const [comparisonNotice, setComparisonNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFollowUpEmailTo(activeCandidate?.email || '');
+  }, [activeCandidate?.candidate_id, activeCandidate?.email]);
+
+  useEffect(() => {
+    if (candidates.length === 0) return;
+    setComparedCandidateIds((prev) => {
+      const validIds = prev.filter((id) => candidates.some((c) => c.candidate_id === id));
+      if (validIds.length >= 2) return validIds;
+      return candidates.slice(0, Math.min(3, candidates.length)).map((c) => c.candidate_id);
+    });
+  }, [candidates]);
+
+  useEffect(() => {
+    liveQuestionHudRef.current = {
+      candidateName: activeCandidate?.name || 'Candidate',
+      qIdx: currentQuestionIndex + 1,
+      totalQ: Math.max(1, questionPool.length),
+    };
+  }, [activeCandidate?.name, currentQuestionIndex, questionPool.length]);
+
+  const formatOffsetClock = useCallback((seconds: number) => {
+    const safe = Math.max(0, Math.floor(seconds));
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }, []);
+
+  const getCurrentRecordingOffsetSec = useCallback(() => {
+    if (recordingStartMsRef.current) {
+      return Math.max(0, Math.round((Date.now() - recordingStartMsRef.current) / 1000));
+    }
+    return Math.max(0, sessionTimer);
+  }, [sessionTimer]);
+
+  const stopSessionMediaRecording = useCallback(() => {
+    if (recordingCanvasIntervalRef.current) {
+      clearInterval(recordingCanvasIntervalRef.current);
+      recordingCanvasIntervalRef.current = null;
+    }
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore if already stopped
+      }
+    }
+    if (syntheticStreamRef.current) {
+      syntheticStreamRef.current.getTracks().forEach((t) => t.stop());
+      syntheticStreamRef.current = null;
+    }
+    setIsRecordingSession(false);
+  }, []);
+
+  const startSessionMediaRecording = useCallback(
+    (liveStream: MediaStream | null) => {
+      stopSessionMediaRecording();
+
+      if (recordedUrlRef.current) {
+        URL.revokeObjectURL(recordedUrlRef.current);
+        recordedUrlRef.current = null;
+      }
+      setRecordedSessionUrl(null);
+      setRecordedDurationSec(0);
+      setActiveSeekNoteId(null);
+      recordedChunksRef.current = [];
+      recordingStartMsRef.current = Date.now();
+
+      if (typeof MediaRecorder === 'undefined') {
+        setRecordingNotice(
+          'Browser MediaRecorder is unavailable here; timestamped notes still track elapsed Q&A offsets.'
+        );
+        return;
+      }
+
+      try {
+        let targetStream: MediaStream | null = liveStream;
+        let usingSyntheticCanvas = false;
+
+        if (!targetStream || targetStream.getTracks().length === 0) {
+          const recCanvas = document.createElement('canvas');
+          recCanvas.width = 640;
+          recCanvas.height = 360;
+          const ctx = recCanvas.getContext('2d');
+          const paintHud = () => {
+            if (!ctx) return;
+            const elapsedSec = recordingStartMsRef.current
+              ? Math.max(0, Math.floor((Date.now() - recordingStartMsRef.current) / 1000))
+              : 0;
+            const { candidateName, qIdx, totalQ } = liveQuestionHudRef.current;
+
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(0, 0, 640, 360);
+            ctx.strokeStyle = '#6743ee';
+            ctx.lineWidth = 3;
+            ctx.strokeRect(16, 16, 608, 328);
+
+            ctx.fillStyle = '#e11d48';
+            ctx.beginPath();
+            ctx.arc(46, 50, 7, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = '#f8fafc';
+            ctx.font = 'bold 18px sans-serif';
+            ctx.fillText(`INTERVIEW SESSION RECORDING  •  ${formatOffsetClock(elapsedSec)}`, 66, 56);
+
+            ctx.fillStyle = '#cbd5e1';
+            ctx.font = '15px sans-serif';
+            ctx.fillText(`Candidate: ${candidateName}`, 46, 112);
+            ctx.fillText(`Active Question Prompt: Q${qIdx} of ${totalQ}`, 46, 146);
+
+            ctx.fillStyle = '#8b5cf6';
+            ctx.fillRect(46, 190, 548, 4);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '13px sans-serif';
+            ctx.fillText(
+              'Audio/Video canvas fallback capture active (click any note timestamp to seek)',
+              46,
+              240
+            );
+          };
+
+          paintHud();
+          if (typeof recCanvas.captureStream === 'function') {
+            targetStream = recCanvas.captureStream(4);
+            syntheticStreamRef.current = targetStream;
+            usingSyntheticCanvas = true;
+            recordingCanvasIntervalRef.current = setInterval(paintHud, 250);
+          }
+        }
+
+        if (!targetStream) {
+          setRecordingNotice('Media stream unavailable; timestamped notes remain active.');
+          return;
+        }
+
+        const candidateMimes = [
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/webm',
+        ];
+        const supportedMime = candidateMimes.find((m) => MediaRecorder.isTypeSupported(m));
+        const recorder = supportedMime
+          ? new MediaRecorder(targetStream, { mimeType: supportedMime })
+          : new MediaRecorder(targetStream);
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            recordedChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          if (recordingCanvasIntervalRef.current) {
+            clearInterval(recordingCanvasIntervalRef.current);
+            recordingCanvasIntervalRef.current = null;
+          }
+          const finalDuration = recordingStartMsRef.current
+            ? Math.max(1, Math.round((Date.now() - recordingStartMsRef.current) / 1000))
+            : 1;
+          setRecordedDurationSec(finalDuration);
+
+          if (recordedChunksRef.current.length > 0) {
+            const blob = new Blob(recordedChunksRef.current, {
+              type: supportedMime || 'video/webm',
+            });
+            const url = URL.createObjectURL(blob);
+            if (recordedUrlRef.current) {
+              URL.revokeObjectURL(recordedUrlRef.current);
+            }
+            recordedUrlRef.current = url;
+            setRecordedSessionUrl(url);
+          }
+        };
+
+        recorder.start(1000);
+        mediaRecorderRef.current = recorder;
+        setIsRecordingSession(true);
+        setRecordingNotice(
+          usingSyntheticCanvas
+            ? 'In-browser session canvas recording active (webcam unavailable in environment).'
+            : 'Local WebM camera & microphone recording active.'
+        );
+      } catch (err: unknown) {
+        setIsRecordingSession(false);
+        setRecordingNotice(
+          err instanceof Error
+            ? `Recording standby: ${err.message}`
+            : 'Recording standby: timestamped Q&A tracking remains active.'
+        );
+      }
+    },
+    [formatOffsetClock, stopSessionMediaRecording]
+  );
+
+  const handleJumpToNoteTimestamp = useCallback((note: AutoInterviewNoteItem) => {
+    const offset = Math.max(0, note.recordingOffsetSec ?? 0);
+    setActiveSeekNoteId(note.id);
+    const player = playbackVideoRef.current;
+    if (player) {
+      player.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      try {
+        player.currentTime = offset;
+        void player.play().catch(() => {});
+      } catch {
+        // Ignore seek error if metadata is still loading
+      }
+    }
+  }, []);
+
   // Active question calculation
   const currentQuestion = questionPool[currentQuestionIndex] || null;
 
@@ -383,9 +692,13 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setActiveFollowUpPrompt(null);
     setActiveAdaptiveProbe(null);
     setAdaptiveProbeError(null);
+    setSandboxResult(null);
+    setCodeVerifierReport(null);
+    setCodeVerifierNotice(null);
+    setCustomTestCases([]);
     if (questions[0]?.starterCode) {
       setCodeContent(questions[0].starterCode);
-      setCodeLanguage(questions[0].codeLanguage || 'python');
+      setCodeLanguage(questions[0].codeLanguage || 'typescript');
     }
   }, [activeCandidate, brief, roundType]);
 
@@ -535,10 +848,24 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
   };
 
-  // Camera cleanup on unmount
+  // Camera & MediaRecorder cleanup on unmount
   useEffect(() => {
     return () => {
       if (micIntervalRef.current) clearInterval(micIntervalRef.current);
+      if (recordingCanvasIntervalRef.current) clearInterval(recordingCanvasIntervalRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore on unmount
+        }
+      }
+      if (syntheticStreamRef.current) {
+        syntheticStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (recordedUrlRef.current) {
+        URL.revokeObjectURL(recordedUrlRef.current);
+      }
       if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
         audioContextRef.current.close().catch(() => {});
       }
@@ -614,30 +941,190 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     prevFrameDataRef.current = new Uint8ClampedArray(data);
   };
 
-  // Feature 1: Sub-Second Voice AI Speech with Natural Cadence & Backchanneling
+  // Feature 1: Sub-Second Voice AI Speech with Cadence Control & Fallback Safety
   const speakInterviewerPrompt = useCallback(
-    (textToSpeak: string, customPitch: number = 1.05) => {
-      if (!window.speechSynthesis || !isVoiceAiEnabled) return;
-      window.speechSynthesis.cancel();
+    (
+      textToSpeak: string,
+      customPitch: number = 1.05,
+      customRate?: number,
+      isProbeSpeech: boolean = false
+    ): boolean => {
+      const cleanText = (textToSpeak || '').trim();
+      if (!cleanText) return false;
 
-      const utterance = new SpeechSynthesisUtterance(textToSpeak);
-      utterance.rate = 1.02;
-      utterance.pitch = customPitch;
+      if (!isVoiceAiEnabled) {
+        setIsAiSpeaking(false);
+        if (isProbeSpeech) {
+          setVoicePlaybackState('muted_manual');
+          setActiveProbeSpokenCaption(cleanText);
+        }
+        return false;
+      }
 
-      const voices = window.speechSynthesis.getVoices();
-      const naturalVoice = voices.find(
-        (v) => v.lang.startsWith('en') && (v.name.includes('Google') || v.name.includes('Natural'))
-      );
-      if (naturalVoice) utterance.voice = naturalVoice;
+      if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+        setIsAiSpeaking(false);
+        if (isProbeSpeech) {
+          setVoicePlaybackState('visual_fallback');
+          setActiveProbeSpokenCaption(cleanText);
+          setFallbackSafetyNotice(
+            'Browser SpeechSynthesis is unavailable here — Safe Visual Read-Along Card is displaying the follow-up probe.'
+          );
+        }
+        return false;
+      }
 
-      utterance.onstart = () => setIsAiSpeaking(true);
-      utterance.onend = () => setIsAiSpeaking(false);
-      utterance.onerror = () => setIsAiSpeaking(false);
+      try {
+        window.speechSynthesis.cancel();
 
-      window.speechSynthesis.speak(utterance);
+        const utterance = new SpeechSynthesisUtterance(cleanText);
+        utterance.rate = customRate ?? voicePlaybackRate;
+        utterance.pitch = customPitch;
+
+        const voices = window.speechSynthesis.getVoices();
+        const naturalVoice = voices.find(
+          (v) => v.lang.startsWith('en') && (v.name.includes('Google') || v.name.includes('Natural'))
+        );
+        if (naturalVoice) utterance.voice = naturalVoice;
+
+        utterance.onstart = () => {
+          setIsAiSpeaking(true);
+          if (isProbeSpeech) {
+            setVoicePlaybackState('speaking_probe');
+          }
+        };
+        utterance.onend = () => {
+          setIsAiSpeaking(false);
+          if (isProbeSpeech) {
+            setVoicePlaybackState('paused_waiting_answer');
+          }
+        };
+        utterance.onerror = () => {
+          setIsAiSpeaking(false);
+          if (isProbeSpeech) {
+            setVoicePlaybackState('visual_fallback');
+            setActiveProbeSpokenCaption(cleanText);
+            setFallbackSafetyNotice(
+              'Audio voice playback encountered a browser restriction — Safe Visual Read-Along fallback is active.'
+            );
+          }
+        };
+
+        if (isProbeSpeech) {
+          setActiveProbeSpokenCaption(cleanText);
+          setVoicePlaybackState('speaking_probe');
+        }
+        window.speechSynthesis.speak(utterance);
+        return true;
+      } catch {
+        setIsAiSpeaking(false);
+        if (isProbeSpeech) {
+          setVoicePlaybackState('visual_fallback');
+          setActiveProbeSpokenCaption(cleanText);
+        }
+        return false;
+      }
     },
-    [isVoiceAiEnabled]
+    [isVoiceAiEnabled, voicePlaybackRate]
   );
+
+  // Voice Playback, Notes Capture & Fallback Safety Agent Orchestrator
+  const activateProbeVoiceNotesAndSafetyAgent = async (params: {
+    probe: AdaptiveProbeResponse;
+    originalQuestion: OnlineInterviewQuestion;
+    candidateAnswer: string;
+    notesSnapshot: AutoInterviewNoteItem[];
+    usedFallback?: boolean;
+  }) => {
+    const { probe, originalQuestion, candidateAnswer, notesSnapshot, usedFallback = false } = params;
+
+    // 1. Pause progression gate & reveal Probe Card + Recruiter Rationale immediately
+    setIsPausedOnProbe(true);
+    setActiveAdaptiveProbe(probe);
+    setActiveFollowUpPrompt(probe.followUpQuestion);
+    setAnswerMode('voice');
+
+    const ttsAvailable =
+      typeof window !== 'undefined' &&
+      Boolean(window.speechSynthesis) &&
+      typeof SpeechSynthesisUtterance !== 'undefined';
+
+    // 2. Request Voice, Notes & Safety packet (with immediate local fallback guard on API errors)
+    let packet: VoiceNotesSafetyAgentResult;
+    try {
+      packet = await requestVoiceNotesSafetyAgent({
+        candidateName: activeCandidate?.name || 'Candidate',
+        targetRole: brief?.job_title || activeCandidate?.role || 'Software Engineer',
+        panelistName: activePanelist.name,
+        questionCategory: originalQuestion.category,
+        originalQuestion: originalQuestion.question,
+        candidateAnswer,
+        probeQuestion: probe.followUpQuestion,
+        probeType: probe.probeType,
+        probeRationale: probe.probeReason,
+        detectedGaps: probe.detectedGaps,
+        ttsAvailable,
+        voiceEnabled: isVoiceAiEnabled,
+      });
+    } catch {
+      packet = buildFallbackVoiceNotesSafetyResult({
+        panelistName: activePanelist.name,
+        probeQuestion: probe.followUpQuestion,
+        probeType: probe.probeType,
+        probeRationale: probe.probeReason,
+        candidateAnswer,
+        detectedGaps: probe.detectedGaps,
+        ttsAvailable,
+        voiceEnabled: isVoiceAiEnabled,
+      });
+    }
+
+    setVoiceAgentPacket(packet);
+
+    // 3. Speak the follow-up question aloud via browser Text-to-Speech (or engage Visual Fallback)
+    const spokenText = packet.voicePlan.spokenScript || probe.followUpQuestion;
+    speakInterviewerPrompt(
+      spokenText,
+      packet.voicePlan.recommendedPitch || 1.0,
+      voicePlaybackRate,
+      true
+    );
+
+    // 4. Auto-Capture structured probe rationale & evidence into Live Notes & Recruiter Scratchpad
+    if (isAutoCaptureProbeNotes) {
+      const probeNote = buildProbeAutoNoteEntry({
+        question: originalQuestion,
+        probeQuestion: probe.followUpQuestion,
+        probeRationale: packet.capturedNote.recruiterRationaleNote || probe.probeReason,
+        evidenceBullets: packet.capturedNote.evidenceBullets,
+        panelistName: activePanelist.name,
+        fallbackUsed: usedFallback,
+        recordingOffsetSec: getCurrentRecordingOffsetSec(),
+      });
+      setAutoNotes([...notesSnapshot, probeNote]);
+      setRecruiterScratchpad((prev) => {
+        const line = packet.capturedNote.scratchpadLine;
+        if (!line || prev.includes(line)) return prev;
+        return prev.trim() ? `${prev.trim()}\n${line}` : line;
+      });
+    }
+
+    appendAgentControlLog(
+      'Voice, Notes & Safety Agent',
+      usedFallback
+        ? `Paused + Fallback Safety Probe (${probe.probeType.replace('_', ' ')})`
+        : `Paused on Probe + TTS Playback + Note Captured`,
+      `${packet.capturedNote.recruiterRationaleNote} (${packet.safetyPlan.continuityNote})`,
+      isAgentAutopilot ? 'autopilot' : 'manual'
+    );
+
+    if (onAppendAudit && activeCandidate) {
+      onAppendAudit(
+        'Voice & Safety Agent',
+        `Paused progression on probe (${probe.targetSignal}), spoke prompt via browser TTS, and captured rationale note`,
+        `${activeCandidate.name} (${activeCandidate.candidate_id})`
+      );
+    }
+  };
 
   // Feature 1: Trigger Backchanneling Interjection ("Mhm, interesting...", "Please continue...")
   const triggerBackchannel = useCallback((type: 'affirm' | 'clarify') => {
@@ -678,6 +1165,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
     setIsGeneratingAdaptiveProbe(true);
     setAdaptiveProbeError(null);
+    setFallbackSafetyNotice(null);
 
     try {
       const probe = await requestAdaptiveProbe({
@@ -703,15 +1191,37 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
         })),
       });
 
-      setActiveAdaptiveProbe(probe);
-      setActiveFollowUpPrompt(probe.followUpQuestion);
-      speakInterviewerPrompt(probe.followUpQuestion, 1.0);
+      await activateProbeVoiceNotesAndSafetyAgent({
+        probe,
+        originalQuestion: currentQuestion,
+        candidateAnswer: draftAnswer,
+        notesSnapshot: autoNotes,
+        usedFallback: false,
+      });
     } catch (err: unknown) {
       const msg =
         err instanceof Error
           ? err.message
           : 'Failed to generate live adaptive AI probe.';
       setAdaptiveProbeError(msg);
+      const fallbackProbe = buildDeterministicFallbackProbe({
+        question: currentQuestion,
+        candidateAnswer: draftAnswer,
+        candidate: activeCandidate,
+        apiErrorMessage: msg,
+      });
+      if (fallbackProbe) {
+        setFallbackSafetyNotice(
+          `Fallback Safety Guardian engaged: ${msg} Showing deterministic follow-up probe with voice & notes capture.`
+        );
+        await activateProbeVoiceNotesAndSafetyAgent({
+          probe: fallbackProbe,
+          originalQuestion: currentQuestion,
+          candidateAnswer: draftAnswer,
+          notesSnapshot: autoNotes,
+          usedFallback: true,
+        });
+      }
     } finally {
       setIsGeneratingAdaptiveProbe(false);
     }
@@ -780,18 +1290,171 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setIsListening(false);
   };
 
-  // Feature 3: Run In-Browser Code Sandbox & Tests
-  const handleRunSandbox = () => {
+  const activeSandboxTests: ExecutableUnitTestCase[] = useMemo(
+    () => [...(currentQuestion?.testCases || []), ...customTestCases],
+    [currentQuestion, customTestCases]
+  );
+
+  const handleCodeLanguageSwitch = (newLang: string) => {
+    setCodeLanguage(newLang);
+    setSandboxResult(null);
+    setCodeVerifierReport(null);
+    setCodeVerifierNotice(null);
+
+    if (!currentQuestion) return;
+    const isStarterUntouched =
+      !codeContent.trim() ||
+      codeContent.trim() === (currentQuestion.starterCode || '').trim() ||
+      Object.values(currentQuestion.starterTemplates || {}).some(
+        (tpl) => tpl.trim() === codeContent.trim()
+      );
+
+    if (isStarterUntouched) {
+      if (newLang === 'typescript' && currentQuestion.starterCode) {
+        setCodeContent(currentQuestion.starterCode);
+      } else if (currentQuestion.starterTemplates?.[newLang]) {
+        setCodeContent(currentQuestion.starterTemplates[newLang]);
+      }
+    }
+  };
+
+  // Feature 3: Real Isolated JS/TS VM Runner + Autonomous Code Verifier Agent
+  const handleRunSandbox = async (
+    overrideTests?: ExecutableUnitTestCase[],
+    options?: { silentNotes?: boolean }
+  ): Promise<{
+    execution: SandboxExecutionResult;
+    report: CodeVerifierAgentReport;
+  } | null> => {
+    const testsToRun = overrideTests || activeSandboxTests;
     setIsExecutingSandbox(true);
-    setTimeout(() => {
-      const result = onlineInterviewService.executeSandboxCode(
+    setCodeVerifierNotice(null);
+
+    try {
+      const { execution, agentReport, agentError } = await requestRealCodeSandboxRun({
+        code: codeContent,
+        language: codeLanguage,
+        testCases: testsToRun,
+        questionPrompt: currentQuestion?.question,
+        targetRole: brief?.job_title || activeCandidate?.role || 'Software Engineer',
+        candidateName: activeCandidate?.name || 'Candidate',
+        runAgentReview: true,
+      });
+
+      const resolvedReport =
+        agentReport ||
+        buildDeterministicCodeVerifierFallback(execution, currentQuestion, agentError);
+
+      setSandboxResult(execution);
+      setCodeVerifierReport(resolvedReport);
+      if (agentError) {
+        setCodeVerifierNotice(
+          `AI Code Verifier fallback active (${agentError}). Real unit test results above are 100% live from Node VM.`
+        );
+      }
+
+      appendAgentControlLog(
+        agentReport ? 'Code Verifier Agent' : 'Real VM Sandbox + Fallback Verifier',
+        `${execution.totalPassed}/${execution.totalTests} Tests (${execution.executionTimeMs}ms)`,
+        resolvedReport.headline,
+        isAgentAutopilot ? 'autopilot' : 'manual'
+      );
+
+      if (!options?.silentNotes && isAutoCaptureProbeNotes && execution.totalTests > 0) {
+        const scratchLine = `[Code Runner | ${execution.language?.toUpperCase() || codeLanguage.toUpperCase()}] ${execution.totalPassed}/${execution.totalTests} tests passed in ${execution.executionTimeMs}ms | Edge coverage ${resolvedReport.edgeCaseCoverageScore}% | Complexity: ${resolvedReport.estimatedTimeComplexity}`;
+        setRecruiterScratchpad((prev) =>
+          prev.includes(scratchLine)
+            ? prev
+            : prev.trim()
+              ? `${prev.trim()}\n${scratchLine}`
+              : scratchLine
+        );
+      }
+
+      return { execution, report: resolvedReport };
+    } catch (err: unknown) {
+      const fallbackExec = onlineInterviewService.executeSandboxCode(
         codeContent,
         codeLanguage,
-        currentQuestion?.testCases
+        testsToRun
       );
-      setSandboxResult(result);
+      const fallbackReport = buildDeterministicCodeVerifierFallback(
+        fallbackExec,
+        currentQuestion,
+        err instanceof Error ? err.message : 'Code sandbox server error'
+      );
+      setSandboxResult(fallbackExec);
+      setCodeVerifierReport(fallbackReport);
+      setCodeVerifierNotice(
+        err instanceof Error ? err.message : 'Failed to connect to isolated JS/TS runner.'
+      );
+      return { execution: fallbackExec, report: fallbackReport };
+    } finally {
       setIsExecutingSandbox(false);
-    }, 450);
+    }
+  };
+
+  const handleSynthesizeAgentEdgeTests = async () => {
+    if (!currentQuestion || isGeneratingEdgeTests) return;
+    setIsGeneratingEdgeTests(true);
+    setCodeVerifierNotice(null);
+    try {
+      const { tests } = await requestAgentGeneratedEdgeTests({
+        questionPrompt: currentQuestion.question,
+        code: codeContent,
+        language: codeLanguage,
+      });
+      if (tests.length > 0) {
+        const merged = [...customTestCases, ...tests];
+        setCustomTestCases(merged);
+        const combined = [...(currentQuestion.testCases || []), ...merged];
+        await handleRunSandbox(combined);
+      }
+    } catch (err: unknown) {
+      setCodeVerifierNotice(
+        err instanceof Error
+          ? `Edge-case test synthesis unavailable: ${err.message}`
+          : 'Could not synthesize additional edge tests.'
+      );
+    } finally {
+      setIsGeneratingEdgeTests(false);
+    }
+  };
+
+  const handleInjectSuggestedEdgeTest = async () => {
+    const suggested = codeVerifierReport?.suggestedEdgeCaseTest;
+    if (!suggested || !currentQuestion) return;
+    const alreadyExists = activeSandboxTests.some(
+      (t) => t.description === suggested.description
+    );
+    const nextCustom = alreadyExists ? customTestCases : [...customTestCases, suggested];
+    if (!alreadyExists) {
+      setCustomTestCases(nextCustom);
+    }
+    await handleRunSandbox([...(currentQuestion.testCases || []), ...nextCustom]);
+  };
+
+  const handleFireCodeVerifierProbe = () => {
+    if (!codeVerifierReport?.autoFollowUpProbe || !currentQuestion) return;
+    const { probeQuestion, recruiterRationale, targetEdgeCase } =
+      codeVerifierReport.autoFollowUpProbe;
+    const codeProbe: AdaptiveProbeResponse = {
+      shouldProbeNow: true,
+      probeType: 'edge_case',
+      probeReason: recruiterRationale,
+      followUpQuestion: probeQuestion,
+      targetSignal: `Code Sandbox Audit: ${targetEdgeCase}`,
+      detectedGaps: [codeVerifierReport.failingDiagnosis],
+      engine: codeVerifierReport.engine,
+      generatedAt: new Date().toISOString(),
+    };
+    void activateProbeVoiceNotesAndSafetyAgent({
+      probe: codeProbe,
+      originalQuestion: currentQuestion,
+      candidateAnswer: `${codeContent}\n\n${answerInput}`.trim(),
+      notesSnapshot: autoNotes,
+      usedFallback: !codeVerifierReport.engine.includes('Gemini'),
+    });
   };
 
   const appendAgentControlLog = useCallback(
@@ -816,6 +1479,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   // Start the Live Interview
   const handleStartInterview = async () => {
     await startCameraStream();
+    startSessionMediaRecording(streamRef.current);
     setPhase('in_progress');
     setIsTimerRunning(true);
     setSessionTimer(0);
@@ -830,10 +1494,21 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setIsSynthesizingConclusion(false);
     setAutoSavedReportId(null);
     setFeedbackSaved(false);
+    setFollowUpAgentPacket(null);
+    setFollowUpEmailSubject('');
+    setFollowUpEmailBody('');
+    setFollowUpEmailNotice(null);
+    setFollowUpEmailSentInfo(null);
+    hasUserEditedEmailRef.current = false;
     setActiveFollowUpPrompt(null);
     setActiveAdaptiveProbe(null);
     setIsGeneratingAdaptiveProbe(false);
     setAdaptiveProbeError(null);
+    setVoicePlaybackState('idle');
+    setIsPausedOnProbe(false);
+    setVoiceAgentPacket(null);
+    setFallbackSafetyNotice(null);
+    setActiveProbeSpokenCaption(null);
     setAgentPanelistOverrideId(null);
     setRubricTurnHistory([]);
     setLatestRoomAgentResult(null);
@@ -856,12 +1531,16 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       },
     ]);
 
+    setSandboxResult(null);
+    setCodeVerifierReport(null);
+    setCodeVerifierNotice(null);
+    setCustomTestCases([]);
     const firstQ = questionPool[0];
     if (firstQ) {
       speakInterviewerPrompt(firstQ.question);
       if (firstQ.starterCode) {
         setCodeContent(firstQ.starterCode);
-        setCodeLanguage(firstQ.codeLanguage || 'python');
+        setCodeLanguage(firstQ.codeLanguage || 'typescript');
         setAnswerMode('code');
       } else {
         setAnswerMode('voice');
@@ -882,6 +1561,347 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     if (roundType === 'coding') return 'Live Coding Sandbox';
     if (roundType === 'behavioral') return 'Behavioral & Leadership';
     return 'Technical Deep-Dive';
+  };
+
+  const handleGenerateFollowUpEmail = async (
+    intentOverride?: 'auto' | 'pass_invite' | 'constructive_rejection',
+    summaryOverride?: InterviewConclusionSummary | null,
+    forceOverwrite: boolean = false
+  ) => {
+    if (!activeCandidate) return;
+    const summary = summaryOverride || conclusionSummary;
+    const chosenIntent = intentOverride || followUpIntent;
+    const targetRole = brief?.job_title || activeCandidate.role;
+    const companyName = brief?.company_name || 'Our Engineering Team';
+    const roundLabel = getRoundDisplayLabel();
+    const recommendedOutcome = summary?.recommendedOutcome || 'Lean Hire';
+    const compositeScore = summary?.compositeScore ?? (activeCandidate.overall_score || 75);
+    const calibratedLevel = summary?.calibratedLevel || 'Calibrating Track';
+    const keyStrengths = summary?.keyStrengths || activeCandidate.strengths.slice(0, 3);
+    const areasToProbeOrRisks = summary?.areasToProbeOrRisks || activeCandidate.missing_skills.slice(0, 2);
+    const recommendedNextSteps = summary?.recommendedNextSteps || ['Schedule panel debrief'];
+    const recruiterName = user?.displayName || 'Talent Acquisition Team';
+
+    setIsDraftingFollowUpEmail(true);
+    setFollowUpEmailNotice(null);
+
+    try {
+      const result = await requestFollowUpEmailAgent({
+        candidateName: activeCandidate.name,
+        companyName,
+        targetRole,
+        roundLabel,
+        intent: chosenIntent,
+        recommendedOutcome,
+        compositeScore,
+        calibratedLevel,
+        keyStrengths,
+        areasToProbeOrRisks,
+        recommendedNextSteps,
+        recruiterName,
+      });
+      setFollowUpAgentPacket(result);
+      if (forceOverwrite || !hasUserEditedEmailRef.current) {
+        setFollowUpEmailSubject(result.subject);
+        setFollowUpEmailBody(result.body);
+      }
+    } catch (err: unknown) {
+      const fallback = buildFallbackFollowUpEmail({
+        candidateName: activeCandidate.name,
+        companyName,
+        targetRole,
+        roundLabel,
+        intent: chosenIntent,
+        recommendedOutcome,
+        keyStrengths,
+        areasToProbeOrRisks,
+        recommendedNextSteps,
+        recruiterName,
+      });
+      setFollowUpAgentPacket(fallback);
+      if (forceOverwrite || !hasUserEditedEmailRef.current) {
+        setFollowUpEmailSubject(fallback.subject);
+        setFollowUpEmailBody(fallback.body);
+      }
+      setFollowUpEmailNotice(
+        err instanceof Error
+          ? `${err.message} Loaded local deterministic Follow-Up Agent draft instead.`
+          : 'Loaded local deterministic Follow-Up Agent draft.'
+      );
+    } finally {
+      setIsDraftingFollowUpEmail(false);
+    }
+  };
+
+  const handleSendConclusionEmailViaGmail = async () => {
+    if (!activeCandidate) return;
+    if (!isValidEmailAddress(followUpEmailTo)) {
+      setFollowUpEmailNotice('Please enter a valid candidate email address before sending.');
+      return;
+    }
+    if (!followUpEmailSubject.trim() || !followUpEmailBody.trim()) {
+      setFollowUpEmailNotice('Please generate or enter both an email subject and message body.');
+      return;
+    }
+
+    setIsSendingFollowUpGmail(true);
+    setFollowUpEmailNotice(null);
+
+    try {
+      let token = gmailAccessToken;
+      if (!token) {
+        token = await connectGmail();
+        if (!token) {
+          setFollowUpEmailNotice(
+            'Gmail connection popup was closed. Click "Connect & Send via Gmail" when ready.'
+          );
+          setIsSendingFollowUpGmail(false);
+          return;
+        }
+      }
+
+      const sendResult = await sendCandidateEmailViaGmail({
+        to: followUpEmailTo.trim(),
+        subject: followUpEmailSubject.trim(),
+        body: followUpEmailBody,
+        accessToken: token,
+      });
+
+      setFollowUpEmailSentInfo({
+        messageId: sendResult.id,
+        to: sendResult.to,
+        sentAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      });
+
+      if (onAppendAudit) {
+        onAppendAudit(
+          'Follow-Up Agent (Gmail)',
+          `Sent ${followUpAgentPacket?.decisionCategory === 'constructive_rejection' ? 'constructive feedback' : 'next-round invite'} email via Gmail to ${sendResult.to}`,
+          `${activeCandidate.name} (${activeCandidate.candidate_id})`
+        );
+      }
+    } catch (err: unknown) {
+      if (err instanceof GmailAuthError) {
+        clearGmailAccessToken();
+      }
+      setFollowUpEmailNotice(
+        err instanceof Error ? err.message : 'Unable to send email via Gmail right now.'
+      );
+    } finally {
+      setIsSendingFollowUpGmail(false);
+    }
+  };
+
+  const comparisonSnapshots = useMemo<CandidateComparisonSnapshot[]>(() => {
+    return candidates.map((c) => {
+      const latestReport =
+        c.interview_feedback_reports && c.interview_feedback_reports.length > 0
+          ? c.interview_feedback_reports[c.interview_feedback_reports.length - 1]
+          : null;
+
+      const isActiveCompleted =
+        phase === 'completed' &&
+        activeCandidate?.candidate_id === c.candidate_id &&
+        conclusionSummary;
+
+      if (isActiveCompleted && conclusionSummary) {
+        const avgTech =
+          runningRubricAverages?.technicalDepth ??
+          Math.max(5, Math.min(10, Math.round((conclusionSummary.compositeScore / 10) * 10) / 10));
+        const avgArch =
+          runningRubricAverages?.systemDesign ??
+          Math.max(4.5, Math.min(10, Number((avgTech - 0.3).toFixed(1))));
+        const avgComm =
+          runningRubricAverages?.communication ??
+          Math.max(5, Math.min(10, Number(((c.dimension_scores?.communication || 80) / 10).toFixed(1))));
+        const avgSpeed =
+          history.length > 0
+            ? Number(
+                (
+                  history.reduce((acc, h) => acc + h.evaluation.score, 0) /
+                  history.length
+                ).toFixed(1)
+              )
+            : avgTech;
+        const avgLead = Number(
+          (
+            ((c.dimension_scores?.experience || 78) + (c.dimension_scores?.communication || 78)) /
+            20
+          ).toFixed(1)
+        );
+
+        return {
+          candidateId: c.candidate_id,
+          candidateName: c.name,
+          role: c.detected_title || c.role,
+          compositeScore: conclusionSummary.compositeScore,
+          recommendedOutcome: conclusionSummary.recommendedOutcome,
+          calibratedLevel: conclusionSummary.calibratedLevel,
+          integrityTrustIndex: integrityReport.trustIndex,
+          ratings: {
+            technicalDepth: avgTech,
+            systemArchitecture: avgArch,
+            problemSolvingSpeed: avgSpeed,
+            communicationClarity: avgComm,
+            cultureAndLeadership: avgLead,
+          },
+          keyStrengths: conclusionSummary.keyStrengths,
+          areasToProbeOrRisks: conclusionSummary.areasToProbeOrRisks,
+          finalConclusion: conclusionSummary.finalConclusion,
+          noteExcerpts: autoNotes.slice(0, 3).map((n) => `${n.questionCategory}: ${n.candidateSummary}`),
+        };
+      }
+
+      if (latestReport) {
+        const conc = latestReport.conclusion;
+        const composite =
+          conc?.compositeScore ??
+          latestReport.evaluationReport?.compositeScore ??
+          Math.round(
+            ((latestReport.ratings.technicalDepth +
+              latestReport.ratings.systemArchitecture +
+              latestReport.ratings.problemSolvingSpeed +
+              latestReport.ratings.communicationClarity +
+              latestReport.ratings.cultureAndLeadership) /
+              5) *
+              10
+          );
+
+        return {
+          candidateId: c.candidate_id,
+          candidateName: c.name,
+          role: c.detected_title || c.role,
+          compositeScore: composite,
+          recommendedOutcome: conc?.recommendedOutcome || latestReport.overallRecommendation,
+          calibratedLevel:
+            conc?.calibratedLevel ||
+            latestReport.evaluationReport?.calibratedLevel ||
+            'Live Interview Evaluated',
+          integrityTrustIndex: 96,
+          ratings: {
+            technicalDepth: latestReport.ratings.technicalDepth,
+            systemArchitecture: latestReport.ratings.systemArchitecture,
+            problemSolvingSpeed: latestReport.ratings.problemSolvingSpeed,
+            communicationClarity: latestReport.ratings.communicationClarity,
+            cultureAndLeadership: latestReport.ratings.cultureAndLeadership,
+          },
+          keyStrengths: conc?.keyStrengths || c.strengths.slice(0, 3),
+          areasToProbeOrRisks: conc?.areasToProbeOrRisks || c.missing_skills.slice(0, 2),
+          finalConclusion:
+            conc?.finalConclusion ||
+            latestReport.evaluationReport?.executiveSummary ||
+            latestReport.rawNotes.slice(0, 220),
+          noteExcerpts: (latestReport.auto_notes || [])
+            .slice(0, 3)
+            .map((n) => `${n.questionCategory}: ${n.candidateSummary}`),
+        };
+      }
+
+      const tech = Number(((c.dimension_scores?.technical || c.overall_score || 75) / 10).toFixed(1));
+      const arch = Number(((c.dimension_scores?.projects || c.overall_score || 72) / 10).toFixed(1));
+      const speed = Number(((c.dimension_scores?.domain || c.overall_score || 74) / 10).toFixed(1));
+      const comm = Number(((c.dimension_scores?.communication || c.overall_score || 76) / 10).toFixed(1));
+      const lead = Number(((c.dimension_scores?.experience || c.overall_score || 73) / 10).toFixed(1));
+      const baseOutcome =
+        c.overall_score >= 86
+          ? 'Strong Hire'
+          : c.overall_score >= 76
+            ? 'Hire'
+            : c.overall_score >= 65
+              ? 'Lean Hire'
+              : 'Lean No Hire';
+
+      return {
+        candidateId: c.candidate_id,
+        candidateName: c.name,
+        role: c.detected_title || c.role,
+        compositeScore: c.overall_score || 75,
+        recommendedOutcome: baseOutcome,
+        calibratedLevel: 'Pre-Interview Resume Baseline',
+        integrityTrustIndex: 100,
+        ratings: {
+          technicalDepth: tech,
+          systemArchitecture: arch,
+          problemSolvingSpeed: speed,
+          communicationClarity: comm,
+          cultureAndLeadership: lead,
+        },
+        keyStrengths: c.strengths?.slice(0, 3) || [],
+        areasToProbeOrRisks: c.missing_skills?.slice(0, 3) || [],
+        finalConclusion:
+          c.ai_insights?.briefSummary ||
+          c.summary_excerpt ||
+          `Pre-interview dossier score ${c.overall_score || 75}% for ${c.role}.`,
+        noteExcerpts: (c.work_highlights || []).slice(0, 3),
+      };
+    });
+  }, [
+    candidates,
+    phase,
+    activeCandidate?.candidate_id,
+    conclusionSummary,
+    runningRubricAverages,
+    history,
+    integrityReport.trustIndex,
+    autoNotes,
+  ]);
+
+  const selectedComparisonSnapshots = useMemo(() => {
+    return comparedCandidateIds
+      .map((id) => comparisonSnapshots.find((s) => s.candidateId === id))
+      .filter((s): s is CandidateComparisonSnapshot => Boolean(s));
+  }, [comparedCandidateIds, comparisonSnapshots]);
+
+  const handleToggleCompareCandidate = (candidateId: string) => {
+    setComparedCandidateIds((prev) => {
+      if (prev.includes(candidateId)) {
+        if (prev.length <= 2) return prev;
+        return prev.filter((id) => id !== candidateId);
+      }
+      if (prev.length >= 4) {
+        return [...prev.slice(1), candidateId];
+      }
+      return [...prev, candidateId];
+    });
+  };
+
+  const handleRunSideBySideComparison = async () => {
+    if (selectedComparisonSnapshots.length < 2) {
+      setComparisonNotice('Select at least 2 candidates to run the Side-by-Side Comparison Agent.');
+      return;
+    }
+
+    setIsComparingCandidates(true);
+    setComparisonNotice(null);
+
+    try {
+      const report = await requestSideBySideComparisonAgent({
+        targetRole: brief?.job_title || selectedComparisonSnapshots[0]?.role || 'Software Engineer',
+        companyName: brief?.company_name || 'Hiring Organization',
+        candidates: selectedComparisonSnapshots,
+      });
+      setComparisonReport(report);
+
+      if (onAppendAudit) {
+        onAppendAudit(
+          'Comparison Agent',
+          `Compared ${selectedComparisonSnapshots.length} candidates — Recommended leader: ${report.topRecommendedCandidateName}`,
+          selectedComparisonSnapshots.map((c) => c.candidateName).join(' vs ')
+        );
+      }
+    } catch (err: unknown) {
+      const fallback = buildFallbackComparisonReport({
+        candidates: selectedComparisonSnapshots,
+      });
+      setComparisonReport(fallback);
+      setComparisonNotice(
+        err instanceof Error
+          ? `${err.message} Showing local deterministic Comparison Agent ranking instead.`
+          : 'Showing local deterministic Comparison Agent ranking.'
+      );
+    } finally {
+      setIsComparingCandidates(false);
+    }
   };
 
   const runAIInterviewSynthesis = async (
@@ -916,9 +1936,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       });
 
       const mergedNotes =
-        aiResult.autoNotes.length > 0 ? aiResult.autoNotes : notesSnapshot;
+        aiResult.autoNotes.length > 0
+          ? aiResult.autoNotes.map((n, idx) => ({
+              ...n,
+              recordingOffsetSec: n.recordingOffsetSec ?? notesSnapshot[idx]?.recordingOffsetSec ?? idx * 15,
+            }))
+          : notesSnapshot;
       setAutoNotes(mergedNotes);
       setConclusionSummary(aiResult.conclusion);
+
+      if (!hasUserEditedEmailRef.current) {
+        void handleGenerateFollowUpEmail(followUpIntent, aiResult.conclusion, false);
+      }
 
       if (onSaveFeedback) {
         const updatedReport = onlineInterviewService.generateFinalReport(
@@ -954,6 +1983,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     turnsSnapshot: typeof history,
     notesSnapshot: AutoInterviewNoteItem[]
   ) => {
+    stopSessionMediaRecording();
     setIsTimerRunning(false);
     setPhase('completed');
     if (window.speechSynthesis) window.speechSynthesis.cancel();
@@ -979,6 +2009,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
     setAutoNotes(baseline.autoNotes);
     setConclusionSummary(baseline.conclusion);
+    setFollowUpEmailSentInfo(null);
+    hasUserEditedEmailRef.current = false;
 
     if (activeCandidate && onSaveFeedback) {
       const baselineReport = onlineInterviewService.generateFinalReport(
@@ -1008,6 +2040,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       );
     }
 
+    void handleGenerateFollowUpEmail('auto', baseline.conclusion, true);
+
     if (turnsSnapshot.length > 0) {
       void runAIInterviewSynthesis(turnsSnapshot, baseline.autoNotes, reportId, durationMins);
     }
@@ -1021,6 +2055,14 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   ) => {
     setActiveFollowUpPrompt(null);
     setActiveAdaptiveProbe(null);
+    setIsPausedOnProbe(false);
+    setVoicePlaybackState('idle');
+    setVoiceAgentPacket(null);
+    setActiveProbeSpokenCaption(null);
+    setSandboxResult(null);
+    setCodeVerifierReport(null);
+    setCodeVerifierNotice(null);
+    setCustomTestCases([]);
 
     if (currentQuestionIndex < poolSnapshot.length - 1) {
       const nextIdx = currentQuestionIndex + 1;
@@ -1034,7 +2076,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             setAnswerMode(overrideAnswerMode);
           } else if (nextQ.starterCode) {
             setCodeContent(nextQ.starterCode);
-            setCodeLanguage(nextQ.codeLanguage || 'python');
+            setCodeLanguage(nextQ.codeLanguage || 'typescript');
             setAnswerMode('code');
           } else {
             setAnswerMode('voice');
@@ -1126,15 +2168,30 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   };
 
   const handleFireRecruiterProbeHint = (hint: RecruiterProbeHint, speakAloud: boolean = true) => {
-    setActiveAdaptiveProbe(null);
-    setActiveFollowUpPrompt(hint.hintQuestion);
-    setAnswerMode('voice');
-    if (speakAloud) {
-      speakInterviewerPrompt(hint.hintQuestion, 1.0);
+    if (!currentQuestion) return;
+    const hintProbe: AdaptiveProbeResponse = {
+      shouldProbeNow: true,
+      probeType: hint.targetDimension === 'System Design' ? 'scale_tradeoff' : 'weak_spot',
+      probeReason: `Recruiter fired targeted ${hint.targetDimension} probe (${hint.title}).`,
+      followUpQuestion: hint.hintQuestion,
+      targetSignal: `${hint.targetDimension}: ${hint.title}`,
+      detectedGaps: [`Recruiter requested deeper verification on ${hint.targetDimension}.`],
+      engine: 'Recruiter Probe Hint + Voice/Notes Agent',
+      generatedAt: new Date().toISOString(),
+    };
+    if (!speakAloud && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
     }
+    void activateProbeVoiceNotesAndSafetyAgent({
+      probe: hintProbe,
+      originalQuestion: currentQuestion,
+      candidateAnswer: answerInput,
+      notesSnapshot: autoNotes,
+      usedFallback: false,
+    });
     appendAgentControlLog(
       'Recruiter Probe Hint',
-      `Fired ${hint.targetDimension} Probe: ${hint.title}`,
+      `Paused & Fired ${hint.targetDimension} Probe: ${hint.title}`,
       hint.hintQuestion,
       'manual'
     );
@@ -1146,10 +2203,9 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setAgentPanelistOverrideId(roomControl.recommendedPanelistId);
     setAnswerMode(roomControl.recommendedAnswerMode);
 
-    if (roomControl.controllerAction === 'deepen_probe' && nextProbeHints[0]) {
-      setActiveAdaptiveProbe(null);
-      setActiveFollowUpPrompt(nextProbeHints[0].hintQuestion);
-      speakInterviewerPrompt(nextProbeHints[0].hintQuestion, 1.0);
+    if (roomControl.controllerAction === 'deepen_probe' && nextProbeHints[0] && currentQuestion) {
+      handleFireRecruiterProbeHint(nextProbeHints[0], true);
+      return;
     } else if (roomControl.controllerAction === 'wrap_up_early') {
       finalizeSession(history, autoNotes);
       return;
@@ -1167,8 +2223,30 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const handleSubmitAnswer = async () => {
     if (!currentQuestion || isGeneratingAdaptiveProbe) return;
 
+    // If candidate submits code without clicking Run first, execute real VM tests automatically!
+    let effectiveSandbox = sandboxResult;
+    if (
+      answerMode === 'code' &&
+      !effectiveSandbox &&
+      (codeLanguage === 'typescript' || codeLanguage === 'javascript') &&
+      codeContent.trim()
+    ) {
+      const autoRun = await handleRunSandbox(activeSandboxTests, { silentNotes: true });
+      if (autoRun) {
+        effectiveSandbox = autoRun.execution;
+      }
+    }
+
+    const executionContextLine = effectiveSandbox
+      ? `\n\n[Real Sandbox Execution (${effectiveSandbox.language || codeLanguage})]: ${effectiveSandbox.totalPassed}/${effectiveSandbox.totalTests} unit tests passed in ${effectiveSandbox.executionTimeMs}ms${
+          effectiveSandbox.compileError ? ` | Error: ${effectiveSandbox.compileError}` : ''
+        }`
+      : '';
+
     const candidateResponse =
-      answerMode === 'code' ? `${codeContent}\n\n[Explanation]: ${answerInput}` : answerInput;
+      answerMode === 'code'
+        ? `${codeContent}${executionContextLine}\n\n[Explanation]: ${answerInput}`
+        : answerInput;
     if (!candidateResponse.trim()) return;
 
     if (isListening && recognitionRef.current) {
@@ -1192,7 +2270,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     const evaluation = onlineInterviewService.evaluateAnswer(
       evaluatedQuestion,
       candidateResponse,
-      activeCandidate
+      activeCandidate,
+      effectiveSandbox
     );
 
     const nowTs = Date.now();
@@ -1210,7 +2289,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       timestamp: nowTs,
       panelistName: activePanelist.name,
       mode: answerMode,
-      sandboxResult,
+      sandboxResult: effectiveSandbox,
+      recordingOffsetSec: getCurrentRecordingOffsetSec(),
     });
 
     const nextHistory = [...history, historyItem];
@@ -1302,17 +2382,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       }
 
       if (probe.shouldProbeNow && probe.followUpQuestion.trim()) {
-        setActiveAdaptiveProbe(probe);
-        setActiveFollowUpPrompt(probe.followUpQuestion);
+        await activateProbeVoiceNotesAndSafetyAgent({
+          probe,
+          originalQuestion: currentQuestion,
+          candidateAnswer: candidateResponse,
+          notesSnapshot: nextNotes,
+          usedFallback: false,
+        });
         if (overrideMode) {
           setAnswerMode(overrideMode);
-        } else {
-          setAnswerMode('voice');
         }
-        setTimeout(() => {
-          speakInterviewerPrompt(probe.followUpQuestion, 1.0);
-        }, 300);
       } else {
+        setFallbackSafetyNotice(null);
         advanceToNextQuestionOrFinish(updatedPool, nextHistory, nextNotes, overrideMode);
       }
     } catch (err: unknown) {
@@ -1321,7 +2402,38 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
           ? err.message
           : 'Adaptive AI probing unavailable right now.';
       setAdaptiveProbeError(msg);
-      advanceToNextQuestionOrFinish(questionPool, nextHistory, nextNotes);
+
+      // Fallback Safety Guardian: inspect locally before blindly advancing
+      const fallbackProbe = buildDeterministicFallbackProbe({
+        question: currentQuestion,
+        candidateAnswer: candidateResponse,
+        candidate: activeCandidate,
+        apiErrorMessage: msg,
+      });
+
+      if (fallbackProbe) {
+        setFallbackSafetyNotice(
+          `Fallback Safety Guardian paused advancement: ${msg} Activated grounded deterministic probe + voice & note capture.`
+        );
+        await activateProbeVoiceNotesAndSafetyAgent({
+          probe: fallbackProbe,
+          originalQuestion: currentQuestion,
+          candidateAnswer: candidateResponse,
+          notesSnapshot: nextNotes,
+          usedFallback: true,
+        });
+      } else {
+        setFallbackSafetyNotice(
+          `Fallback Safety Check passed (${msg}) — response covered core checkpoints, advancing safely.`
+        );
+        appendAgentControlLog(
+          'Fallback Safety Guardian',
+          'Verified Answer Locally & Advanced Safely',
+          msg,
+          'autopilot'
+        );
+        advanceToNextQuestionOrFinish(questionPool, nextHistory, nextNotes);
+      }
     } finally {
       setIsGeneratingAdaptiveProbe(false);
     }
@@ -1638,6 +2750,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             >
               Candidate Async Portal
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('compare_candidates')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'compare_candidates'
+                  ? 'bg-white text-[#6743ee] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>Compare Candidates</span>
+            </button>
           </div>
 
           {/* Candidate Dropdown */}
@@ -1842,6 +2966,273 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
               <RefreshCw className={`w-3 h-3 ${isSyncingGuestSubmissions ? 'animate-spin' : ''}`} />
               <span>{isSyncingGuestSubmissions ? 'Syncing...' : 'Sync Guest Reports'}</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SIDE-BY-SIDE CANDIDATE COMPARISON AGENT VIEW                        */}
+      {/* =================================================================== */}
+      {viewMode === 'compare_candidates' && (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-6">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 pb-4">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-xl bg-purple-100 text-[#6743ee] flex items-center justify-center shrink-0">
+                <ArrowLeftRight className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-lg font-bold text-slate-900">
+                    Side-by-Side Candidate Comparison &amp; Debrief Agent
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-[#6743ee] uppercase">
+                    Agent Calibration
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Select 2 to 4 candidates to contrast interview scores, competency rubrics, auto-captured notes, and final hiring verdicts side-by-side.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setViewMode('recruiter_console')}
+                className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                Back to Interview Room
+              </button>
+              <button
+                type="button"
+                disabled={isComparingCandidates || selectedComparisonSnapshots.length < 2}
+                onClick={() => void handleRunSideBySideComparison()}
+                className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs disabled:opacity-60 cursor-pointer"
+              >
+                <Sparkles className={`w-3.5 h-3.5 ${isComparingCandidates ? 'animate-spin' : ''}`} />
+                <span>
+                  {isComparingCandidates
+                    ? 'Comparing Dossiers...'
+                    : `Run Comparison Agent (${selectedComparisonSnapshots.length})`}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Candidate Selection Bar */}
+          <div className="space-y-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
+              Select Candidates to Compare (Min 2, Max 4)
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {comparisonSnapshots.map((snap) => {
+                const isSelected = comparedCandidateIds.includes(snap.candidateId);
+                return (
+                  <button
+                    key={snap.candidateId}
+                    type="button"
+                    onClick={() => handleToggleCompareCandidate(snap.candidateId)}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-purple-50 border-[#6743ee] text-slate-900 shadow-2xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span
+                      className={`w-4 h-4 rounded flex items-center justify-center text-[10px] font-bold ${
+                        isSelected ? 'bg-[#6743ee] text-white' : 'bg-white border border-slate-300'
+                      }`}
+                    >
+                      {isSelected ? <Check className="w-3 h-3" /> : null}
+                    </span>
+                    <span>{snap.candidateName}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold text-[#6743ee]">
+                      {snap.compositeScore}%
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {comparisonNotice && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-3">
+              <span>
+                <strong>Comparison Agent Notice:</strong> {comparisonNotice}
+              </span>
+              <button
+                type="button"
+                onClick={() => setComparisonNotice(null)}
+                className="font-bold text-amber-800 cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* AI Comparison Summary Banner */}
+          {comparisonReport && (
+            <div className="p-5 rounded-2xl bg-gradient-to-br from-purple-50/80 via-white to-indigo-50/70 border border-purple-200 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-100 pb-3">
+                <div className="flex items-center gap-2">
+                  <Award className="w-4 h-4 text-[#6743ee]" />
+                  <h4 className="font-bold text-slate-900 text-sm">
+                    Top Recommendation: {comparisonReport.topRecommendedCandidateName}
+                  </h4>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full bg-purple-100 text-[#6743ee] text-[10px] font-bold">
+                  {comparisonReport.engine}
+                </span>
+              </div>
+
+              <p className="text-xs sm:text-sm text-slate-800 leading-relaxed font-medium">
+                {comparisonReport.executiveSummary}
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                {comparisonReport.dimensionWinners.map((dw, idx) => (
+                  <div key={idx} className="p-3 bg-white border border-slate-200 rounded-xl space-y-1">
+                    <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                      {dw.dimension}
+                    </span>
+                    <span className="font-bold text-[#6743ee] block">{dw.winnerName}</span>
+                    <span className="text-[11px] text-slate-600 block">{dw.marginNote}</span>
+                  </div>
+                ))}
+              </div>
+
+              {comparisonReport.tieBreakerQuestions.length > 0 && (
+                <div className="p-3.5 bg-white border border-purple-200/70 rounded-xl text-xs space-y-1.5">
+                  <span className="font-bold text-slate-900 uppercase tracking-wider text-[10px] block">
+                    Suggested Final Tie-Breaker Checks
+                  </span>
+                  <ul className="list-disc list-inside text-slate-700 space-y-0.5">
+                    {comparisonReport.tieBreakerQuestions.map((q, qIdx) => (
+                      <li key={qIdx}>{q}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Side-by-Side Candidate Matrix Grid */}
+          <div
+            className={`grid grid-cols-1 gap-4 ${
+              selectedComparisonSnapshots.length === 2
+                ? 'md:grid-cols-2'
+                : selectedComparisonSnapshots.length === 3
+                  ? 'md:grid-cols-3'
+                  : 'md:grid-cols-2 xl:grid-cols-4'
+            }`}
+          >
+            {selectedComparisonSnapshots.map((snap) => {
+              const isLeader = comparisonReport?.topRecommendedCandidateId === snap.candidateId;
+              const competencyRows = [
+                { label: 'Technical Depth', value: snap.ratings.technicalDepth },
+                { label: 'System Architecture', value: snap.ratings.systemArchitecture },
+                { label: 'Problem Solving Speed', value: snap.ratings.problemSolvingSpeed },
+                { label: 'Communication', value: snap.ratings.communicationClarity },
+                { label: 'Leadership & Culture', value: snap.ratings.cultureAndLeadership },
+              ];
+
+              return (
+                <div
+                  key={snap.candidateId}
+                  className={`rounded-2xl border p-4 space-y-4 text-xs flex flex-col justify-between ${
+                    isLeader
+                      ? 'border-[#6743ee] bg-purple-50/30 shadow-xs'
+                      : 'border-slate-200 bg-slate-50/60'
+                  }`}
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <h4 className="font-bold text-slate-900 text-sm truncate">
+                            {snap.candidateName}
+                          </h4>
+                          {isLeader && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#6743ee] text-white text-[10px] font-bold">
+                              Leader
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate">{snap.role}</p>
+                        <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+                          {snap.calibratedLevel}
+                        </span>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="text-2xl font-black text-[#6743ee]">
+                          {snap.compositeScore}%
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                          {snap.recommendedOutcome}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Competency Bars */}
+                    <div className="space-y-2">
+                      {competencyRows.map((row) => (
+                        <div key={row.label} className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-slate-600 font-medium">{row.label}</span>
+                            <span className="font-bold text-slate-900">{row.value.toFixed(1)}/10</span>
+                          </div>
+                          <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-[#6743ee] rounded-full"
+                              style={{ width: `${Math.min(100, Math.max(0, row.value * 10))}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Strengths & Risks */}
+                    <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5">
+                      <span className="font-bold text-emerald-800 text-[10px] uppercase block">
+                        Top Strengths
+                      </span>
+                      <ul className="list-disc list-inside text-[11px] text-slate-700 space-y-0.5">
+                        {(snap.keyStrengths.length > 0 ? snap.keyStrengths : ['Solid core alignment']).map(
+                          (st, sIdx) => (
+                            <li key={sIdx}>{st}</li>
+                          )
+                        )}
+                      </ul>
+                    </div>
+
+                    <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5">
+                      <span className="font-bold text-amber-800 text-[10px] uppercase block">
+                        Risks &amp; Auto-Notes
+                      </span>
+                      <p className="text-[11px] text-slate-600 leading-relaxed">
+                        {snap.noteExcerpts[0] || snap.finalConclusion}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-emerald-700">
+                      Integrity: {snap.integrityTrustIndex}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSelectCandidate(snap.candidateId);
+                        setViewMode('recruiter_console');
+                      }}
+                      className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-800 cursor-pointer"
+                    >
+                      Open Dossier
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -2522,6 +3913,45 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     <span>{isGeneratingAdaptiveProbe ? 'Generating Probe...' : 'AI Live Probe'}</span>
                   </button>
 
+                  {/* Voice Playback Mute / Safe Visual Fallback Toggle */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsVoiceAiEnabled((prev) => {
+                        const next = !prev;
+                        if (!next && window.speechSynthesis) {
+                          window.speechSynthesis.cancel();
+                          setIsAiSpeaking(false);
+                          if (isPausedOnProbe) setVoicePlaybackState('muted_manual');
+                        }
+                        return next;
+                      });
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer flex items-center gap-1 ${
+                      isVoiceAiEnabled
+                        ? 'bg-indigo-500/25 text-indigo-200 border-indigo-400/40'
+                        : 'bg-slate-800 text-slate-300 border-slate-700'
+                    }`}
+                    title="Toggle browser Text-to-Speech voice playback (falls back cleanly to visual card when muted)"
+                  >
+                    {isVoiceAiEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+                    <span>{isAiSpeaking ? 'TTS Speaking' : isVoiceAiEnabled ? 'Voice TTS: ON' : 'Visual Fallback'}</span>
+                  </button>
+
+                  {isRecordingSession && (
+                    <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-500/20 text-rose-200 border border-rose-400/40 flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                      <span>REC</span>
+                    </span>
+                  )}
+
+                  {isPausedOnProbe && (
+                    <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-amber-500/25 text-amber-200 border border-amber-400/40 flex items-center gap-1">
+                      <Pause className="w-3 h-3" />
+                      <span>Paused on Probe</span>
+                    </span>
+                  )}
+
                   {/* Finish Session */}
                   <button
                     type="button"
@@ -2533,14 +3963,21 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                 </div>
               </div>
 
-              {adaptiveProbeError && (
+              {(adaptiveProbeError || fallbackSafetyNotice) && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-3">
-                  <span>
-                    <strong>Adaptive AI Probing Notice:</strong> {adaptiveProbeError}
+                  <span className="flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Fallback Safety Agent Notice:</strong>{' '}
+                      {fallbackSafetyNotice || adaptiveProbeError}
+                    </span>
                   </span>
                   <button
                     type="button"
-                    onClick={() => setAdaptiveProbeError(null)}
+                    onClick={() => {
+                      setAdaptiveProbeError(null);
+                      setFallbackSafetyNotice(null);
+                    }}
                     className="font-bold text-amber-800 cursor-pointer shrink-0"
                   >
                     Dismiss
@@ -2636,30 +4073,70 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       </div>
                     )}
 
-                    {/* Real-Time Adaptive AI Follow-Up Probe Card */}
+                    {/* Real-Time Adaptive AI Follow-Up Probe + Voice Playback, Notes Capture & Fallback Safety Agent Card */}
                     {(activeAdaptiveProbe || activeFollowUpPrompt) && (
-                      <div className="p-3.5 bg-gradient-to-br from-purple-50 to-indigo-50/70 border border-purple-300 rounded-xl space-y-2 text-xs shadow-2xs">
-                        <div className="flex items-center justify-between gap-2">
+                      <div className="p-3.5 bg-gradient-to-br from-purple-50 to-indigo-50/70 border border-purple-300 rounded-xl space-y-2.5 text-xs shadow-2xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="font-bold text-[#6743ee] flex items-center gap-1.5">
-                            <Zap className="w-3.5 h-3.5" />
-                            <span>Live Adaptive Follow-Up Probe</span>
+                            <Pause className="w-3.5 h-3.5 text-amber-600" />
+                            <span>Paused Before Advancing &bull; Follow-Up Probe</span>
                           </div>
-                          {activeAdaptiveProbe && (
-                            <span className="px-2 py-0.5 rounded-full bg-white border border-purple-200 text-[#6743ee] text-[10px] font-bold uppercase tracking-wider">
-                              {activeAdaptiveProbe.probeType.replace('_', ' ')}
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
+                                voicePlaybackState === 'speaking_probe'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : voicePlaybackState === 'visual_fallback' || voicePlaybackState === 'muted_manual'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-white text-indigo-700 border-indigo-200'
+                              }`}
+                            >
+                              {voicePlaybackState === 'speaking_probe' ? (
+                                <>
+                                  <Volume2 className="w-3 h-3 animate-pulse" />
+                                  <span>Speaking Aloud</span>
+                                </>
+                              ) : voicePlaybackState === 'visual_fallback' ? (
+                                <>
+                                  <ShieldCheck className="w-3 h-3" />
+                                  <span>Visual Fallback Active</span>
+                                </>
+                              ) : voicePlaybackState === 'muted_manual' ? (
+                                <>
+                                  <VolumeX className="w-3 h-3" />
+                                  <span>Audio Muted (Safe Card)</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Headphones className="w-3 h-3" />
+                                  <span>Waiting for Candidate</span>
+                                </>
+                              )}
                             </span>
-                          )}
+                            {activeAdaptiveProbe && (
+                              <span className="px-2 py-0.5 rounded-full bg-white border border-purple-200 text-[#6743ee] text-[10px] font-bold uppercase tracking-wider">
+                                {activeAdaptiveProbe.probeType.replace('_', ' ')}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
-                        <p className="text-slate-900 font-semibold leading-snug">
+                        {voiceAgentPacket?.voicePlan.introBridge && (
+                          <p className="text-[11px] italic text-indigo-700">
+                            &ldquo;{voiceAgentPacket.voicePlan.introBridge}&rdquo;
+                          </p>
+                        )}
+
+                        <p className="text-slate-900 font-semibold leading-snug text-[13px]">
                           {activeAdaptiveProbe?.followUpQuestion || activeFollowUpPrompt}
                         </p>
 
+                        {/* Recruiter Rationale + Committee Deliberation */}
                         {activeAdaptiveProbe && (
-                          <div className="p-2.5 bg-white/85 border border-purple-200/70 rounded-lg space-y-2 text-[11px]">
+                          <div className="p-2.5 bg-white/90 border border-purple-200/80 rounded-lg space-y-2 text-[11px]">
                             <div className="text-slate-700">
-                              <strong className="text-slate-900">Committee Consensus ({activeAdaptiveProbe.targetSignal}):</strong>{' '}
-                              {activeAdaptiveProbe.probeReason}
+                              <strong className="text-slate-900">Recruiter Rationale ({activeAdaptiveProbe.targetSignal}):</strong>{' '}
+                              {voiceAgentPacket?.capturedNote.recruiterRationaleNote || activeAdaptiveProbe.probeReason}
                             </div>
                             {activeAdaptiveProbe.detectedGaps.length > 0 && (
                               <ul className="list-disc list-inside text-amber-800 space-y-0.5">
@@ -2695,26 +4172,92 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                           </div>
                         )}
 
-                        <div className="flex items-center justify-between pt-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              speakInterviewerPrompt(
-                                activeAdaptiveProbe?.followUpQuestion || activeFollowUpPrompt || '',
-                                1.0
-                              )
-                            }
-                            className="text-[11px] font-semibold text-[#6743ee] hover:underline flex items-center gap-1 cursor-pointer"
-                          >
-                            <Volume2 className="w-3 h-3" />
-                            <span>Repeat Probe Aloud</span>
-                          </button>
+                        {/* Voice Playback, Notes Capture & Fallback Safety Agent Bar */}
+                        <div className="p-2 bg-white/80 border border-indigo-200/70 rounded-lg space-y-1.5 text-[10px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-slate-800 flex items-center gap-1">
+                              <Bot className="w-3 h-3 text-[#6743ee]" />
+                              <span>Voice, Notes &amp; Safety Agent</span>
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {isAutoCaptureProbeNotes && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                                  Note + Scratchpad Captured
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
+                                {voiceAgentPacket?.safetyPlan.guardStatus === 'fallback_ready'
+                                  ? 'Safe Caption Ready'
+                                  : 'Hold-Gate Protected'}
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-slate-600 leading-snug">
+                            {voiceAgentPacket?.safetyPlan.continuityNote ||
+                              'Advancement paused cleanly while speaking prompt aloud and logging recruiter rationale.'}
+                          </p>
+                          {activeProbeSpokenCaption &&
+                            (voicePlaybackState === 'visual_fallback' || voicePlaybackState === 'muted_manual') && (
+                              <div className="p-1.5 bg-amber-50 border border-amber-200 rounded text-amber-900">
+                                <strong>Visual Read-Along Prompt:</strong> {activeProbeSpokenCaption}
+                              </div>
+                            )}
+                        </div>
+
+                        {/* Playback Speed + Voice / Hold Controls */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                speakInterviewerPrompt(
+                                  voiceAgentPacket?.voicePlan.spokenScript ||
+                                    activeAdaptiveProbe?.followUpQuestion ||
+                                    activeFollowUpPrompt ||
+                                    '',
+                                  voiceAgentPacket?.voicePlan.recommendedPitch || 1.0,
+                                  voicePlaybackRate,
+                                  true
+                                )
+                              }
+                              className="text-[11px] font-semibold text-[#6743ee] hover:underline flex items-center gap-1 cursor-pointer"
+                            >
+                              <Volume2 className="w-3 h-3" />
+                              <span>Speak / Replay Aloud</span>
+                            </button>
+
+                            {isAiSpeaking && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (window.speechSynthesis) window.speechSynthesis.cancel();
+                                  setIsAiSpeaking(false);
+                                  setVoicePlaybackState('paused_waiting_answer');
+                                }}
+                                className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                              >
+                                Stop Voice
+                              </button>
+                            )}
+
+                            <select
+                              value={voicePlaybackRate}
+                              onChange={(e) => setVoicePlaybackRate(Number(e.target.value))}
+                              aria-label="Voice playback speed"
+                              className="text-[10px] bg-white border border-purple-200 rounded px-1.5 py-0.5 font-semibold text-slate-700"
+                            >
+                              <option value={0.9}>0.9x</option>
+                              <option value={1.02}>1.0x</option>
+                              <option value={1.15}>1.15x</option>
+                            </select>
+                          </div>
+
                           <button
                             type="button"
                             onClick={handleSkipQuestion}
-                            className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                            className="text-[11px] font-semibold text-slate-700 hover:text-slate-950 bg-white border border-slate-200 px-2.5 py-1 rounded-lg cursor-pointer"
                           >
-                            Skip Probe &rarr; Next Question
+                            Resume &amp; Advance &rarr;
                           </button>
                         </div>
                       </div>
@@ -2765,21 +4308,35 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     )}
                   </div>
 
-                  {/* Live Auto-Captured Interview Notes */}
+                  {/* Live Auto-Captured Notes */}
                   <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3">
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center justify-between text-xs gap-2">
                       <div className="flex items-center gap-1.5 font-bold text-slate-800">
                         <FileText className="w-4 h-4 text-[#6743ee]" />
                         <span>Live Auto-Captured Notes</span>
                       </div>
-                      <span className="text-[10px] font-bold text-[#6743ee] bg-purple-50 px-2 py-0.5 rounded-full border border-purple-200">
-                        {autoNotes.length} {autoNotes.length === 1 ? 'Note' : 'Notes'} Logged
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setIsAutoCaptureProbeNotes((prev) => !prev)}
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border cursor-pointer ${
+                            isAutoCaptureProbeNotes
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                          title="Automatically capture triggered probe rationales into Live Notes & Scratchpad"
+                        >
+                          {isAutoCaptureProbeNotes ? 'Auto-Capture ON' : 'Auto-Capture OFF'}
+                        </button>
+                        <span className="text-[10px] font-bold text-[#6743ee] bg-purple-50 px-2 py-0.5 rounded-full border border-purple-200">
+                          {autoNotes.length} {autoNotes.length === 1 ? 'Note' : 'Notes'} Logged
+                        </span>
+                      </div>
                     </div>
 
                     {autoNotes.length === 0 ? (
                       <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5 leading-relaxed">
-                        Structured notes automatically capture key points, code results, and follow-up flags as each answer is submitted.
+                        Structured notes automatically capture key points, triggered probe rationales, code results, and fallback safety events as each turn progresses.
                       </p>
                     ) : (
                       <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
@@ -2809,7 +4366,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
                     <div className="space-y-1">
                       <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
-                        Recruiter Quick Scratchpad (included in final conclusion)
+                        Recruiter Quick Scratchpad (auto-synced with probe rationales &amp; final conclusion)
                       </label>
                       <textarea
                         value={recruiterScratchpad}
@@ -2940,42 +4497,148 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       </div>
                     )}
 
-                    {/* Mode: Feature 3 In-Browser Code Sandbox */}
+                    {/* Mode: Feature 3 Real Isolated JS/TS Code Sandbox & Code Verifier Agent */}
                     {answerMode === 'code' && (
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex items-center gap-2">
-                            <span className="font-semibold text-slate-700 font-mono">Language:</span>
+                            <span className="font-semibold text-slate-700 font-mono">Runtime:</span>
                             <select
                               value={codeLanguage}
-                              onChange={(e) => setCodeLanguage(e.target.value)}
-                              className="text-xs bg-slate-100 border border-slate-200 rounded-lg px-2 py-0.5 font-bold text-slate-800"
+                              onChange={(e) => handleCodeLanguageSwitch(e.target.value)}
+                              className="text-xs bg-slate-100 border border-slate-200 rounded-lg px-2 py-1 font-bold text-slate-800"
                             >
-                              <option value="python">Python 3 (Sandbox)</option>
-                              <option value="javascript">JavaScript / TypeScript</option>
+                              <option value="typescript">TypeScript (Real Node VM)</option>
+                              <option value="javascript">JavaScript (Real Node VM)</option>
+                              <option value="python">Python 3 (Non-VM Preview)</option>
                               <option value="sql">PostgreSQL / SQL</option>
-                              <option value="go">Go 1.22</option>
                             </select>
+                            {(codeLanguage === 'typescript' || codeLanguage === 'javascript') && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                                Live V8 Isolated Runner
+                              </span>
+                            )}
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={handleRunSandbox}
-                            disabled={isExecutingSandbox}
-                            className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
-                          >
-                            <Play className="w-3.5 h-3.5 fill-white" />
-                            <span>{isExecutingSandbox ? 'Compiling...' : 'Run Code & Test Suite'}</span>
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleSynthesizeAgentEdgeTests()}
+                              disabled={
+                                isGeneratingEdgeTests ||
+                                isExecutingSandbox ||
+                                (codeLanguage !== 'typescript' && codeLanguage !== 'javascript')
+                              }
+                              className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 border border-purple-200 text-[#6743ee] rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              title="Ask Agent to synthesize and immediately execute additional edge-case tests"
+                            >
+                              <Sparkles className={`w-3 h-3 ${isGeneratingEdgeTests ? 'animate-spin' : ''}`} />
+                              <span>{isGeneratingEdgeTests ? 'Synthesizing...' : '+ AI Edge Tests'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleRunSandbox()}
+                              disabled={isExecutingSandbox}
+                              className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+                            >
+                              <Play className="w-3.5 h-3.5 fill-white" />
+                              <span>{isExecutingSandbox ? 'Executing VM...' : 'Run & Agent Verify'}</span>
+                            </button>
+                          </div>
                         </div>
 
                         <textarea
                           value={codeContent}
                           onChange={(e) => setCodeContent(e.target.value)}
                           onPaste={handleAnswerPaste}
-                          rows={8}
+                          rows={9}
                           className="w-full text-xs p-3 bg-slate-950 text-emerald-400 font-mono rounded-xl border border-slate-800 focus:outline-none focus:ring-1 focus:ring-[#6743ee] leading-relaxed"
                         />
+
+                        {/* Multi-Case Unit Test Suite & Real Pass/Fail Results */}
+                        {(activeSandboxTests.length > 0 || sandboxResult) && (
+                          <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                            <div className="px-3 py-2 bg-slate-100/90 border-b border-slate-200 flex items-center justify-between text-[11px]">
+                              <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#6743ee]" />
+                                Multi-Case Unit Test Verifier ({activeSandboxTests.length} cases)
+                              </span>
+                              {sandboxResult && (
+                                <span
+                                  className={`px-2 py-0.5 rounded font-bold ${
+                                    sandboxResult.success
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {sandboxResult.totalPassed}/{sandboxResult.totalTests} Passed &bull; {sandboxResult.executionTimeMs}ms
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="divide-y divide-slate-200/80 max-h-48 overflow-y-auto">
+                              {(sandboxResult?.testResults && sandboxResult.testResults.length > 0
+                                ? sandboxResult.testResults
+                                : activeSandboxTests.map((tc) => ({
+                                    id: tc.id,
+                                    description: tc.description,
+                                    input: tc.input,
+                                    expected: tc.expected,
+                                    actual: 'Pending execution',
+                                    passed: false,
+                                    durationMs: undefined,
+                                    isEdgeCase: tc.isEdgeCase,
+                                  }))
+                              ).map((tr, idx) => {
+                                const hasRan = Boolean(sandboxResult);
+                                return (
+                                  <div
+                                    key={tr.id || idx}
+                                    className="px-3 py-2 text-[11px] flex items-start justify-between gap-2 bg-white"
+                                  >
+                                    <div className="space-y-0.5 min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        {hasRan ? (
+                                          tr.passed ? (
+                                            <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-700 font-bold text-[10px]">
+                                              PASS
+                                            </span>
+                                          ) : (
+                                            <span className="px-1.5 py-0.2 rounded bg-rose-100 text-rose-700 font-bold text-[10px]">
+                                              FAIL
+                                            </span>
+                                          )
+                                        ) : (
+                                          <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-bold text-[10px]">
+                                            READY
+                                          </span>
+                                        )}
+                                        <span className="font-bold text-slate-800">
+                                          {tr.description}
+                                        </span>
+                                        {tr.isEdgeCase && (
+                                          <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 font-bold text-[9px] uppercase">
+                                            Edge Case
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-[10px] text-slate-500 font-mono truncate">
+                                        Input: {tr.input} | Expected: {tr.expected}
+                                        {hasRan ? ` | Actual: ${tr.actual}` : ''}
+                                      </p>
+                                    </div>
+                                    {typeof tr.durationMs === 'number' && tr.durationMs > 0 && (
+                                      <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                        {tr.durationMs}ms
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
 
                         {/* Sandbox Execution Terminal */}
                         {sandboxResult && (
@@ -2983,7 +4646,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                             <div className="flex items-center justify-between border-b border-slate-800 pb-1">
                               <span className="font-bold text-slate-400 text-[10px] uppercase flex items-center gap-1">
                                 <Terminal className="w-3 h-3 text-emerald-400" />
-                                Execution Profile ({sandboxResult.executionTimeMs}ms &bull; {sandboxResult.memoryEstimateKb}KB)
+                                {sandboxResult.runtimeEngine || 'Node Isolated VM'} ({sandboxResult.executionTimeMs}ms &bull; {sandboxResult.memoryEstimateKb}KB)
                               </span>
                               <span
                                 className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
@@ -2996,6 +4659,58 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                             <pre className="text-[11px] leading-snug whitespace-pre-wrap text-slate-300 max-h-36 overflow-y-auto">
                               {sandboxResult.stdout}
                             </pre>
+                          </div>
+                        )}
+
+                        {/* Autonomous Code Verifier Agent Panel */}
+                        {codeVerifierReport && (
+                          <div className="p-3.5 rounded-xl border border-purple-200 bg-purple-50/70 space-y-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Bot className="w-4 h-4 text-[#6743ee]" />
+                                <span className="font-bold text-slate-900">
+                                  Code Verifier Agent Verdict
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 text-[#6743ee] text-[10px] font-bold">
+                                  {codeVerifierReport.recommendedCodingScoreOutOf10}/10 Rubric
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 text-[10px] font-semibold text-slate-600">
+                                <span>Time: {codeVerifierReport.estimatedTimeComplexity}</span>
+                                <span>&bull;</span>
+                                <span>Edge Coverage: {codeVerifierReport.edgeCaseCoverageScore}%</span>
+                              </div>
+                            </div>
+
+                            {codeVerifierNotice && (
+                              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                                {codeVerifierNotice}
+                              </p>
+                            )}
+
+                            <p className="text-[11px] text-slate-800 font-medium">
+                              {codeVerifierReport.failingDiagnosis}
+                            </p>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              {codeVerifierReport.suggestedEdgeCaseTest && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleInjectSuggestedEdgeTest()}
+                                  disabled={isExecutingSandbox}
+                                  className="px-2.5 py-1 rounded-lg bg-white hover:bg-purple-100 border border-purple-300 text-[#6743ee] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  Inject &amp; Run Suggested Edge Case
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleFireCodeVerifierProbe}
+                                className="px-2.5 py-1 rounded-lg bg-[#6743ee] hover:bg-[#5637d2] text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                Pause, Speak &amp; Probe Finding
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -3429,6 +5144,23 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     Start Another Round
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (
+                        activeCandidate &&
+                        !comparedCandidateIds.includes(activeCandidate.candidate_id)
+                      ) {
+                        handleToggleCompareCandidate(activeCandidate.candidate_id);
+                      }
+                      setViewMode('compare_candidates');
+                    }}
+                    className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    <span>Compare Candidates</span>
+                  </button>
+
                   {conclusionSummary && (
                     <>
                       <button
@@ -3637,6 +5369,221 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                 </div>
               )}
 
+              {/* Post-Interview Debrief Grid: Session Playback + One-Click Gmail Follow-Up */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* Recorded Audio/Video Playback Card */}
+                <div className="lg:col-span-5 p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <PlayCircle className="w-4 h-4 text-purple-400" />
+                      <h4 className="font-bold text-sm">Session Recording &amp; Replay</h4>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300">
+                      {formatOffsetClock(recordedDurationSec || sessionTimer)}
+                    </span>
+                  </div>
+
+                  {recordedSessionUrl ? (
+                    <video
+                      ref={playbackVideoRef}
+                      src={recordedSessionUrl}
+                      controls
+                      className="w-full aspect-video rounded-xl bg-black border border-slate-800"
+                    />
+                  ) : (
+                    <div className="w-full aspect-video rounded-xl bg-slate-950 border border-slate-800 flex flex-col items-center justify-center p-4 text-center space-y-1.5">
+                      <Video className="w-7 h-7 text-slate-500" />
+                      <span className="text-xs font-semibold text-slate-300">
+                        Local Session Recording Unavailable
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        {recordingNotice || 'Start a live interview round to record replayable WebM playback.'}
+                      </span>
+                    </div>
+                  )}
+
+                  {autoNotes.length > 0 && (
+                    <div className="space-y-1.5">
+                      <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 block">
+                        Timestamped Q&amp;A Bookmarks (Click to Seek)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {autoNotes.map((note, idx) => {
+                          const offsetSec = note.recordingOffsetSec ?? 0;
+                          const isSelectedNote = activeSeekNoteId === note.id;
+                          return (
+                            <button
+                              key={note.id}
+                              type="button"
+                              onClick={() => handleJumpToNoteTimestamp(note)}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                                isSelectedNote
+                                  ? 'bg-[#6743ee] text-white'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                              }`}
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>
+                                Q{idx + 1} @ {formatOffsetClock(offsetSec)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* One-Click Candidate Follow-Up Email & Gmail Dispatcher Agent Card */}
+                <div className="lg:col-span-7 p-4 bg-white border border-purple-200 rounded-2xl shadow-2xs space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <Mail className="w-4 h-4 text-[#6743ee]" />
+                      <div>
+                        <h4 className="font-bold text-slate-900 text-sm">
+                          One-Click Candidate Follow-Up Agent (Gmail)
+                        </h4>
+                        <span className="text-[11px] text-slate-500">
+                          {followUpAgentPacket
+                            ? `${followUpAgentPacket.engine} • ${followUpAgentPacket.suggestedNextStepTag}`
+                            : 'Personalized pass invite or constructive feedback email'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[11px]">
+                      {(
+                        [
+                          { id: 'auto', label: 'Auto Verdict' },
+                          { id: 'pass_invite', label: 'Pass Invite' },
+                          { id: 'constructive_rejection', label: 'Constructive Close' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setFollowUpIntent(opt.id);
+                            hasUserEditedEmailRef.current = false;
+                            void handleGenerateFollowUpEmail(opt.id, conclusionSummary, true);
+                          }}
+                          className={`px-2 py-1 rounded font-bold cursor-pointer transition-colors ${
+                            followUpIntent === opt.id
+                              ? 'bg-white text-[#6743ee] shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {followUpEmailNotice && (
+                    <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-center justify-between gap-2">
+                      <span>{followUpEmailNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setFollowUpEmailNotice(null)}
+                        className="font-bold text-amber-800 shrink-0 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  {followUpEmailSentInfo && (
+                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 font-semibold">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>
+                          Sent via Gmail to {followUpEmailSentInfo.to} at {followUpEmailSentInfo.sentAt} (ID:{' '}
+                          {followUpEmailSentInfo.messageId})
+                        </span>
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                        Candidate Recipient Email
+                      </label>
+                      <input
+                        type="email"
+                        value={followUpEmailTo}
+                        onChange={(e) => setFollowUpEmailTo(e.target.value)}
+                        placeholder="candidate@company.com"
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                        Email Subject
+                      </label>
+                      <input
+                        type="text"
+                        value={followUpEmailSubject}
+                        onChange={(e) => {
+                          hasUserEditedEmailRef.current = true;
+                          setFollowUpEmailSubject(e.target.value);
+                        }}
+                        placeholder="Interview Follow-Up & Next Steps"
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                      Personalized Follow-Up Message
+                    </label>
+                    <textarea
+                      rows={5}
+                      value={followUpEmailBody}
+                      onChange={(e) => {
+                        hasUserEditedEmailRef.current = true;
+                        setFollowUpEmailBody(e.target.value);
+                      }}
+                      className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-800 leading-relaxed focus:outline-none focus:border-[#6743ee]"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isDraftingFollowUpEmail}
+                      onClick={() => {
+                        hasUserEditedEmailRef.current = false;
+                        void handleGenerateFollowUpEmail(followUpIntent, conclusionSummary, true);
+                      }}
+                      className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-[#6743ee] border border-purple-200 rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                    >
+                      <Sparkles className={`w-3.5 h-3.5 ${isDraftingFollowUpEmail ? 'animate-spin' : ''}`} />
+                      <span>
+                        {isDraftingFollowUpEmail ? 'Agent Drafting...' : 'Regenerate Agent Draft'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isSendingFollowUpGmail || !followUpEmailBody.trim()}
+                      onClick={() => void handleSendConclusionEmailViaGmail()}
+                      className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs disabled:opacity-60 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>
+                        {isSendingFollowUpGmail
+                          ? 'Sending via Gmail...'
+                          : gmailAccessToken
+                            ? 'One-Click Send via Gmail'
+                            : 'Connect Gmail & Send'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               {/* Structured Auto-Generated Interview Notes */}
               {autoNotes.length > 0 && (
                 <div className="space-y-3">
@@ -3645,36 +5592,58 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     <span>Auto-Generated Interview Notes ({autoNotes.length} Topics)</span>
                   </h4>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {autoNotes.map((note, idx) => (
-                      <div key={note.id} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-bold text-slate-900">
-                            Q{idx + 1} ({note.questionCategory})
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full font-bold bg-purple-100 text-[#6743ee] text-[11px]">
-                            {note.scoreOutOf10}/10 &bull; {note.timestamp}
-                          </span>
+                    {autoNotes.map((note, idx) => {
+                      const offsetSec = note.recordingOffsetSec ?? 0;
+                      const isSelectedNote = activeSeekNoteId === note.id;
+                      return (
+                        <div
+                          key={note.id}
+                          className={`p-4 border rounded-xl space-y-2 text-xs transition-colors ${
+                            isSelectedNote
+                              ? 'bg-purple-50/70 border-[#6743ee]'
+                              : 'bg-slate-50 border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900">
+                              Q{idx + 1} ({note.questionCategory})
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleJumpToNoteTimestamp(note)}
+                                className="px-2 py-0.5 rounded-full font-bold bg-indigo-100 hover:bg-indigo-200 text-indigo-800 text-[11px] flex items-center gap-1 cursor-pointer"
+                                title="Jump session video playback directly to this timestamp"
+                              >
+                                <Play className="w-2.5 h-2.5" />
+                                <span>{formatOffsetClock(offsetSec)}</span>
+                              </button>
+                              <span className="px-2 py-0.5 rounded-full font-bold bg-purple-100 text-[#6743ee] text-[11px]">
+                                {note.scoreOutOf10}/10
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-[11px] font-semibold text-slate-700">{note.questionText}</p>
+                          <p className="text-[11px] text-slate-600 bg-white p-2 rounded-lg border border-slate-200/80">
+                            {note.candidateSummary}
+                          </p>
+                          {note.keyPointsCaptured.length > 0 && (
+                            <ul className="list-disc list-inside text-[11px] text-emerald-900 space-y-0.5">
+                              {note.keyPointsCaptured.map((kp, kIdx) => (
+                                <li key={kIdx}>{kp}</li>
+                              ))}
+                            </ul>
+                          )}
+                          {note.concernsOrFollowUps.length > 0 && (
+                            <ul className="list-disc list-inside text-[11px] text-amber-800 space-y-0.5">
+                              {note.concernsOrFollowUps.map((cf, cIdx) => (
+                                <li key={cIdx}>Probe: {cf}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
-                        <p className="text-[11px] font-semibold text-slate-700">{note.questionText}</p>
-                        <p className="text-[11px] text-slate-600 bg-white p-2 rounded-lg border border-slate-200/80">
-                          {note.candidateSummary}
-                        </p>
-                        {note.keyPointsCaptured.length > 0 && (
-                          <ul className="list-disc list-inside text-[11px] text-emerald-900 space-y-0.5">
-                            {note.keyPointsCaptured.map((kp, kIdx) => (
-                              <li key={kIdx}>{kp}</li>
-                            ))}
-                          </ul>
-                        )}
-                        {note.concernsOrFollowUps.length > 0 && (
-                          <ul className="list-disc list-inside text-[11px] text-amber-800 space-y-0.5">
-                            {note.concernsOrFollowUps.map((cf, cIdx) => (
-                              <li key={cIdx}>Probe: {cf}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
