@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Building2,
   Compass,
   Mic,
   Layers,
@@ -11,10 +12,11 @@ import {
   Bot,
   Zap,
 } from 'lucide-react';
+import { ROLE_DISPLAY_META, type CompanyRole, type RolePermissions } from '../types/company';
 
 interface SidebarProps {
-  activeTab: 'workflow' | 'interview' | 'architecture';
-  setActiveTab: (tab: 'workflow' | 'interview' | 'architecture') => void;
+  activeTab: 'workflow' | 'interview' | 'architecture' | 'company';
+  setActiveTab: (tab: 'workflow' | 'interview' | 'architecture' | 'company') => void;
   provider: 'Groq' | 'Gemini';
   setProvider: (p: 'Groq' | 'Gemini') => void;
   model: string;
@@ -28,6 +30,9 @@ interface SidebarProps {
   onToggleSystemAutopilot?: (enabled: boolean) => void;
   autopilotActionsCount?: number;
   agentMeshStatus?: 'all_operational' | 'fallback_active' | 'attention_required' | null;
+  userRole?: CompanyRole;
+  permissions?: RolePermissions;
+  pendingInvitesCount?: number;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -45,14 +50,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleSystemAutopilot,
   autopilotActionsCount = 0,
   agentMeshStatus = null,
+  userRole = 'admin',
+  permissions,
+  pendingInvitesCount = 0,
 }) => {
   const [showModelSettings, setShowModelSettings] = useState<boolean>(false);
+  const canToggleAutopilot = permissions ? permissions.canManageCandidates : true;
+  const canViewArchitecture = userRole !== 'interviewer';
 
   return (
     <aside className="w-full lg:w-64 bg-white border-r border-slate-200 p-5 shrink-0 flex flex-col justify-between">
       <div className="space-y-6">
-        {/* Global Multi-Agent System Mode */}
-        {onToggleSystemAutopilot && (
+        {/* Active Company Role Indicator */}
+        <div className="px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+          <div className="flex items-center justify-between text-[11px] text-slate-500">
+            <span>Active Role</span>
+            <span className="font-semibold text-indigo-700">
+              {ROLE_DISPLAY_META[userRole].label}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-600 leading-snug">
+            {ROLE_DISPLAY_META[userRole].shortDescription}
+          </p>
+        </div>
+
+        {/* Global Multi-Agent System Mode (Admins & Recruiters) */}
+        {onToggleSystemAutopilot && canToggleAutopilot && (
           <div
             className={`p-3 rounded-xl border transition-colors ${
               isSystemAutopilot
@@ -125,7 +148,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }`}
             >
               <Compass className="w-4 h-4 shrink-0" />
-              <span>Hiring Pipeline</span>
+              <span>
+                {userRole === 'interviewer' ? 'Assigned Candidates' : 'Hiring Pipeline'}
+              </span>
             </button>
 
             <button
@@ -141,72 +166,96 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span>AI Online Interview</span>
             </button>
 
+            {canViewArchitecture && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('architecture')}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors text-left whitespace-nowrap cursor-pointer ${
+                  activeTab === 'architecture'
+                    ? 'bg-indigo-50 text-indigo-700 font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Layers className="w-4 h-4 shrink-0" />
+                  <span>Agent Orchestra</span>
+                </span>
+                {agentMeshStatus && (
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      agentMeshStatus === 'all_operational'
+                        ? 'bg-emerald-500'
+                        : agentMeshStatus === 'fallback_active'
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500'
+                    }`}
+                    title={
+                      agentMeshStatus === 'all_operational'
+                        ? 'All agents verified healthy'
+                        : agentMeshStatus === 'fallback_active'
+                          ? 'Fallback engines active'
+                          : 'Attention required'
+                    }
+                  />
+                )}
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={() => setActiveTab('architecture')}
+              onClick={() => setActiveTab('company')}
               className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors text-left whitespace-nowrap cursor-pointer ${
-                activeTab === 'architecture'
+                activeTab === 'company'
                   ? 'bg-indigo-50 text-indigo-700 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
               }`}
             >
               <span className="flex items-center gap-2.5">
-                <Layers className="w-4 h-4 shrink-0" />
-                <span>Agent Orchestra</span>
+                <Building2 className="w-4 h-4 shrink-0" />
+                <span>Company &amp; Roles</span>
               </span>
-              {agentMeshStatus && (
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    agentMeshStatus === 'all_operational'
-                      ? 'bg-emerald-500'
-                      : agentMeshStatus === 'fallback_active'
-                        ? 'bg-amber-500'
-                        : 'bg-rose-500'
-                  }`}
-                  title={
-                    agentMeshStatus === 'all_operational'
-                      ? 'All agents verified healthy'
-                      : agentMeshStatus === 'fallback_active'
-                        ? 'Fallback engines active'
-                        : 'Attention required'
-                  }
-                />
+              {pendingInvitesCount > 0 && (
+                <span className="text-xs font-bold text-emerald-700 tabular-nums">
+                  +{pendingInvitesCount}
+                </span>
               )}
             </button>
           </nav>
         </div>
 
         {/* High-Scoring Cutoff Threshold */}
-        <div className="pt-5 border-t border-slate-100 px-1">
-          <div className="flex justify-between items-center mb-1.5">
-            <label
-              htmlFor="cutoff-score-slider"
-              className="text-xs font-semibold text-slate-700"
-            >
-              High-Scoring Cutoff
-            </label>
-            <span className="text-xs font-mono font-bold text-indigo-600 tabular-nums">
-              {cutoffScore}%
-            </span>
+        {canToggleAutopilot && (
+          <div className="pt-5 border-t border-slate-100 px-1">
+            <div className="flex justify-between items-center mb-1.5">
+              <label
+                htmlFor="cutoff-score-slider"
+                className="text-xs font-semibold text-slate-700"
+              >
+                High-Scoring Cutoff
+              </label>
+              <span className="text-xs font-mono font-bold text-indigo-600 tabular-nums">
+                {cutoffScore}%
+              </span>
+            </div>
+            <input
+              id="cutoff-score-slider"
+              type="range"
+              min="50"
+              max="90"
+              value={cutoffScore}
+              onChange={(e) => setCutoffScore(Number(e.target.value))}
+              className="w-full accent-indigo-600 cursor-pointer"
+            />
+            <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+              Defines the high-scoring cohort for candidate shortlisting and Team Skills Gap Analysis.
+            </p>
           </div>
-          <input
-            id="cutoff-score-slider"
-            type="range"
-            min="50"
-            max="90"
-            value={cutoffScore}
-            onChange={(e) => setCutoffScore(Number(e.target.value))}
-            className="w-full accent-indigo-600 cursor-pointer"
-          />
-          <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
-            Defines the high-scoring cohort for candidate shortlisting and Team Skills Gap Analysis.
-          </p>
-        </div>
+        )}
 
         {/* Compliance & Helper Agents */}
         <div className="pt-5 border-t border-slate-100">
           <div className="text-[11px] font-semibold text-slate-400 px-3 mb-2">
-            Compliance & Tools
+            Compliance &amp; Tools
           </div>
           <div className="space-y-1">
             <button
@@ -215,7 +264,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors text-left whitespace-nowrap cursor-pointer"
             >
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Fairness & Bias Audit</span>
+              <span>Fairness &amp; Bias Audit</span>
             </button>
 
             <button
@@ -224,7 +273,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors text-left whitespace-nowrap cursor-pointer"
             >
               <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
-              <span>Resume Q&A & HR Policy</span>
+              <span>Resume Q&amp;A &amp; HR Policy</span>
             </button>
           </div>
         </div>

@@ -155,13 +155,34 @@ export function formatTimezoneDual(timeStr: string, durationMinutes: number): st
   return `${startEst} – ${endEst} EST (${startPst} – ${endPst} PST)`;
 }
 
+export function doesSlotOverlapBusyWindows(
+  dateStr: string,
+  startTime: string,
+  endTime: string,
+  busyWindows: Array<{ start: string; end: string }> = []
+): boolean {
+  if (!busyWindows || busyWindows.length === 0) return false;
+  const slotStartMs = Date.parse(`${dateStr}T${startTime}:00`);
+  const slotEndMs = Date.parse(`${dateStr}T${endTime}:00`);
+  if (Number.isNaN(slotStartMs) || Number.isNaN(slotEndMs)) return false;
+
+  return busyWindows.some((b) => {
+    const busyStartMs = Date.parse(b.start);
+    const busyEndMs = Date.parse(b.end);
+    if (Number.isNaN(busyStartMs) || Number.isNaN(busyEndMs)) return false;
+    return slotStartMs < busyEndMs && slotEndMs > busyStartMs;
+  });
+}
+
 /**
- * Generates AI-suggested interview time slots based on the hiring team's shared calendar availability.
+ * Generates AI-suggested interview time slots based on the hiring team's shared calendar availability
+ * and optional real Google Calendar free/busy blocks.
  */
 export function generateAISlotSuggestions(
   selectedInterviewers: InterviewerMember[],
   durationMinutes: number = 45,
-  daysAhead: number = 5
+  daysAhead: number = 5,
+  recruiterBusyWindows: Array<{ start: string; end: string }> = []
 ): AISlotSuggestion[] {
   const suggestions: AISlotSuggestion[] = [];
   const today = new Date();
@@ -197,6 +218,10 @@ export function generateAISlotSuggestions(
       const startMins = timeToMinutes(startTime);
       const endMins = startMins + durationMinutes;
       const endTime = minutesToTime(endMins);
+
+      if (doesSlotOverlapBusyWindows(dateStr, startTime, endTime, recruiterBusyWindows)) {
+        continue;
+      }
 
       // Check each interviewer's availability
       let totalConflicts = 0;
@@ -265,7 +290,7 @@ export function generateAISlotSuggestions(
         if (businessDayCount <= 2 && startMins >= timeToMinutes('13:30')) {
           matchScore = 98;
           recommendationTag = 'Rapid Progression';
-          rationale = 'Earliest mutual opening for candidate momentum. All selected interviewers are 100% free with buffer.';
+          rationale = 'Earliest mutual opening for candidate momentum. All selected interviewers and your Google Calendar are 100% free with buffer.';
         } else if (startMins >= timeToMinutes('14:00') && startMins <= timeToMinutes('16:00')) {
           matchScore = 96;
           recommendationTag = 'Timezone Harmony';

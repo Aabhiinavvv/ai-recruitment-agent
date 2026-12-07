@@ -148,6 +148,15 @@ export interface Candidate {
   interview_feedback_reports?: InterviewRoundFeedback[];
   custom_tags?: string[];
   processed_at?: string;
+  consent_status?: 'granted' | 'pending' | 'withdrawn';
+  consent_granted_at?: string;
+  consent_scope?: {
+    automatedEvaluation: boolean;
+    recordingAndTranscript: boolean;
+    talentPoolRetention: boolean;
+  };
+  retention_days?: number;
+  retention_expires_at?: string;
 }
 
 export type ATSTier = 'Excellent' | 'Strong' | 'Moderate' | 'Needs Optimization';
@@ -387,6 +396,13 @@ export interface ScheduledInterview {
   calendarInviteSentAt?: string;
   icsDownloadUrl?: string;
   googleCalendarUrl?: string;
+  googleCalendarEventId?: string;
+  googleCalendarHtmlLink?: string;
+  googleMeetSpaceName?: string;
+  googleMeetCode?: string;
+  googleMeetAccessType?: 'OPEN' | 'TRUSTED' | 'RESTRICTED';
+  isRealGoogleCalendarEvent?: boolean;
+  isRealGoogleMeetSpace?: boolean;
   status: 'Scheduled' | 'Confirmed' | 'Completed' | 'Cancelled';
   notes?: string;
   createdAt: string;
@@ -646,12 +662,20 @@ export interface GuestAnswerRecord {
   };
 }
 
+export interface GuestConsentRecord {
+  automatedEvaluation: boolean;
+  recordingAndTranscript: boolean;
+  talentPoolRetention: boolean;
+  consentedAt: string;
+}
+
 export interface GuestPortalSubmissionPayload {
   submittedAt: string;
   durationSeconds: number;
   answers: GuestAnswerRecord[];
   integrity: GuestIntegrityReport;
   feedbackReport: InterviewRoundFeedback;
+  consent?: GuestConsentRecord;
 }
 
 export interface GuestInviteSummary {

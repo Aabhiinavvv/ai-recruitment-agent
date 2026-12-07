@@ -1,0 +1,494 @@
+{
+  "entities": {
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Private user account profile isolating PII and active company selection.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified company email address",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Full display name",
+          "maxLength": 120
+        },
+        "activeCompanyId": {
+          "type": "string",
+          "description": "Currently selected company workspace ID",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "CompanyWorkspace": {
+      "title": "CompanyWorkspace",
+      "description": "Top-level company recruitment account workspace.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "activeJobTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "briefStatus": {
+          "type": "string",
+          "enum": [
+            "Draft — recruiter review required",
+            "Approved by recruiter — publishing integration required"
+          ]
+        },
+        "briefSummary": {
+          "type": "object",
+          "description": "Structured hiring brief snapshot for the company workspace"
+        },
+        "inviteOnlySignIn": {
+          "type": "boolean",
+          "description": "When true, only invited Google accounts and Admins may sign in and join"
+        },
+        "candidateRetentionDays": {
+          "type": "number",
+          "description": "Maximum days candidate records are retained before automatic or manual purge (7-365)"
+        },
+        "autoDeleteExpiredCandidates": {
+          "type": "boolean",
+          "description": "When true, expired candidate records past the retention limit are purged automatically"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["companyId", "name", "ownerUid", "ownerEmail", "createdAt", "updatedAt"]
+    },
+    "CompanyMember": {
+      "title": "CompanyMember",
+      "description": "Company team member record storing authoritative RBAC role and candidate assignments.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "recruiter", "interviewer"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "assignedCandidateIds": {
+          "type": "array",
+          "description": "Up to 50 candidate IDs assigned to this interviewer"
+        },
+        "invitedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimInviteId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "companyId",
+        "email",
+        "displayName",
+        "role",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyInvite": {
+      "title": "CompanyInvite",
+      "description": "Email invitation created by a company admin granting a specific role upon acceptance.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "invitedEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "invitedName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "recruiter", "interviewer"]
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "revoked"]
+        },
+        "invitedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "acceptedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "inviteId",
+        "companyId",
+        "companyName",
+        "invitedEmail",
+        "role",
+        "status",
+        "invitedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyCandidateRecord": {
+      "title": "CompanyCandidateRecord",
+      "description": "Shared candidate dossier scoped to a company workspace with role-tiered updates.",
+      "type": "object",
+      "properties": {
+        "candidateId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "overallScore": {
+          "type": "number"
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["Screening", "Technical", "Interview", "Offered", "Rejected"]
+        },
+        "decisionStatus": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "assignedInterviewerUids": {
+          "type": "array",
+          "description": "Up to 20 interviewer UIDs assigned to evaluate this candidate"
+        },
+        "interviewerNotes": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "consentStatus": {
+          "type": "string",
+          "enum": ["granted", "pending", "withdrawn"]
+        },
+        "retentionExpiresAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "payload": {
+          "type": "object",
+          "description": "Structured candidate dossier fields"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "candidateId",
+        "companyId",
+        "name",
+        "role",
+        "overallScore",
+        "stage",
+        "decisionStatus",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyScheduledInterview": {
+      "title": "CompanyScheduledInterview",
+      "description": "Scheduled interview session belonging to a company workspace.",
+      "type": "object",
+      "properties": {
+        "interviewId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidateId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidateName": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "roundType": {
+          "type": "string",
+          "enum": ["coding", "technical", "hr"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Confirmed", "Completed", "Cancelled", "Rescheduled"]
+        },
+        "assignedInterviewerUids": {
+          "type": "array",
+          "description": "Up to 10 interviewer UIDs on this panel"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "payload": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "interviewId",
+        "companyId",
+        "candidateId",
+        "candidateName",
+        "roundType",
+        "status",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyAuditEntry": {
+      "title": "CompanyAuditEntry",
+      "description": "Immutable company audit event recording hiring and role-management actions.",
+      "type": "object",
+      "properties": {
+        "logId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "actorRole": {
+          "type": "string",
+          "enum": ["admin", "recruiter", "interviewer"]
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "timestampLabel": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "logId",
+        "companyId",
+        "actorUid",
+        "actorName",
+        "actorRole",
+        "action",
+        "subject",
+        "timestampLabel",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Private user account profile storing PII and selected company workspace ID."
+    },
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/CompanyWorkspace" },
+      "description": "Company recruitment account document and shared job brief metadata."
+    },
+    "/companies/{companyId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/CompanyMember" },
+      "description": "Company team members with authoritative roles: admin, recruiter, or interviewer."
+    },
+    "/companies/{companyId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/CompanyInvite" },
+      "description": "Pending and accepted email invitations to join a company workspace with an assigned role."
+    },
+    "/companies/{companyId}/candidates/{candidateDocId}": {
+      "schema": { "$ref": "#/entities/CompanyCandidateRecord" },
+      "description": "Shared company candidate records managed by admins/recruiters and evaluated by interviewers."
+    },
+    "/companies/{companyId}/interviews/{interviewId}": {
+      "schema": { "$ref": "#/entities/CompanyScheduledInterview" },
+      "description": "Company interview schedule records and Google Meet links."
+    },
+    "/companies/{companyId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/CompanyAuditEntry" },
+      "description": "Append-only company audit log of pipeline and team actions."
+    }
+  }
+}

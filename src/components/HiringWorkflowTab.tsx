@@ -11,6 +11,14 @@ import {
   InterviewRoundFeedback,
   GuestInviteSummary,
 } from '../types';
+import {
+  DEFAULT_RETENTION_DAYS,
+  ROLE_DISPLAY_META,
+  computeRetentionExpiryIso,
+  getDaysUntilRetentionExpiry,
+  type CompanyRole,
+  type RolePermissions,
+} from '../types/company';
 import { ROLE_REQUIREMENTS } from '../data/roles';
 import { SAMPLE_RESUME_PRESETS, SampleResumePreset } from '../data/sampleResumes';
 import { recruitmentAgent } from '../services/recruitmentAgent';
@@ -53,7 +61,6 @@ import { CandidatePrivateNotes } from './CandidatePrivateNotes';
 import { EmailDraftModal } from './EmailDraftModal';
 import { BulkActionToolbar } from './BulkActionToolbar';
 import { CandidateKanbanBoard } from './CandidateKanbanBoard';
-import { LinkedInImportModal } from './LinkedInImportModal';
 import { WorkforceGraph } from './WorkforceGraph';
 import { CandidatePersonaModal } from './CandidatePersonaModal';
 import { InterviewSchedulerModal } from './InterviewSchedulerModal';
@@ -89,7 +96,6 @@ import {
   ClipboardCheck,
   MoreVertical,
   Plus,
-  UserPlus,
   RotateCcw,
   ArrowUpDown,
   FileText,
@@ -98,6 +104,8 @@ import {
   TrendingUp,
   MapPin,
   GraduationCap,
+  Shield,
+  Trash2,
 } from 'lucide-react';
 
 interface HiringWorkflowTabProps {
@@ -114,6 +122,8 @@ interface HiringWorkflowTabProps {
   onSelectCandidateId?: (id: string | null) => void;
   scheduledInterviews?: ScheduledInterview[];
   onConfirmScheduledInterview?: (scheduled: ScheduledInterview) => void;
+  onUpdateScheduledInterview?: (updated: ScheduledInterview) => void;
+  onCancelScheduledInterview?: (interviewId: string) => void;
   onLaunchOnlineInterview?: (interview: ScheduledInterview) => void;
   isSystemAutopilot?: boolean;
   onToggleSystemAutopilot?: (enabled: boolean) => void;
@@ -132,6 +142,17 @@ interface HiringWorkflowTabProps {
   executedDirectivesExternal?: ExecutedDirectiveLogItem[];
   onRunMasterOrchestraExternal?: () => void;
   onOpenOrchestraHub?: () => void;
+  userRole?: CompanyRole;
+  permissions?: RolePermissions;
+  assignedCandidateIds?: string[];
+  onOpenCompanyAccounts?: () => void;
+  retentionDays?: number;
+  onDeleteCandidates?: (candidateIds: string[]) => void;
+  onUpdateCandidateConsent?: (
+    candidateId: string,
+    consentStatus: 'granted' | 'pending' | 'withdrawn',
+    talentPoolRetention?: boolean
+  ) => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -167,6 +188,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   onSelectCandidateId,
   scheduledInterviews: controlledScheduledInterviews,
   onConfirmScheduledInterview: onExternalConfirmScheduledInterview,
+  onUpdateScheduledInterview: onExternalUpdateScheduledInterview,
+  onCancelScheduledInterview: onExternalCancelScheduledInterview,
   onLaunchOnlineInterview,
   isSystemAutopilot: controlledSystemAutopilot,
   onToggleSystemAutopilot,
@@ -185,8 +208,27 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   executedDirectivesExternal,
   onRunMasterOrchestraExternal,
   onOpenOrchestraHub,
+  userRole = 'admin',
+  permissions,
+  assignedCandidateIds = [],
+  onOpenCompanyAccounts,
+  retentionDays = DEFAULT_RETENTION_DAYS,
+  onDeleteCandidates,
+  onUpdateCandidateConsent,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
+  const canManageCandidates = permissions ? permissions.canManageCandidates : true;
+  const canEditBrief = permissions ? permissions.canEditHiringBrief : true;
+  const canSendOutreach = permissions ? permissions.canSendOutreach : true;
+  const canScheduleInterviews = permissions ? permissions.canScheduleInterviews : true;
+
+  const visibleRoleCandidates = useMemo(() => {
+    if (userRole === 'interviewer' && assignedCandidateIds.length > 0) {
+      const assigned = candidates.filter((c) => assignedCandidateIds.includes(c.candidate_id));
+      if (assigned.length > 0) return assigned;
+    }
+    return candidates;
+  }, [candidates, userRole, assignedCandidateIds]);
 
   // Top-level workspace section
   const [workspaceSection, setWorkspaceSection] = useState<'pipeline' | 'intake' | 'brief' | 'activity'>('pipeline');
@@ -210,6 +252,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [selectedDetailTab, setSelectedDetailTab] = useState<'overview' | 'rounds' | 'resume'>('overview');
   const [showRadarInDetail, setShowRadarInDetail] = useState<boolean>(false);
   const [rubricViewMode, setRubricViewMode] = useState<'radar' | 'grid'>('radar');
+  const [confirmDeleteCandidateId, setConfirmDeleteCandidateId] = useState<string | null>(null);
 
   // Job Brief state
   const [selectedRolePreset, setSelectedRolePreset] = useState<string>(brief?.job_title || 'AI/ML Engineer');
@@ -273,9 +316,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [analyzingInsightIds, setAnalyzingInsightIds] = useState<Record<string, boolean>>({});
   const [insightErrors, setInsightErrors] = useState<Record<string, string>>({});
   const autoAnalyzedIdsRef = useRef<Set<string>>(new Set());
-
-  // LinkedIn Talent Import Modal state
-  const [showLinkedInImportModal, setShowLinkedInImportModal] = useState<boolean>(false);
 
   // AI Interview Scheduler State & Handlers
   const [localScheduledInterviews, setLocalScheduledInterviews] = useState<ScheduledInterview[]>([
@@ -823,7 +863,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
   // Sorted & filtered candidates
   const sortedCandidates = useMemo(() => {
-    let result = [...candidates];
+    let result = [...visibleRoleCandidates];
 
     if (statusFilter !== 'all') {
       result = result.filter((c) => {
@@ -895,7 +935,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     });
 
     return result;
-  }, [candidates, sortField, sortDirection, statusFilter, searchQuery, selectedSkillTag, selectedCustomTag, brief]);
+  }, [visibleRoleCandidates, sortField, sortDirection, statusFilter, searchQuery, selectedSkillTag, selectedCustomTag, brief]);
 
   // Active selected candidate for the Selected Candidate Details view
   const activeCandidate = useMemo(() => {
@@ -1140,7 +1180,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         .filter(Boolean);
       const parsed = parseResumeText(extracted.text, requiredSkills, file.name);
 
-      const screenedCandidate = recruitmentAgent.screenResume(
+      const rawScreened = recruitmentAgent.screenResume(
         parsed.candidateName,
         parsed.candidateEmail,
         extracted.text,
@@ -1152,6 +1192,19 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         activeBrief,
         file.name
       );
+      const consentNowIso = new Date().toISOString();
+      const screenedCandidate: Candidate = {
+        ...rawScreened,
+        consent_status: 'granted',
+        consent_granted_at: consentNowIso,
+        consent_scope: {
+          automatedEvaluation: true,
+          recordingAndTranscript: false,
+          talentPoolRetention: memoryConsent,
+        },
+        retention_days: retentionDays,
+        retention_expires_at: computeRetentionExpiryIso(consentNowIso, retentionDays),
+      };
 
       setCandidates((prev) => [screenedCandidate, ...prev]);
       setStatusFilter('all');
@@ -1248,34 +1301,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     }, 300);
   };
 
-  const handleImportLinkedInCandidates = (newCandidates: Candidate[], auditDescription: string) => {
-    const stamped = newCandidates.map((c) => ({
-      ...c,
-      processed_at: c.processed_at || new Date().toISOString(),
-    }));
-    setCandidates((prev) => [...stamped, ...prev]);
-    appendAudit(
-      'LinkedIn Talent Agent',
-      auditDescription,
-      `${newCandidates.length} Candidates (${newCandidates.map((c) => c.name).join(', ')})`
-    );
-    const activeBrief: HiringBrief = brief || {
-      company_name: companyName,
-      job_title: jobTitle,
-      location,
-      headcount,
-      salary_budget: salaryBudget,
-      timeline,
-      requirements: requirementsText,
-      jd: '',
-      status: 'Approved by recruiter — publishing integration required',
-    };
-    void runAutonomousIntakeChain(stamped, activeBrief);
-    if (newCandidates.length > 0) {
-      focusSelectedCandidateDetails(newCandidates[0].candidate_id);
-    }
-  };
-
   const handleOpenScheduler = (cand?: Candidate) => {
     const target = cand || activeCandidate || sortedCandidates[0] || candidates[0] || null;
     setSchedulerCandidate(target);
@@ -1332,6 +1357,41 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       `Scheduled ${scheduled.durationMinutes}m ${scheduled.roundName} (${platformLabel}) on ${scheduled.dateStr} at ${scheduled.startTime} EST`,
       `${scheduled.candidateName} (${scheduled.candidateId})`
     );
+  };
+
+  const handleUpdateScheduledInterview = (updated: ScheduledInterview) => {
+    if (onExternalUpdateScheduledInterview) {
+      onExternalUpdateScheduledInterview(updated);
+      return;
+    }
+    setLocalScheduledInterviews((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item))
+    );
+    appendAudit(
+      updated.isRealGoogleCalendarEvent ? 'Google Calendar' : 'Scheduler',
+      `Rescheduled ${updated.roundName} to ${updated.dateStr} at ${updated.startTime}`,
+      `${updated.candidateName} (${updated.candidateId})`
+    );
+  };
+
+  const handleCancelScheduledInterview = (interviewId: string) => {
+    if (onExternalCancelScheduledInterview) {
+      onExternalCancelScheduledInterview(interviewId);
+      return;
+    }
+    const target = localScheduledInterviews.find((item) => item.id === interviewId);
+    setLocalScheduledInterviews((prev) =>
+      prev.map((item) =>
+        item.id === interviewId ? { ...item, status: 'Cancelled' } : item
+      )
+    );
+    if (target) {
+      appendAudit(
+        target.isRealGoogleCalendarEvent ? 'Google Calendar' : 'Scheduler',
+        `Cancelled ${target.roundName} on ${target.dateStr}`,
+        `${target.candidateName} (${target.candidateId})`
+      );
+    }
   };
 
   const handleOpenFeedbackModal = (cand: Candidate) => {
@@ -1835,7 +1895,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       });
     }
 
-    const screenedCandidate = recruitmentAgent.screenResume(
+    const rawScreened = recruitmentAgent.screenResume(
       candidateNameInput,
       candidateEmailInput,
       resumeTextInput,
@@ -1847,6 +1907,19 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       activeBrief,
       uploadedFileName || undefined
     );
+    const consentNowIso = new Date().toISOString();
+    const screenedCandidate: Candidate = {
+      ...rawScreened,
+      consent_status: processingConsent ? 'granted' : 'pending',
+      consent_granted_at: processingConsent ? consentNowIso : undefined,
+      consent_scope: {
+        automatedEvaluation: processingConsent,
+        recordingAndTranscript: false,
+        talentPoolRetention: memoryConsent,
+      },
+      retention_days: retentionDays,
+      retention_expires_at: computeRetentionExpiryIso(consentNowIso, retentionDays),
+    };
 
     setCandidates((prev) => [screenedCandidate, ...prev]);
     setStatusFilter('all');
@@ -2205,15 +2278,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowLinkedInImportModal(true)}
-            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <UserPlus className="w-3.5 h-3.5 text-[#0a66c2]" />
-            Import LinkedIn
-          </button>
-
-          <button
-            type="button"
             onClick={() => handleOpenScheduler()}
             disabled={candidates.length === 0}
             className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
@@ -2258,6 +2322,27 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         onOpenOrchestraHub={onOpenOrchestraHub}
       />
 
+      {userRole === 'interviewer' && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <div>
+            <strong>Interviewer Mode:</strong>{' '}
+            {assignedCandidateIds.length > 0
+              ? `Showing ${visibleRoleCandidates.length} candidate(s) assigned to you. `
+              : 'Viewing candidate dossiers & evaluation scorecards. '}
+            Stage decisions, bulk resume intake, job brief edits, and candidate outreach require Recruiter or Admin access.
+          </div>
+          {onOpenCompanyAccounts && (
+            <button
+              type="button"
+              onClick={onOpenCompanyAccounts}
+              className="font-semibold text-amber-900 underline cursor-pointer"
+            >
+              View Role Permissions
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Workspace Section Tabs */}
       <nav
         aria-label="Hiring workspace sections"
@@ -2267,12 +2352,16 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           {
             id: 'pipeline' as const,
             label: 'Candidates & Details',
-            count: candidates.length,
+            count: visibleRoleCandidates.length,
           },
-          {
-            id: 'intake' as const,
-            label: 'Upload / Paste Resume',
-          },
+          ...(canManageCandidates
+            ? [
+                {
+                  id: 'intake' as const,
+                  label: 'Upload / Paste Resume',
+                },
+              ]
+            : []),
           {
             id: 'brief' as const,
             label: 'Job Brief & JD',
@@ -2280,8 +2369,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           {
             id: 'activity' as const,
             label: 'Interviews & Activity',
-            count: scheduledInterviews.length + outreachQueue.length,
-            overdueAlert: overdueFollowUpCount,
+            count: scheduledInterviews.length + (canSendOutreach ? outreachQueue.length : 0),
+            overdueAlert: canSendOutreach ? overdueFollowUpCount : 0,
           },
         ].map((tab) => {
           const isActive = workspaceSection === tab.id;
@@ -2419,7 +2508,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}
                   onSaveNotes={handleSaveCandidateNotes}
                   auditEvents={events}
-                  onOpenLinkedInImport={() => setShowLinkedInImportModal(true)}
                   onOpenPersona={handleOpenPersona}
                   onLaunchCompare={handleLaunchCompare}
                   onOpenScheduler={handleOpenScheduler}
@@ -2610,7 +2698,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 )}
 
                 {/* Bulk Selection Strip / Action Bar */}
-                {sortedCandidates.length > 0 && (
+                {canManageCandidates && sortedCandidates.length > 0 && (
                   <BulkActionToolbar
                     selectedCandidateIds={selectedCandidateIds}
                     allFilteredCandidates={sortedCandidates}
@@ -2626,6 +2714,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                     onBulkAssignCoding={handleBulkAssignCoding}
                     onBulkQueueEmails={handleBulkQueueEmails}
                     onLaunchCompare={(idA, idB) => handleLaunchCompare(idA, idB)}
+                    onBulkDelete={onDeleteCandidates}
                   />
                 )}
 
@@ -2880,14 +2969,20 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                             onClick={(e) => e.stopPropagation()}
                             className="flex items-center gap-2 shrink-0 pl-7 sm:pl-0"
                           >
-                            <CandidateStageDropdown
-                              currentStage={getCandidateStage(cand)}
-                              onStageChange={(newStage) =>
-                                handleStageChange(cand.candidate_id, newStage)
-                              }
-                              candidateName={cand.name}
-                              candidateId={cand.candidate_id}
-                            />
+                            {canManageCandidates ? (
+                              <CandidateStageDropdown
+                                currentStage={getCandidateStage(cand)}
+                                onStageChange={(newStage) =>
+                                  handleStageChange(cand.candidate_id, newStage)
+                                }
+                                candidateName={cand.name}
+                                candidateId={cand.candidate_id}
+                              />
+                            ) : (
+                              <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg text-xs font-medium">
+                                {getCandidateStage(cand)}
+                              </span>
+                            )}
 
                             <button
                               type="button"
@@ -2897,13 +2992,15 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                               {latestFeedback ? 'Evaluation' : 'Feedback'}
                             </button>
 
-                            <button
-                              type="button"
-                              onClick={() => handleOpenScheduler(cand)}
-                              className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              Schedule
-                            </button>
+                            {canScheduleInterviews && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenScheduler(cand)}
+                                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                Schedule
+                              </button>
+                            )}
 
                             {/* More Actions Menu */}
                             <div className="relative">
@@ -2931,14 +3028,16 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                     <Sparkles className="w-3.5 h-3.5 text-[#6743ee]" />
                                     <span>Candidate Persona</span>
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenEmailDraftModal(cand)}
-                                    className="w-full px-3.5 py-2 text-left text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
-                                  >
-                                    <Mail className="w-3.5 h-3.5 text-slate-500" />
-                                    <span>Draft Follow-Up Email</span>
-                                  </button>
+                                  {canSendOutreach && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEmailDraftModal(cand)}
+                                      className="w-full px-3.5 py-2 text-left text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <Mail className="w-3.5 h-3.5 text-slate-500" />
+                                      <span>Draft Follow-Up Email</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => handleToggleCompareCandidate(cand.candidate_id)}
@@ -2951,27 +3050,31 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                         : 'Select to Compare'}
                                     </span>
                                   </button>
-                                  <div className="my-1 border-t border-slate-100" />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleRecruiterDecision(cand.candidate_id, 'advance')
-                                    }
-                                    className="w-full px-3.5 py-2 text-left text-emerald-700 hover:bg-emerald-50 flex items-center gap-2 cursor-pointer"
-                                  >
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    <span>Advance Candidate</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleRecruiterDecision(cand.candidate_id, 'reject')
-                                    }
-                                    className="w-full px-3.5 py-2 text-left text-rose-700 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
-                                  >
-                                    <XCircle className="w-3.5 h-3.5" />
-                                    <span>Decline Candidate</span>
-                                  </button>
+                                  {canManageCandidates && (
+                                    <>
+                                      <div className="my-1 border-t border-slate-100" />
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRecruiterDecision(cand.candidate_id, 'advance')
+                                        }
+                                        className="w-full px-3.5 py-2 text-left text-emerald-700 hover:bg-emerald-50 flex items-center gap-2 cursor-pointer"
+                                      >
+                                        <CheckCircle2 className="w-3.5 h-3.5" />
+                                        <span>Advance Candidate</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRecruiterDecision(cand.candidate_id, 'reject')
+                                        }
+                                        className="w-full px-3.5 py-2 text-left text-rose-700 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                                      >
+                                        <XCircle className="w-3.5 h-3.5" />
+                                        <span>Decline Candidate</span>
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -3122,6 +3225,39 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                           </a>
                         </React.Fragment>
                       ))}
+                    {(() => {
+                      const expiryIso =
+                        activeCandidate.retention_expires_at ||
+                        computeRetentionExpiryIso(
+                          activeCandidate.consent_granted_at || activeCandidate.processed_at,
+                          activeCandidate.retention_days ?? retentionDays
+                        );
+                      const daysLeft = getDaysUntilRetentionExpiry(expiryIso);
+                      const cStatus = activeCandidate.consent_status || 'granted';
+                      return (
+                        <>
+                          <span>·</span>
+                          <span
+                            className={`inline-flex items-center gap-1 font-medium ${
+                              cStatus === 'withdrawn' || (daysLeft !== null && daysLeft <= 0)
+                                ? 'text-rose-700'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            <Shield className="w-3 h-3" />
+                            {cStatus === 'withdrawn'
+                              ? 'Consent withdrawn'
+                              : cStatus === 'pending'
+                                ? 'Consent pending'
+                                : 'Consent granted'}
+                            {daysLeft !== null &&
+                              (daysLeft <= 0
+                                ? ' · Retention expired'
+                                : ` · ${daysLeft}d retention left`)}
+                          </span>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -3196,25 +3332,30 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                     <span>Persona Summary</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleOpenScheduler(activeCandidate)}
-                    className="px-3 py-1.5 bg-[#2d8cff] hover:bg-[#1a7ae8] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
-                  >
-                    <Calendar className="w-3.5 h-3.5" />
-                    <span>Schedule Zoom</span>
-                  </button>
+                  {canScheduleInterviews && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenScheduler(activeCandidate)}
+                      className="px-3 py-1.5 bg-[#2d8cff] hover:bg-[#1a7ae8] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Schedule Interview</span>
+                    </button>
+                  )}
 
-                  <button
-                    type="button"
-                    onClick={() => handleOpenEmailDraftModal(activeCandidate)}
-                    className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Mail className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Draft Email</span>
-                  </button>
+                  {canSendOutreach && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenEmailDraftModal(activeCandidate)}
+                      className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Mail className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Draft Email</span>
+                    </button>
+                  )}
 
-                  {!activeCandidate.decision_status.includes('Advanced') &&
+                  {canManageCandidates &&
+                    !activeCandidate.decision_status.includes('Advanced') &&
                     !activeCandidate.decision_status.includes('Hired') && (
                       <button
                         type="button"
@@ -3476,6 +3617,127 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {/* Privacy, Consent & Data Retention Governance */}
+                    {(() => {
+                      const candConsent = activeCandidate.consent_status || 'granted';
+                      const candRetentionDays = activeCandidate.retention_days ?? retentionDays;
+                      const expiryIso =
+                        activeCandidate.retention_expires_at ||
+                        computeRetentionExpiryIso(
+                          activeCandidate.consent_granted_at || activeCandidate.processed_at,
+                          candRetentionDays
+                        );
+                      const daysLeft = getDaysUntilRetentionExpiry(expiryIso);
+                      const isExpired = daysLeft !== null && daysLeft <= 0;
+                      const isConfirmingThisDelete =
+                        confirmDeleteCandidateId === activeCandidate.candidate_id;
+
+                      return (
+                        <div className="p-4 bg-slate-50/80 border border-slate-200 rounded-xl space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Shield className="w-4 h-4 text-indigo-700" />
+                                <h4 className="font-semibold text-slate-900">
+                                  Candidate Privacy, Consent &amp; Retention Limit
+                                </h4>
+                                <span
+                                  className={`text-[11px] font-semibold ${
+                                    candConsent === 'withdrawn'
+                                      ? 'text-rose-700'
+                                      : candConsent === 'pending'
+                                        ? 'text-amber-700'
+                                        : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {candConsent === 'withdrawn'
+                                    ? 'Consent Withdrawn'
+                                    : candConsent === 'pending'
+                                      ? 'Consent Pending'
+                                      : 'Consent Granted'}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 tabular-nums">
+                                Policy limit: {candRetentionDays} days ·{' '}
+                                {isExpired
+                                  ? `Expired (${expiryIso.slice(0, 10)}) — eligible for purge`
+                                  : `Auto-expires ${expiryIso.slice(0, 10)} (${daysLeft} days left)`}
+                                {activeCandidate.consent_scope?.talentPoolRetention
+                                  ? ' · Future role matching permitted'
+                                  : ' · Active application only'}
+                              </p>
+                            </div>
+
+                            {canManageCandidates && (
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                {onUpdateCandidateConsent && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateCandidateConsent(
+                                        activeCandidate.candidate_id,
+                                        candConsent === 'withdrawn' ? 'granted' : 'withdrawn'
+                                      )
+                                    }
+                                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                                      candConsent === 'withdrawn'
+                                        ? 'bg-white border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                                        : 'bg-white border-amber-200 text-amber-800 hover:bg-amber-50'
+                                    }`}
+                                  >
+                                    {candConsent === 'withdrawn'
+                                      ? 'Restore Consent'
+                                      : 'Mark Consent Withdrawn'}
+                                  </button>
+                                )}
+
+                                {onDeleteCandidates && !isConfirmingThisDelete && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmDeleteCandidateId(activeCandidate.candidate_id)
+                                    }
+                                    className="px-3 py-1.5 bg-white hover:bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete Candidate Data</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {canManageCandidates && onDeleteCandidates && isConfirmingThisDelete && (
+                            <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-rose-950">
+                              <span>
+                                Permanently delete <strong>{activeCandidate.name}</strong>, resume
+                                data, evaluation reports, and scheduled interviews?
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCandidateId(null)}
+                                  className="px-2.5 py-1 bg-white border border-rose-200 rounded-md font-medium text-slate-700 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeleteCandidates([activeCandidate.candidate_id]);
+                                    setConfirmDeleteCandidateId(null);
+                                  }}
+                                  className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-md font-semibold cursor-pointer"
+                                >
+                                  Confirm Permanent Delete
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </>
                 )}
 
@@ -3898,7 +4160,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               setStatusFilter('all');
               setPipelineViewMode('list');
             }}
-            onOpenLinkedInImport={() => setShowLinkedInImportModal(true)}
+            onOpenResumeIntake={() => setWorkspaceSection('intake')}
           />
         </div>
       )}
@@ -3930,14 +4192,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   className="sr-only"
                 />
               </label>
-              <button
-                type="button"
-                onClick={() => setShowLinkedInImportModal(true)}
-                className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-              >
-                <UserPlus className="w-3.5 h-3.5 text-[#0a66c2]" />
-                Import LinkedIn
-              </button>
               {(resumeTextInput || candidateNameInput || candidateEmailInput) && (
                 <button
                   type="button"
@@ -4175,7 +4429,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 checked={memoryConsent}
                 onChange={(e) => setMemoryConsent(e.target.checked)}
               />
-              <span>Retain evaluation history for future role matching.</span>
+              <span>
+                Retain evaluation history for future role matching (auto-expires after {retentionDays}{' '}
+                days unless deleted earlier).
+              </span>
             </label>
           </div>
 
@@ -4305,12 +4562,20 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 />
               </div>
 
-              <button
-                type="submit"
-                className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                Update Brief & Regenerate JD
-              </button>
+              {!canEditBrief && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                  Viewing Job Brief in read-only mode ({ROLE_DISPLAY_META[userRole].label} role). Only Recruiters and Admins can modify job requirements or approve job descriptions.
+                </div>
+              )}
+
+              {canEditBrief && (
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Update Brief & Regenerate JD
+                </button>
+              )}
             </form>
           </section>
 
@@ -4374,6 +4639,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             candidates={candidates}
             selectedCandidateId={activeCandidate?.candidate_id}
             onLaunchOnlineInterview={onLaunchOnlineInterview}
+            onUpdateScheduledInterview={handleUpdateScheduledInterview}
+            onCancelScheduledInterview={handleCancelScheduledInterview}
           />
 
           <OutreachQueueSection
@@ -4451,15 +4718,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           initialType={emailModalInitialType}
           onQueueDraft={handleQueueEmailDraft}
           onUpdateCandidateEmail={handleUpdateCandidateEmail}
-        />
-      )}
-
-      {showLinkedInImportModal && (
-        <LinkedInImportModal
-          isOpen={showLinkedInImportModal}
-          onClose={() => setShowLinkedInImportModal(false)}
-          brief={brief}
-          onImport={handleImportLinkedInCandidates}
         />
       )}
 

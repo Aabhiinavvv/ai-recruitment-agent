@@ -1,0 +1,556 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Helper Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'aabhiinavv30@gmail.com';
+    }
+
+    function memberPath(companyId, uid) {
+      return /databases/$(database)/documents/companies/$(companyId)/members/$(uid);
+    }
+
+    function companyPath(companyId) {
+      return /databases/$(database)/documents/companies/$(companyId);
+    }
+
+    function invitePath(companyId, inviteId) {
+      return /databases/$(database)/documents/companies/$(companyId)/invites/$(inviteId);
+    }
+
+    function isActiveCompanyMember(companyId) {
+      return isVerifiedUser()
+        && exists(memberPath(companyId, request.auth.uid))
+        && get(memberPath(companyId, request.auth.uid)).data.status == 'active';
+    }
+
+    function getMemberRole(companyId) {
+      return get(memberPath(companyId, request.auth.uid)).data.role;
+    }
+
+    function isCompanyAdmin(companyId) {
+      return (isActiveCompanyMember(companyId) && getMemberRole(companyId) == 'admin')
+        || isBootstrappedAdmin();
+    }
+
+    function isCompanyRecruiterOrAdmin(companyId) {
+      return (isActiveCompanyMember(companyId) && getMemberRole(companyId) in ['admin', 'recruiter'])
+        || isBootstrappedAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserPrivateProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'activeCompanyId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('activeCompanyId' in data) || data.activeCompanyId == null || isValidId(data.activeCompanyId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyWorkspace(data, companyId) {
+      return data.keys().hasAll(['companyId', 'name', 'ownerUid', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'companyId', 'name', 'domain', 'ownerUid', 'ownerEmail',
+          'activeJobTitle', 'briefStatus', 'briefSummary', 'inviteOnlySignIn',
+          'candidateRetentionDays', 'autoDeleteExpiredCandidates',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && (!('domain' in data) || (data.domain is string && data.domain.size() <= 120))
+        && isValidId(data.ownerUid)
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 160
+        && (!('activeJobTitle' in data) || (data.activeJobTitle is string && data.activeJobTitle.size() <= 140))
+        && (!('briefStatus' in data) || data.briefStatus in [
+          'Draft — recruiter review required',
+          'Approved by recruiter — publishing integration required'
+        ])
+        && (!('briefSummary' in data) || data.briefSummary == null || data.briefSummary is map)
+        && (!('inviteOnlySignIn' in data) || data.inviteOnlySignIn is bool)
+        && (!('candidateRetentionDays' in data) || (
+          data.candidateRetentionDays is number
+          && data.candidateRetentionDays >= 7
+          && data.candidateRetentionDays <= 365
+        ))
+        && (!('autoDeleteExpiredCandidates' in data) || data.autoDeleteExpiredCandidates is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyMember(data, companyId, memberUid) {
+      return data.keys().hasAll(['uid', 'companyId', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'companyId', 'email', 'displayName', 'role', 'status',
+          'department', 'assignedCandidateIds', 'invitedByUid', 'claimInviteId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == memberUid
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['admin', 'recruiter', 'interviewer']
+        && data.status in ['active', 'suspended']
+        && (!('department' in data) || (data.department is string && data.department.size() <= 100))
+        && (!('assignedCandidateIds' in data) || (
+          data.assignedCandidateIds is list
+          && data.assignedCandidateIds.size() <= 50
+          && (data.assignedCandidateIds.size() == 0 || data.assignedCandidateIds[0] is string)
+        ))
+        && (!('invitedByUid' in data) || isValidId(data.invitedByUid))
+        && (!('claimInviteId' in data) || isValidId(data.claimInviteId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyInvite(data, companyId, inviteId) {
+      return data.keys().hasAll([
+          'inviteId', 'companyId', 'companyName', 'invitedEmail', 'role',
+          'status', 'invitedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'inviteId', 'companyId', 'companyName', 'invitedEmail', 'invitedName',
+          'role', 'department', 'status', 'invitedByUid', 'acceptedByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.inviteId)
+        && data.inviteId == inviteId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && data.invitedEmail is string && data.invitedEmail.size() >= 3 && data.invitedEmail.size() <= 160
+        && (!('invitedName' in data) || (data.invitedName is string && data.invitedName.size() <= 120))
+        && data.role in ['admin', 'recruiter', 'interviewer']
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && (!('department' in data) || (data.department is string && data.department.size() <= 100))
+        && (!('acceptedByUid' in data) || data.acceptedByUid == null || isValidId(data.acceptedByUid))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyCandidate(data, companyId, candidateDocId) {
+      return data.keys().hasAll([
+          'candidateId', 'companyId', 'name', 'role', 'overallScore',
+          'stage', 'decisionStatus', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'candidateId', 'companyId', 'name', 'email', 'role', 'overallScore',
+          'stage', 'decisionStatus', 'assignedInterviewerUids', 'interviewerNotes',
+          'consentStatus', 'retentionExpiresAt',
+          'createdByUid', 'updatedByUid', 'payload', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.candidateId)
+        && data.candidateId == candidateDocId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 120
+        && data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100
+        && data.stage in ['Screening', 'Technical', 'Interview', 'Offered', 'Rejected']
+        && data.decisionStatus is string && data.decisionStatus.size() >= 1 && data.decisionStatus.size() <= 80
+        && (!('assignedInterviewerUids' in data) || (
+          data.assignedInterviewerUids is list
+          && data.assignedInterviewerUids.size() <= 20
+          && (data.assignedInterviewerUids.size() == 0 || data.assignedInterviewerUids[0] is string)
+        ))
+        && (!('interviewerNotes' in data) || (data.interviewerNotes is string && data.interviewerNotes.size() <= 10000))
+        && (!('consentStatus' in data) || data.consentStatus in ['granted', 'pending', 'withdrawn'])
+        && (!('retentionExpiresAt' in data) || (data.retentionExpiresAt is string && data.retentionExpiresAt.size() <= 40))
+        && isValidId(data.createdByUid)
+        && isValidId(data.updatedByUid)
+        && (!('payload' in data) || data.payload is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyInterview(data, companyId, interviewId) {
+      return data.keys().hasAll([
+          'interviewId', 'companyId', 'candidateId', 'candidateName',
+          'roundType', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'interviewId', 'companyId', 'candidateId', 'candidateName', 'roundType',
+          'status', 'assignedInterviewerUids', 'createdByUid', 'payload', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.interviewId)
+        && data.interviewId == interviewId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && isValidId(data.candidateId)
+        && data.candidateName is string && data.candidateName.size() >= 1 && data.candidateName.size() <= 140
+        && data.roundType in ['coding', 'technical', 'hr']
+        && data.status in ['Confirmed', 'Completed', 'Cancelled', 'Rescheduled']
+        && (!('assignedInterviewerUids' in data) || (
+          data.assignedInterviewerUids is list
+          && data.assignedInterviewerUids.size() <= 10
+          && (data.assignedInterviewerUids.size() == 0 || data.assignedInterviewerUids[0] is string)
+        ))
+        && isValidId(data.createdByUid)
+        && (!('payload' in data) || data.payload is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditEntry(data, companyId, logId) {
+      return data.keys().hasAll([
+          'logId', 'companyId', 'actorUid', 'actorName', 'actorRole',
+          'action', 'subject', 'timestampLabel', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'logId', 'companyId', 'actorUid', 'actorName', 'actorRole',
+          'action', 'subject', 'timestampLabel', 'createdAt'
+        ])
+        && isValidId(data.logId)
+        && data.logId == logId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && isValidId(data.actorUid)
+        && data.actorUid == request.auth.uid
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.actorRole in ['admin', 'recruiter', 'interviewer']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 240
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 160
+        && data.timestampLabel is string && data.timestampLabel.size() >= 1 && data.timestampLabel.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Startup Connection Check Document (Authenticated single-doc read only)
+    // -------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // PII-Isolated User Profiles
+    // -------------------------------------------------------------------------
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && (isOwner(userId) || isBootstrappedAdmin());
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPrivateProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPrivateProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeCompanyId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Group Discovery Queries (Strict Resource-Enforced RBAC)
+    // -------------------------------------------------------------------------
+    match /{path=**}/members/{memberUid} {
+      allow list: if isVerifiedUser() && resource.data.uid == request.auth.uid;
+    }
+
+    match /{path=**}/invites/{inviteId} {
+      allow list: if isVerifiedUser()
+        && resource.data.invitedEmail == request.auth.token.email.lower();
+    }
+
+    // -------------------------------------------------------------------------
+    // Company Workspaces & Role-Scoped Subcollections
+    // -------------------------------------------------------------------------
+    match /companies/{companyId} {
+      allow get: if isValidId(companyId) && (isActiveCompanyMember(companyId) || isBootstrappedAdmin());
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+
+      allow create: if isValidId(companyId)
+        && isBootstrappedAdmin()
+        && isValidCompanyWorkspace(incoming(), companyId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(memberPath(companyId, request.auth.uid));
+
+      allow update: if isValidId(companyId)
+        && isValidCompanyWorkspace(incoming(), companyId)
+        && incoming().companyId == existing().companyId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isCompanyAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'domain', 'inviteOnlySignIn', 'candidateRetentionDays', 'autoDeleteExpiredCandidates',
+            'activeJobTitle', 'briefStatus', 'briefSummary', 'updatedAt'
+          ]))
+          || (isCompanyRecruiterOrAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeJobTitle', 'briefStatus', 'briefSummary', 'updatedAt'
+          ]))
+        );
+
+      allow delete: if false;
+
+      // Team Members Collection (Role Truth Source)
+      match /members/{memberUid} {
+        allow get: if isValidId(companyId) && isValidId(memberUid)
+          && (isActiveCompanyMember(companyId) || isOwner(memberUid) || isBootstrappedAdmin());
+        allow list: if isActiveCompanyMember(companyId) || isBootstrappedAdmin();
+
+        allow create: if isValidId(companyId) && isValidId(memberUid)
+          && isVerifiedUser()
+          && isValidCompanyMember(incoming(), companyId, memberUid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Case 1: Company creator bootstrapping themselves as Admin atomically with company creation
+            (
+              memberUid == request.auth.uid
+              && incoming().role == 'admin'
+              && incoming().status == 'active'
+              && existsAfter(companyPath(companyId))
+              && getAfter(companyPath(companyId)).data.ownerUid == request.auth.uid
+            )
+            // Case 2: Accepting a verified pending company invitation atomically
+            || (
+              memberUid == request.auth.uid
+              && incoming().status == 'active'
+              && 'claimInviteId' in incoming()
+              && isValidId(incoming().claimInviteId)
+              && exists(invitePath(companyId, incoming().claimInviteId))
+              && get(invitePath(companyId, incoming().claimInviteId)).data.status == 'pending'
+              && get(invitePath(companyId, incoming().claimInviteId)).data.invitedEmail.lower() == request.auth.token.email.lower()
+              && incoming().role == get(invitePath(companyId, incoming().claimInviteId)).data.role
+              && existsAfter(invitePath(companyId, incoming().claimInviteId))
+              && getAfter(invitePath(companyId, incoming().claimInviteId)).data.status == 'accepted'
+            )
+            // Case 3: Existing Company Admin adding a member directly
+            || isCompanyAdmin(companyId)
+          );
+
+        allow update: if isValidId(companyId) && isValidId(memberUid)
+          && isVerifiedUser()
+          && isValidCompanyMember(incoming(), companyId, memberUid)
+          && incoming().uid == existing().uid
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Admins can update roles, status, department, and assigned candidates
+            (isCompanyAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'role', 'status', 'department', 'assignedCandidateIds', 'updatedAt'
+            ]))
+            // Non-admin active members may ONLY update their own display name (never role or status)
+            || (
+              memberUid == request.auth.uid
+              && isActiveCompanyMember(companyId)
+              && incoming().role == existing().role
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(companyId) && isValidId(memberUid)
+          && isCompanyAdmin(companyId)
+          && memberUid != request.auth.uid;
+      }
+
+      // Team Invitations Collection (Admin issues; invited user accepts)
+      match /invites/{inviteId} {
+        allow get: if isValidId(companyId) && isValidId(inviteId) && (
+          isCompanyAdmin(companyId)
+          || (isVerifiedUser() && existing().invitedEmail.lower() == request.auth.token.email.lower())
+        );
+        allow list: if isCompanyAdmin(companyId)
+          || (isVerifiedUser() && resource.data.invitedEmail == request.auth.token.email.lower());
+
+        allow create: if isValidId(companyId) && isValidId(inviteId)
+          && isVerifiedUser()
+          && isValidCompanyInvite(incoming(), companyId, inviteId)
+          && isCompanyAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().invitedByUid == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId) && isValidId(inviteId)
+          && isVerifiedUser()
+          && isValidCompanyInvite(incoming(), companyId, inviteId)
+          && incoming().inviteId == existing().inviteId
+          && incoming().companyId == existing().companyId
+          && incoming().invitedEmail == existing().invitedEmail
+          && incoming().invitedByUid == existing().invitedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Admin revoking a pending invite
+            (
+              isCompanyAdmin(companyId)
+              && existing().status == 'pending'
+              && incoming().status == 'revoked'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+            // Invited user accepting their own pending invite atomically with member creation
+            || (
+              existing().status == 'pending'
+              && existing().invitedEmail.lower() == request.auth.token.email.lower()
+              && incoming().status == 'accepted'
+              && incoming().acceptedByUid == request.auth.uid
+              && incoming().role == existing().role
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'updatedAt'])
+              && existsAfter(memberPath(companyId, request.auth.uid))
+              && getAfter(memberPath(companyId, request.auth.uid)).data.role == existing().role
+              && getAfter(memberPath(companyId, request.auth.uid)).data.status == 'active'
+            )
+          );
+
+        allow delete: if isValidId(companyId) && isValidId(inviteId) && isCompanyAdmin(companyId);
+      }
+
+
+      // Shared Company Candidates
+      match /candidates/{candidateDocId} {
+        allow get: if isValidId(companyId) && isValidId(candidateDocId) && isActiveCompanyMember(companyId);
+        allow list: if isActiveCompanyMember(companyId);
+
+        allow create: if isValidId(companyId) && isValidId(candidateDocId)
+          && isVerifiedUser()
+          && isValidCompanyCandidate(incoming(), companyId, candidateDocId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().createdByUid == request.auth.uid
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId) && isValidId(candidateDocId)
+          && isVerifiedUser()
+          && isValidCompanyCandidate(incoming(), companyId, candidateDocId)
+          && incoming().candidateId == existing().candidateId
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Recruiters & Admins can update pipeline stages, scores, assignments, consent, retention, notes, and dossier
+            (isCompanyRecruiterOrAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'role', 'overallScore', 'stage', 'decisionStatus',
+              'assignedInterviewerUids', 'interviewerNotes', 'consentStatus', 'retentionExpiresAt',
+              'payload', 'updatedByUid', 'updatedAt'
+            ]))
+            // Interviewers can submit interview notes & round feedback WITHOUT changing stage/decisionStatus
+            || (
+              isActiveCompanyMember(companyId)
+              && getMemberRole(companyId) == 'interviewer'
+              && incoming().stage == existing().stage
+              && incoming().decisionStatus == existing().decisionStatus
+              && incoming().overallScore == existing().overallScore
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'interviewerNotes', 'payload', 'updatedByUid', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isValidId(companyId) && isValidId(candidateDocId) && isCompanyRecruiterOrAdmin(companyId);
+      }
+
+      // Company Scheduled Interviews
+      match /interviews/{interviewId} {
+        allow get: if isValidId(companyId) && isValidId(interviewId) && isActiveCompanyMember(companyId);
+        allow list: if isActiveCompanyMember(companyId);
+
+        allow create: if isValidId(companyId) && isValidId(interviewId)
+          && isVerifiedUser()
+          && isValidCompanyInterview(incoming(), companyId, interviewId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId) && isValidId(interviewId)
+          && isVerifiedUser()
+          && isValidCompanyInterview(incoming(), companyId, interviewId)
+          && incoming().interviewId == existing().interviewId
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isCompanyAdmin(companyId)
+            || (
+              existing().status != 'Cancelled'
+              && (
+                (isCompanyRecruiterOrAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'candidateName', 'roundType', 'status', 'assignedInterviewerUids', 'payload', 'updatedAt'
+                ]))
+                || (
+                  isActiveCompanyMember(companyId)
+                  && getMemberRole(companyId) == 'interviewer'
+                  && incoming().status in ['Confirmed', 'Completed']
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payload', 'updatedAt'])
+                )
+              )
+            )
+          );
+
+        allow delete: if isValidId(companyId) && isValidId(interviewId) && isCompanyRecruiterOrAdmin(companyId);
+      }
+
+      // Company Audit Logs (Append-only)
+      match /auditLogs/{logId} {
+        allow get: if isValidId(companyId) && isValidId(logId) && isCompanyRecruiterOrAdmin(companyId);
+        allow list: if isCompanyRecruiterOrAdmin(companyId);
+        allow create: if isValidId(companyId) && isValidId(logId)
+          && isVerifiedUser()
+          && isActiveCompanyMember(companyId)
+          && isValidAuditEntry(incoming(), companyId, logId)
+          && incoming().actorRole == getMemberRole(companyId)
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}

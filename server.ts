@@ -47,6 +47,7 @@ import {
 import { runAgentMeshDiagnostics } from './src/services/agentOrchestraDiagnostics.ts';
 import type {
   GuestAnswerRecord,
+  GuestConsentRecord,
   GuestIntegrityEvent,
   GuestInviteSummary,
   GuestPortalSubmissionPayload,
@@ -1211,7 +1212,11 @@ async function startServer() {
         return;
       }
 
-      const { durationSeconds, answers, integrity } = req.body || {};
+      const { durationSeconds, answers, integrity, consent } = req.body || {};
+      if (consent && consent.automatedEvaluation === false) {
+        res.status(400).json({ error: 'Candidate consent for automated evaluation is required before submitting.' });
+        return;
+      }
       if (!Array.isArray(answers) || answers.length === 0) {
         res.status(400).json({ error: 'At least one interview response is required to submit.' });
         return;
@@ -1382,12 +1387,23 @@ async function startServer() {
         updatedAt: submittedAtIso,
       };
 
+      const normalizedConsent: GuestConsentRecord = {
+        automatedEvaluation: consent?.automatedEvaluation !== false,
+        recordingAndTranscript: Boolean(consent?.recordingAndTranscript ?? cameraVerified),
+        talentPoolRetention: Boolean(consent?.talentPoolRetention),
+        consentedAt:
+          typeof consent?.consentedAt === 'string' && consent.consentedAt
+            ? consent.consentedAt.slice(0, 40)
+            : submittedAtIso,
+      };
+
       const submissionPayload: GuestPortalSubmissionPayload = {
         submittedAt: submittedAtIso,
         durationSeconds: safeDurationSec,
         answers: sanitizedAnswers,
         integrity: normalizedIntegrity,
         feedbackReport,
+        consent: normalizedConsent,
       };
 
       const auditEvent = {

@@ -22,6 +22,24 @@ import {
   formatTime12h,
   formatTimezoneDual
 } from '../services/interviewSchedulerService';
+import {
+  useAuth,
+} from '../contexts/AuthContext';
+import {
+  createGoogleCalendarInterviewEvent,
+  createGoogleMeetSpace,
+  fetchPrimaryCalendarAvailability,
+  GoogleCalendarBusyWindow,
+  GoogleCalendarEventSummary,
+  GoogleMeetSpaceInfo,
+  GoogleWorkspaceAuthError,
+  MeetAccessType,
+  toSafeHttpUrl,
+  updateGoogleMeetSpaceAccess,
+} from '../services/googleCalendarMeetService';
+import {
+  doesSlotOverlapBusyWindows,
+} from '../services/interviewSchedulerService';
 import { 
   X, 
   Calendar, 
@@ -41,11 +59,11 @@ import {
   CalendarCheck, 
   RotateCcw, 
   Layers, 
-  ShieldCheck, 
   Flame, 
-  Compass, 
-  Award,
-  Link2
+  Link2,
+  ShieldCheck,
+  Loader2,
+  RefreshCw
 } from 'lucide-react';
 
 interface InterviewSchedulerModalProps {
@@ -108,11 +126,79 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
   const [isGeneratingSlots, setIsGeneratingSlots] = useState<boolean>(false);
   const [showCalendarMatrix, setShowCalendarMatrix] = useState<boolean>(false);
 
+  // Google Workspace (Calendar & Meet) integration state
+  const {
+    user,
+    workspaceAccessToken,
+    connectWorkspace,
+    clearWorkspaceAccessToken,
+    isSigningIn,
+  } = useAuth();
+  const [meetAccessType, setMeetAccessType] = useState<MeetAccessType>('TRUSTED');
+  const [realMeetSpace, setRealMeetSpace] = useState<GoogleMeetSpaceInfo | null>(null);
+  const [isCreatingMeetSpace, setIsCreatingMeetSpace] = useState<boolean>(false);
+  const [confirmCreateMeetModalOpen, setConfirmCreateMeetModalOpen] = useState<boolean>(false);
+  const [calendarBusyWindows, setCalendarBusyWindows] = useState<GoogleCalendarBusyWindow[]>([]);
+  const [calendarUpcomingEvents, setCalendarUpcomingEvents] = useState<GoogleCalendarEventSummary[]>([]);
+  const [isLoadingCalendarSync, setIsLoadingCalendarSync] = useState<boolean>(false);
+  const [calendarSyncedAt, setCalendarSyncedAt] = useState<string | null>(null);
+  const [workspaceStatusError, setWorkspaceStatusError] = useState<string | null>(null);
+  const [syncToGoogleCalendar, setSyncToGoogleCalendar] = useState<boolean>(true);
+  const [sendCalendarUpdates, setSendCalendarUpdates] = useState<'all' | 'none'>('all');
+  const [showCalendarCreateConfirm, setShowCalendarCreateConfirm] = useState<boolean>(false);
+  const [isCreatingCalendarEvent, setIsCreatingCalendarEvent] = useState<boolean>(false);
+
   // Completed interview object
   const [confirmedInterview, setConfirmedInterview] = useState<ScheduledInterview | null>(null);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [copiedEmailText, setCopiedEmailText] = useState<boolean>(false);
   const [autoSendEmailNotice, setAutoSendEmailNotice] = useState<boolean>(true);
+
+  const loadCalendarAvailability = async (tokenOverride?: string) => {
+    const token = tokenOverride || workspaceAccessToken;
+    if (!token) return;
+    setIsLoadingCalendarSync(true);
+    setWorkspaceStatusError(null);
+    try {
+      const avail = await fetchPrimaryCalendarAvailability({
+        accessToken: token,
+        daysAhead: 7,
+        maxResults: 20,
+      });
+      setCalendarBusyWindows(avail.busyIntervals);
+      setCalendarUpcomingEvents(avail.upcomingEvents);
+      setCalendarSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    } catch (err: unknown) {
+      if (err instanceof GoogleWorkspaceAuthError) {
+        clearWorkspaceAccessToken();
+      }
+      setWorkspaceStatusError(
+        err instanceof Error ? err.message : 'Unable to sync Google Calendar availability.'
+      );
+    } finally {
+      setIsLoadingCalendarSync(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen && workspaceAccessToken) {
+      void loadCalendarAvailability(workspaceAccessToken);
+    }
+  }, [isOpen, workspaceAccessToken]);
+
+  const handleConnectGoogleWorkspace = async () => {
+    setWorkspaceStatusError(null);
+    try {
+      const token = await connectWorkspace(true);
+      if (token) {
+        await loadCalendarAvailability(token);
+      }
+    } catch (err: unknown) {
+      setWorkspaceStatusError(
+        err instanceof Error ? err.message : 'Could not authorize Google Calendar & Meet.'
+      );
+    }
+  };
 
   const applyGeneratedRoomForCandidate = (candName: string, format: InterviewFormatType) => {
     if (format === 'video_zoom') {
@@ -120,8 +206,16 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
       setCustomMeetingLink(creds.link);
       setZoomMeetingId(creds.meetingId);
       setZoomPasscode(creds.passcode);
+      setRealMeetSpace(null);
+    } else if (format === 'video_meet') {
+      if (realMeetSpace) {
+        setCustomMeetingLink(realMeetSpace.meetingUri);
+      } else {
+        setCustomMeetingLink('');
+      }
     } else {
       setCustomMeetingLink(generateMeetingLink(candName, format));
+      setRealMeetSpace(null);
     }
     setIsCustomLinkEdited(false);
   };
@@ -132,6 +226,10 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
     setCurrentStep(1);
     setConfirmedInterview(null);
     setIsCustomTimeOverride(false);
+    setShowCalendarCreateConfirm(false);
+    setConfirmCreateMeetModalOpen(false);
+    setWorkspaceStatusError(null);
+    setRealMeetSpace(null);
     setSelectedCandidateId(candidate.candidate_id);
     setCandidateEmailOverride(candidate.email || '');
     const initialRound: RoundType =
@@ -142,8 +240,9 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
       setDurationMinutes(roundCfg.defaultDuration);
       setSelectedInterviewerIds(roundCfg.recommendedInterviewers);
     }
-    setFormatType('video_zoom');
-    applyGeneratedRoomForCandidate(candidate.name, 'video_zoom');
+    setFormatType('video_meet');
+    setCustomMeetingLink('');
+    setIsCustomLinkEdited(false);
   }, [isOpen, candidate.candidate_id]);
 
   // Round config details
@@ -163,12 +262,16 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
 
   const handleFormatChange = (nextFormat: InterviewFormatType) => {
     setFormatType(nextFormat);
-    if (!isCustomLinkEdited) {
-      applyGeneratedRoomForCandidate(activeCandidate.name, nextFormat);
-    } else if (
-      (nextFormat === 'video_zoom' && !customMeetingLink.includes('zoom.us')) ||
-      (nextFormat === 'video_meet' && !customMeetingLink.includes('meet.google.com'))
-    ) {
+    if (nextFormat === 'video_meet') {
+      if (realMeetSpace) {
+        setCustomMeetingLink(realMeetSpace.meetingUri);
+      } else if (customMeetingLink.includes('zoom.us')) {
+        setCustomMeetingLink('');
+      }
+      setIsCustomLinkEdited(false);
+      return;
+    }
+    if (!isCustomLinkEdited || !customMeetingLink.includes('zoom.us')) {
       applyGeneratedRoomForCandidate(activeCandidate.name, nextFormat);
     }
   };
@@ -180,6 +283,64 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
       setCandidateEmailOverride(target.email || '');
       applyGeneratedRoomForCandidate(target.name, formatType);
       if (onSelectCandidate) onSelectCandidate(target);
+    }
+  };
+
+  const handleConfirmCreateRealMeetSpace = async () => {
+    setWorkspaceStatusError(null);
+    setIsCreatingMeetSpace(true);
+    try {
+      const token = workspaceAccessToken || (await connectWorkspace(false));
+      if (!token) {
+        setConfirmCreateMeetModalOpen(false);
+        return;
+      }
+      const created = await createGoogleMeetSpace({
+        accessToken: token,
+        accessType: meetAccessType,
+      });
+      setRealMeetSpace(created);
+      setCustomMeetingLink(created.meetingUri);
+      setIsCustomLinkEdited(false);
+      setConfirmCreateMeetModalOpen(false);
+    } catch (err: unknown) {
+      if (err instanceof GoogleWorkspaceAuthError) {
+        clearWorkspaceAccessToken();
+      }
+      setWorkspaceStatusError(
+        err instanceof Error ? err.message : 'Failed to create Google Meet space.'
+      );
+      setConfirmCreateMeetModalOpen(false);
+    } finally {
+      setIsCreatingMeetSpace(false);
+    }
+  };
+
+  const handleUpdateMeetAccessSetting = async (nextAccess: MeetAccessType) => {
+    setMeetAccessType(nextAccess);
+    if (!realMeetSpace || !workspaceAccessToken) return;
+    setWorkspaceStatusError(null);
+    try {
+      const updated = await updateGoogleMeetSpaceAccess({
+        accessToken: workspaceAccessToken,
+        spaceName: realMeetSpace.name,
+        accessType: nextAccess,
+      });
+      setRealMeetSpace((prev) =>
+        prev
+          ? {
+              ...prev,
+              accessType: updated.accessType,
+            }
+          : null
+      );
+    } catch (err: unknown) {
+      if (err instanceof GoogleWorkspaceAuthError) {
+        clearWorkspaceAccessToken();
+      }
+      setWorkspaceStatusError(
+        err instanceof Error ? err.message : 'Failed to update Meet access setting.'
+      );
     }
   };
 
@@ -200,15 +361,24 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
     return interviewers.filter(i => selectedInterviewerIds.includes(i.id));
   }, [interviewers, selectedInterviewerIds]);
 
-  // Generate AI suggested slots
+  // Generate AI suggested slots (incorporating real Google Calendar free/busy if synced)
   const aiSlotSuggestions = useMemo(() => {
     if (selectedPanelMembers.length === 0) return [];
-    return generateAISlotSuggestions(selectedPanelMembers, durationMinutes, 5);
-  }, [selectedPanelMembers, durationMinutes]);
+    return generateAISlotSuggestions(selectedPanelMembers, durationMinutes, 5, calendarBusyWindows);
+  }, [selectedPanelMembers, durationMinutes, calendarBusyWindows]);
+
+  const customSlotHasCalendarConflict = useMemo(() => {
+    if (!isCustomTimeOverride || calendarBusyWindows.length === 0) return false;
+    const [h, m] = customTime.split(':').map(Number);
+    if (Number.isNaN(h) || Number.isNaN(m)) return false;
+    const endMins = h * 60 + m + durationMinutes;
+    const endTimeStr = `${String(Math.floor(endMins / 60)).padStart(2, '0')}:${String(endMins % 60).padStart(2, '0')}`;
+    return doesSlotOverlapBusyWindows(customDate, customTime, endTimeStr, calendarBusyWindows);
+  }, [isCustomTimeOverride, customDate, customTime, durationMinutes, calendarBusyWindows]);
 
   // Set default selected slot on load or change
   useEffect(() => {
-    if (aiSlotSuggestions.length > 0 && !selectedSlot) {
+    if (aiSlotSuggestions.length > 0 && (!selectedSlot || !aiSlotSuggestions.some(s => s.id === selectedSlot.id))) {
       setSelectedSlot(aiSlotSuggestions[0]);
     }
   }, [aiSlotSuggestions, selectedSlot]);
@@ -216,6 +386,9 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
   // Re-generate slots animation
   const handleRefreshSlots = () => {
     setIsGeneratingSlots(true);
+    if (workspaceAccessToken) {
+      void loadCalendarAvailability(workspaceAccessToken);
+    }
     setTimeout(() => {
       setIsGeneratingSlots(false);
       if (aiSlotSuggestions.length > 0) {
@@ -224,8 +397,7 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
     }, 350);
   };
 
-  // Dispatch and confirm booking
-  const handleDispatchCalendarInvite = () => {
+  const buildPendingScheduledInterview = (): ScheduledInterview => {
     const dateStr = isCustomTimeOverride ? customDate : selectedSlot?.dateStr || customDate;
     const startTime = isCustomTimeOverride ? customTime : selectedSlot?.startTime || '14:00';
     const [h, m] = startTime.split(':').map(Number);
@@ -233,8 +405,9 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
     const endH = Math.floor(endMins / 60);
     const endM = endMins % 60;
     const endTime = `${String(endH).padStart(2, '0')}:${String(endM).padStart(2, '0')}`;
+    const localIana = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York';
 
-    const scheduled: ScheduledInterview = {
+    return {
       id: `interview-${Date.now()}`,
       candidateId: activeCandidate.candidate_id,
       candidateName: activeCandidate.name,
@@ -246,17 +419,29 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
       roundType: selectedRoundKey,
       durationMinutes,
       format: formatType,
-      meetingLink: customMeetingLink.trim() || generateMeetingLink(activeCandidate.name, formatType),
+      meetingLink:
+        customMeetingLink.trim() ||
+        (formatType === 'video_meet'
+          ? realMeetSpace?.meetingUri || 'Pending Google Meet provisioning'
+          : generateMeetingLink(activeCandidate.name, formatType)),
       ...(formatType === 'video_zoom'
         ? {
             zoomMeetingId: zoomMeetingId.trim() || undefined,
             zoomPasscode: zoomPasscode.trim() || undefined,
           }
         : {}),
+      ...(realMeetSpace
+        ? {
+            googleMeetSpaceName: realMeetSpace.name,
+            googleMeetCode: realMeetSpace.meetingCode,
+            googleMeetAccessType: realMeetSpace.accessType,
+            isRealGoogleMeetSpace: true,
+          }
+        : {}),
       dateStr,
       startTime,
       endTime,
-      timezone: 'America/New_York (EST)',
+      timezone: localIana,
       panelInterviewerIds: selectedInterviewerIds,
       panelInterviewerNames: selectedPanelMembers.map(m => m.name),
       calendarInviteSent: autoSendEmailNotice,
@@ -264,13 +449,75 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
       status: 'Confirmed',
       createdAt: new Date().toISOString()
     };
+  };
 
-    setConfirmedInterview(scheduled);
-    onConfirmSchedule(scheduled);
+  // Trigger confirmation modal if syncing to Google Calendar, or save locally when offline/unlinked
+  const handleRequestDispatchBooking = () => {
+    setWorkspaceStatusError(null);
+    if (syncToGoogleCalendar && workspaceAccessToken) {
+      setShowCalendarCreateConfirm(true);
+      return;
+    }
+    const localScheduled = buildPendingScheduledInterview();
+    setConfirmedInterview(localScheduled);
+    onConfirmSchedule(localScheduled);
     setCurrentStep(3);
   };
 
+  // Executed ONLY after user explicitly clicks Confirm in the confirmation modal
+  const handleConfirmCreateGoogleCalendarEvent = async () => {
+    setWorkspaceStatusError(null);
+    setIsCreatingCalendarEvent(true);
+    try {
+      const token = workspaceAccessToken || (await connectWorkspace(false));
+      if (!token) {
+        setShowCalendarCreateConfirm(false);
+        return;
+      }
+
+      const baseInterview = buildPendingScheduledInterview();
+      const createdEvent = await createGoogleCalendarInterviewEvent({
+        accessToken: token,
+        interview: baseInterview,
+        attendeeEmails: selectedPanelMembers.map((m) => m.email),
+        sendUpdates: sendCalendarUpdates,
+        attachMeetConference: baseInterview.format === 'video_meet' && !baseInterview.isRealGoogleMeetSpace,
+      });
+
+      const finalMeetUri = createdEvent.meetUri || (realMeetSpace ? realMeetSpace.meetingUri : baseInterview.meetingLink);
+      const isRealMeet = Boolean(createdEvent.meetUri || realMeetSpace);
+
+      const syncedInterview: ScheduledInterview = {
+        ...baseInterview,
+        meetingLink: finalMeetUri,
+        googleCalendarEventId: createdEvent.eventId,
+        googleCalendarHtmlLink: createdEvent.htmlLink,
+        googleCalendarUrl: createdEvent.htmlLink,
+        isRealGoogleCalendarEvent: true,
+        isRealGoogleMeetSpace: isRealMeet,
+        calendarInviteSent: sendCalendarUpdates === 'all',
+      };
+
+      setShowCalendarCreateConfirm(false);
+      setConfirmedInterview(syncedInterview);
+      onConfirmSchedule(syncedInterview);
+      setCurrentStep(3);
+      void loadCalendarAvailability(token);
+    } catch (err: unknown) {
+      if (err instanceof GoogleWorkspaceAuthError) {
+        clearWorkspaceAccessToken();
+      }
+      setWorkspaceStatusError(
+        err instanceof Error ? err.message : 'Failed to create Google Calendar event.'
+      );
+      setShowCalendarCreateConfirm(false);
+    } finally {
+      setIsCreatingCalendarEvent(false);
+    }
+  };
+
   const handleCopyMeetingLink = () => {
+    if (!customMeetingLink) return;
     navigator.clipboard.writeText(customMeetingLink);
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 2000);
@@ -342,6 +589,87 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
 
         {/* Scrollable Content Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+          {/* Google Calendar & Google Meet Connection Status Bar */}
+          <div className={`p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            workspaceAccessToken
+              ? 'bg-emerald-50/70 border-emerald-200'
+              : 'bg-slate-50 border-slate-200'
+          }`}>
+            <div className="flex items-start gap-2.5">
+              <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                workspaceAccessToken
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600'
+              }`}>
+                <Calendar className="w-4 h-4" />
+              </div>
+              <div className="text-xs">
+                <div className="font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                  <span>
+                    {workspaceAccessToken
+                      ? `Google Calendar & Meet Connected${user?.email ? ` (${user.email})` : ''}`
+                      : 'Connect Google Calendar & Google Meet'}
+                  </span>
+                  {calendarSyncedAt && workspaceAccessToken && (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      {calendarBusyWindows.length} calendar conflicts checked · Synced {calendarSyncedAt}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  {workspaceAccessToken
+                    ? 'Live free/busy check active. Create real Google Meet rooms and dispatch real Calendar invites directly to your Primary Calendar.'
+                    : 'Authorize Google Calendar & Meet to inspect real availability, create real Meet spaces, and schedule live Calendar events.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+              {workspaceAccessToken ? (
+                <button
+                  type="button"
+                  onClick={() => void loadCalendarAvailability(workspaceAccessToken)}
+                  disabled={isLoadingCalendarSync}
+                  className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-emerald-300 text-emerald-800 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCalendarSync ? 'animate-spin' : ''}`} />
+                  <span>{isLoadingCalendarSync ? 'Syncing...' : 'Refresh Calendar'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleConnectGoogleWorkspace()}
+                  disabled={isSigningIn}
+                  className="px-3.5 py-2 bg-white hover:bg-slate-50 text-[#1F1F1F] border border-[#747775] rounded-lg text-xs font-semibold flex items-center gap-2 shadow-2xs transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-8.97z" />
+                    <path fill="#34A853" d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.23 1.18-3.26 0-6.02-2.2-7-5.16H1.01v3.14C3.03 21.15 7.21 24 12 24z" />
+                    <path fill="#FBBC05" d="M5 14.01c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.15H1.01C.37 7.43 0 8.87 0 11.65s.37 4.22 1.01 5.5l3.99-3.14z" />
+                    <path fill="#EA4335" d="M12 4.75c1.79 0 3.4.62 4.67 1.82l3.5-3.5C18.07 1.19 15.3 0 12 0 7.21 0 3.03 2.85 1.01 6.15l3.99 3.14c.98-2.96 3.74-5.16 7-5.16z" />
+                  </svg>
+                  <span>{isSigningIn ? 'Connecting...' : 'Sign in with Google'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {workspaceStatusError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start justify-between gap-2 text-xs text-rose-800">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{workspaceStatusError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWorkspaceStatusError(null)}
+                className="text-rose-500 hover:text-rose-800 font-semibold"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* STEP 1: INTERVIEW SETUP & PANEL SELECTION */}
           {currentStep === 1 && (
             <div className="space-y-6">
@@ -507,23 +835,83 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                 </div>
               </div>
 
-              {/* Meeting Link & Zoom Credentials input */}
+              {/* Meeting Link & Google Meet / Zoom Controls */}
               <div className="space-y-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                <label className="block text-xs font-semibold text-slate-800 flex items-center justify-between">
-                  <span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
                     {formatType === 'video_zoom'
-                      ? 'Zoom Meeting Link & Credentials (Auto-Generated or Paste Custom URL)'
-                      : 'Google Meet Link (Auto-Generated or Paste Custom URL)'}
+                      ? 'Zoom Meeting Link & Credentials (Paste or Generate)'
+                      : 'Google Meet Room (Real Google Meet API Space or Auto-Provision on Calendar Sync)'}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => applyGeneratedRoomForCandidate(activeCandidate.name, formatType)}
-                    className="text-[11px] font-semibold text-[#6743ee] hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Regenerate Link</span>
-                  </button>
-                </label>
+
+                  {formatType === 'video_zoom' ? (
+                    <button
+                      type="button"
+                      onClick={() => applyGeneratedRoomForCandidate(activeCandidate.name, formatType)}
+                      className="text-[11px] font-semibold text-[#6743ee] hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Regenerate Zoom ID</span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      {realMeetSpace ? (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                          Live Google Meet Space ({realMeetSpace.meetingCode})
+                        </span>
+                      ) : workspaceAccessToken ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCreateMeetModalOpen(true)}
+                          disabled={isCreatingMeetSpace}
+                          className="px-2.5 py-1 bg-[#00897b] hover:bg-[#007568] text-white rounded-lg text-[11px] font-bold flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-60"
+                        >
+                          <Video className="w-3 h-3" />
+                          <span>Create Live Google Meet Space</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-amber-700 font-semibold">
+                          Sign in with Google above to create a live Meet room
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {confirmCreateMeetModalOpen && formatType === 'video_meet' && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-2.5 text-xs">
+                    <div className="flex items-start gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold text-emerald-950">
+                          Confirm Creating a New Google Meet Space
+                        </p>
+                        <p className="text-[11px] text-emerald-800 mt-0.5">
+                          This will create a real Google Meet room in your Google Workspace account with access level <strong>{meetAccessType}</strong>.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmCreateMeetModalOpen(false)}
+                        className="px-2.5 py-1 bg-white border border-slate-300 text-slate-700 rounded-md text-[11px] font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleConfirmCreateRealMeetSpace()}
+                        disabled={isCreatingMeetSpace}
+                        className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        {isCreatingMeetSpace && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>{isCreatingMeetSpace ? 'Creating Meet Space...' : 'Confirm & Create Space'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">
                     <div className="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-400">
@@ -536,19 +924,46 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                         setCustomMeetingLink(e.target.value);
                         setIsCustomLinkEdited(true);
                       }}
-                      placeholder={formatType === 'video_zoom' ? 'https://zoom.us/j/...' : 'https://meet.google.com/...'}
+                      placeholder={
+                        formatType === 'video_zoom'
+                          ? 'https://zoom.us/j/...'
+                          : 'Auto-created by Google Calendar on dispatch, or click Create Live Google Meet Space'
+                      }
                       className="w-full pl-8 pr-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-[#6743ee]"
                     />
                   </div>
                   <button
                     type="button"
                     onClick={handleCopyMeetingLink}
-                    className="px-3 py-2 bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 shadow-2xs cursor-pointer"
+                    disabled={!customMeetingLink}
+                    className="px-3 py-2 bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-50"
                   >
                     {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedLink ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
+
+                {formatType === 'video_meet' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-600">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold">Meet Access Policy:</span>
+                      <select
+                        value={meetAccessType}
+                        onChange={(e) => void handleUpdateMeetAccessSetting(e.target.value as MeetAccessType)}
+                        className="px-2 py-1 bg-white border border-slate-300 rounded-md text-[11px] font-semibold text-slate-800"
+                      >
+                        <option value="TRUSTED">TRUSTED (Org & Invited Guests)</option>
+                        <option value="OPEN">OPEN (Anyone with link)</option>
+                        <option value="RESTRICTED">RESTRICTED (Knock required)</option>
+                      </select>
+                    </div>
+                    {!realMeetSpace && (
+                      <span className="text-slate-500">
+                        Calendar sync automatically creates a Meet link if left blank.
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {formatType === 'video_zoom' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -688,7 +1103,8 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                       AI Generated {aiSlotSuggestions.length} Mutual Time Slots
                     </span>
                     <p className="text-[11px] text-slate-600">
-                      Checked across {selectedPanelMembers.length} hiring team calendars for {durationMinutes}-min session.
+                      Checked across {selectedPanelMembers.length} hiring team calendars
+                      {workspaceAccessToken ? ` + ${calendarBusyWindows.length} live Google Calendar busy block(s)` : ''} for {durationMinutes}-min session.
                     </p>
                   </div>
                 </div>
@@ -818,6 +1234,14 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                   <p className="text-[11px] text-slate-500">
                     Custom slot selected: {customDate} at {formatTime12h(customTime)} EST ({durationMinutes} minutes)
                   </p>
+                  {customSlotHasCalendarConflict && (
+                    <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg flex items-center gap-2 text-[11px] text-amber-800 font-semibold">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>
+                        Heads up: this custom slot overlaps an existing event on your Google Calendar.
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -888,7 +1312,9 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                           <span className="text-[10px] text-slate-400 block">
                             {getFormatDisplayLabel(formatType)}
                           </span>
-                          <span className="font-bold text-[#2d8cff] font-mono truncate block">{customMeetingLink}</span>
+                          <span className="font-bold text-[#2d8cff] font-mono truncate block">
+                            {customMeetingLink.trim() || (formatType === 'video_meet' ? 'Auto-provisioned Google Meet conference on creation' : 'TBD')}
+                          </span>
                           {formatType === 'video_zoom' && zoomMeetingId && (
                             <span className="text-[11px] text-slate-600 font-mono block mt-0.5">
                               ID: {zoomMeetingId} {zoomPasscode ? `· Passcode: ${zoomPasscode}` : ''}
@@ -910,9 +1336,43 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                     </div>
                   </div>
 
-                  {/* Dispatch Automation Options */}
+                  {/* Dispatch Automation & Google Calendar Sync Options */}
                   <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5 text-xs">
-                    <span className="font-bold text-slate-900 block">Dispatch Automations:</span>
+                    <span className="font-bold text-slate-900 block">Google Calendar &amp; Dispatch Options:</span>
+
+                    <label className="flex items-start gap-2 cursor-pointer text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={syncToGoogleCalendar && Boolean(workspaceAccessToken)}
+                        disabled={!workspaceAccessToken}
+                        onChange={(e) => setSyncToGoogleCalendar(e.target.checked)}
+                        className="mt-0.5 accent-[#6743ee] rounded"
+                      />
+                      <span>
+                        <strong className="text-slate-900">Create live event on my Primary Google Calendar</strong>
+                        {formatType === 'video_meet' && !realMeetSpace ? ' (automatically attaches a real Google Meet link)' : ''}
+                        {!workspaceAccessToken && (
+                          <span className="text-amber-700 font-semibold ml-1">
+                            — Connect Google above to enable live Calendar sync
+                          </span>
+                        )}
+                      </span>
+                    </label>
+
+                    {syncToGoogleCalendar && Boolean(workspaceAccessToken) && (
+                      <label className="flex items-center gap-2 cursor-pointer text-slate-700 pl-5">
+                        <input
+                          type="checkbox"
+                          checked={sendCalendarUpdates === 'all'}
+                          onChange={(e) => setSendCalendarUpdates(e.target.checked ? 'all' : 'none')}
+                          className="accent-[#6743ee] rounded"
+                        />
+                        <span>
+                          Send Google Calendar email invitations to candidate ({candidateEmailOverride || activeCandidate.email || 'none entered'})
+                        </span>
+                      </label>
+                    )}
+
                     <label className="flex items-center gap-2 cursor-pointer text-slate-700">
                       <input
                         type="checkbox"
@@ -921,19 +1381,73 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                         className="accent-[#6743ee] rounded"
                       />
                       <span>
-                        Prepare & queue {getFormatDisplayLabel(formatType)} calendar invite email for candidate ({candidateEmailOverride || activeCandidate.email || 'manual copy ready'})
+                        Prepare outreach confirmation record in Hiring Queue
                       </span>
                     </label>
-                    <label className="flex items-center gap-2 cursor-pointer text-slate-700">
-                      <input
-                        type="checkbox"
-                        checked={true}
-                        disabled
-                        className="accent-[#6743ee] rounded"
-                      />
-                      <span>Advance candidate stage to "Interview" and log audit trail event</span>
-                    </label>
                   </div>
+
+                  {/* Mandatory Confirmation Dialog Before Mutating Google Calendar */}
+                  {showCalendarCreateConfirm && (
+                    <div className="p-4 bg-amber-50/90 border-2 border-amber-300 rounded-xl space-y-3 shadow-sm">
+                      <div className="flex items-start gap-2.5">
+                        <ShieldCheck className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                        <div className="text-xs space-y-1">
+                          <h4 className="font-bold text-slate-900 text-sm">
+                            Confirm Google Calendar Event Creation
+                          </h4>
+                          <p className="text-slate-700">
+                            Please confirm before creating this event in your Primary Google Calendar ({user?.email || 'signed-in account'}):
+                          </p>
+                          <ul className="list-disc pl-4 space-y-0.5 text-slate-800 pt-1">
+                            <li>
+                              <strong>Event Title:</strong> Interview: {activeRoundConfig.name} — {activeCandidate.name} ({brief?.company_name || 'Anthropic Tech'})
+                            </li>
+                            <li>
+                              <strong>Date &amp; Time:</strong> {isCustomTimeOverride ? customDate : selectedSlot?.dateStr} · {formatTime12h(isCustomTimeOverride ? customTime : selectedSlot?.startTime || '')} ({durationMinutes} mins)
+                            </li>
+                            <li>
+                              <strong>Video Room:</strong> {formatType === 'video_meet' ? (realMeetSpace ? realMeetSpace.meetingUri : 'New Google Meet video conference will be generated') : customMeetingLink}
+                            </li>
+                            <li>
+                              <strong>Calendar Notifications:</strong>{' '}
+                              {sendCalendarUpdates === 'all' && (candidateEmailOverride || activeCandidate.email)
+                                ? `Invite will be emailed to ${candidateEmailOverride || activeCandidate.email}`
+                                : 'No external email invites will be sent'}
+                            </li>
+                          </ul>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowCalendarCreateConfirm(false)}
+                          disabled={isCreatingCalendarEvent}
+                          className="px-3.5 py-1.5 bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 rounded-lg text-xs font-semibold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmCreateGoogleCalendarEvent()}
+                          disabled={isCreatingCalendarEvent}
+                          className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer disabled:opacity-60"
+                        >
+                          {isCreatingCalendarEvent ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Creating Calendar Event...</span>
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Confirm &amp; Create Event</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-between pt-2">
                     <button
@@ -946,11 +1460,16 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
 
                     <button
                       type="button"
-                      onClick={handleDispatchCalendarInvite}
-                      className="px-5 py-2.5 bg-gradient-to-r from-[#6743ee] to-teal-600 hover:from-[#5637d2] hover:to-teal-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-xs transition-all active:scale-95"
+                      onClick={handleRequestDispatchBooking}
+                      disabled={showCalendarCreateConfirm || isCreatingCalendarEvent}
+                      className="px-5 py-2.5 bg-gradient-to-r from-[#6743ee] to-teal-600 hover:from-[#5637d2] hover:to-teal-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-xs transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
                     >
                       <Send className="w-3.5 h-3.5" />
-                      <span>Send Calendar Invite & Confirm Booking</span>
+                      <span>
+                        {syncToGoogleCalendar && workspaceAccessToken
+                          ? 'Review & Create Google Calendar Event'
+                          : 'Save Local Schedule'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -963,25 +1482,29 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                     </div>
                     <div>
                       <h4 className="font-bold text-emerald-950 text-base">
-                        Interview Confirmed & Calendar Invites Dispatched!
+                        {confirmedInterview.isRealGoogleCalendarEvent
+                          ? 'Created in Google Calendar & Google Meet Ready!'
+                          : 'Interview Confirmed Locally!'}
                       </h4>
                       <p className="text-xs text-emerald-800 max-w-lg mx-auto mt-1">
-                        Calendar invitations have been prepared for {confirmedInterview.candidateName} and {confirmedInterview.panelInterviewerNames.length} panel interviewers for {confirmedInterview.dateStr} at {formatTime12h(confirmedInterview.startTime)} EST.
+                        {confirmedInterview.isRealGoogleCalendarEvent
+                          ? `Live event saved on your Google Calendar for ${confirmedInterview.candidateName} on ${confirmedInterview.dateStr} at ${formatTime12h(confirmedInterview.startTime)}.`
+                          : `Saved locally for ${confirmedInterview.candidateName} on ${confirmedInterview.dateStr} at ${formatTime12h(confirmedInterview.startTime)}. Use the Google Calendar button below to add it manually if needed.`}
                       </p>
                     </div>
                   </div>
 
                   {/* Quick Action Buttons */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    {/* Add to Google Calendar */}
+                    {/* Open in Google Calendar */}
                     <a
-                      href={generateGoogleCalendarUrl(confirmedInterview)}
+                      href={confirmedInterview.googleCalendarHtmlLink || generateGoogleCalendarUrl(confirmedInterview)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="p-3 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-800 flex items-center justify-center gap-2 shadow-2xs hover:shadow-xs transition-all"
                     >
                       <Calendar className="w-4 h-4 text-[#6743ee]" />
-                      <span>Add to Google Calendar</span>
+                      <span>{confirmedInterview.isRealGoogleCalendarEvent ? 'Open Event in Google Calendar' : 'Add to Google Calendar'}</span>
                       <ExternalLink className="w-3 h-3 text-slate-400" />
                     </a>
 
@@ -1012,9 +1535,13 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                     <div className="text-[11px] text-slate-600 space-y-1 font-mono">
                       <div>
                         Join URL:{' '}
-                        <a href={confirmedInterview.meetingLink} target="_blank" rel="noreferrer" className="text-[#2d8cff] underline font-semibold">
-                          {confirmedInterview.meetingLink}
-                        </a>
+                        {toSafeHttpUrl(confirmedInterview.meetingLink) ? (
+                          <a href={toSafeHttpUrl(confirmedInterview.meetingLink)} target="_blank" rel="noreferrer" className="text-[#2d8cff] underline font-semibold">
+                            {confirmedInterview.meetingLink}
+                          </a>
+                        ) : (
+                          <span className="font-semibold text-slate-800">{confirmedInterview.meetingLink}</span>
+                        )}
                       </div>
                       {confirmedInterview.zoomMeetingId && (
                         <div>
@@ -1029,20 +1556,26 @@ export const InterviewSchedulerModal: React.FC<InterviewSchedulerModalProps> = (
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                    <a
-                      href={confirmedInterview.meetingLink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={`px-4 py-2 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-colors ${
-                        confirmedInterview.format === 'video_zoom'
-                          ? 'bg-[#2d8cff] hover:bg-[#1a7ae8]'
-                          : 'bg-emerald-600 hover:bg-emerald-700'
-                      }`}
-                    >
-                      <Video className="w-3.5 h-3.5" />
-                      <span>{confirmedInterview.format === 'video_zoom' ? 'Open Zoom Meeting' : 'Open Google Meet'}</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
+                    {toSafeHttpUrl(confirmedInterview.meetingLink) ? (
+                      <a
+                        href={toSafeHttpUrl(confirmedInterview.meetingLink)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`px-4 py-2 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-colors ${
+                          confirmedInterview.format === 'video_zoom'
+                            ? 'bg-[#2d8cff] hover:bg-[#1a7ae8]'
+                            : 'bg-emerald-600 hover:bg-emerald-700'
+                        }`}
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>{confirmedInterview.format === 'video_zoom' ? 'Open Zoom Meeting' : 'Open Google Meet'}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : (
+                      <span className="text-xs text-slate-500 font-medium">
+                        {confirmedInterview.meetingLink}
+                      </span>
+                    )}
 
                     <div className="flex items-center gap-2">
                       {onLaunchOnlineInterview && (

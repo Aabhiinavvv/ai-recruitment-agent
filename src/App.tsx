@@ -7,6 +7,9 @@ import { ArchitectureTab } from './components/ArchitectureTab';
 import { FairnessModal } from './components/FairnessModal';
 import { ResumeToolsModal } from './components/ResumeToolsModal';
 import { GuestCandidatePortal } from './components/GuestCandidatePortal';
+import { CompanyAccountsTab } from './components/CompanyAccountsTab';
+import { InviteOnlySignInGate } from './components/InviteOnlySignInGate';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   Candidate,
   HiringBrief,
@@ -17,10 +20,17 @@ import {
   ScheduledInterview,
   GuestInviteSummary,
 } from './types';
+import {
+  DEFAULT_RETENTION_DAYS,
+  ROLE_DISPLAY_META,
+  computeRetentionExpiryIso,
+  getDaysUntilRetentionExpiry,
+} from './types/company';
 import { ROLE_REQUIREMENTS, SAMPLE_CANDIDATES } from './data/roles';
 import { recruitmentAgent } from './services/recruitmentAgent';
 import { generateInterviewEmailConfirmation, getFormatDisplayLabel } from './services/interviewSchedulerService';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { CompanyProvider, useCompany } from './contexts/CompanyContext';
 import { AutopilotPolicy, DEFAULT_AUTOPILOT_POLICY } from './services/autopilotOrchestratorApi';
 import {
   createGuestInviteApi,
@@ -50,6 +60,12 @@ import {
   saveScheduledInterviewApi,
   seedWorkspaceRecordsApi,
 } from './services/workspaceApi';
+import {
+  deleteCompanyCandidateData,
+  loadCompanyCandidates,
+  syncCompanyCandidate,
+  syncCompanyInterview,
+} from './services/companyFirestoreService';
 
 function resolveCandidateStage(cand: Candidate): HiringStage {
   if (cand.stage) return cand.stage;
@@ -219,7 +235,22 @@ function AppContent() {
     clearAuthError,
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'workflow' | 'interview' | 'architecture'>('workflow');
+  const {
+    isLoadingCompany,
+    activeCompany,
+    activeMembership,
+    pendingUserInvites,
+    effectiveRole,
+    actualRole,
+    permissions,
+    isRealCompanyActive,
+    updateCompanyDetails,
+    recordCompanyAudit,
+  } = useCompany();
+
+  const [activeTab, setActiveTab] = useState<
+    'workflow' | 'interview' | 'architecture' | 'company'
+  >('workflow');
   const [interviewViewModeRequest, setInterviewViewModeRequest] = useState<{
     mode: 'recruiter_console' | 'async_candidate_portal' | 'practice_interview' | 'compare_candidates';
     nonce: number;
@@ -267,8 +298,12 @@ function AppContent() {
   >([]);
 
   const hydratedUidRef = useRef<string | null>(null);
+  const companyHydratedIdRef = useRef<string | null>(null);
+  const retentionCheckedCompanyRef = useRef<string | null>(null);
   const suppressNextSyncRef = useRef<boolean>(false);
   const persistedEventCountRef = useRef<number>(0);
+  const effectiveRetentionDays =
+    activeCompany?.candidateRetentionDays ?? DEFAULT_RETENTION_DAYS;
 
   // Passive health check on load
   useEffect(() => {
@@ -340,8 +375,7 @@ function AppContent() {
         }
       } catch (err) {
         if (!cancelled) {
-          console.error('Failed to load workspace records:', err);
-          setSyncError('Could not load saved workspace records right now. Changes remain active in your session.');
+          console.warn('Legacy SQL workspace sync unavailable, continuing with Firestore/session state:', err);
         }
       }
     })();
@@ -350,6 +384,82 @@ function AppContent() {
       cancelled = true;
     };
   }, [authReady, user?.uid, idToken]);
+
+  // Hydrate shared Company Candidates from Firestore when activeCompany changes
+  useEffect(() => {
+    if (!user || !activeCompany) {
+      companyHydratedIdRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    companyHydratedIdRef.current = null;
+    (async () => {
+      try {
+        const companyCands = await loadCompanyCandidates(activeCompany.companyId);
+        if (cancelled) return;
+        if (companyCands.length > 0) {
+          suppressNextSyncRef.current = true;
+          setCandidates((prev) => {
+            const byId = new Map(prev.map((c) => [c.candidate_id, c]));
+            companyCands.forEach((cc) => {
+              const existing = byId.get(cc.candidateId);
+              if (existing) {
+                byId.set(cc.candidateId, { ...existing, ...cc.payload } as Candidate);
+              } else if (cc.payload && cc.payload.name) {
+                byId.set(cc.candidateId, cc.payload as Candidate);
+              }
+            });
+            return Array.from(byId.values());
+          });
+          setTimeout(() => {
+            suppressNextSyncRef.current = false;
+          }, 300);
+        } else if (actualRole === 'admin' || actualRole === 'recruiter') {
+          // Seed current starter candidates into the newly created company workspace once
+          for (const cand of candidates.slice(0, 6)) {
+            await syncCompanyCandidate(
+              activeCompany.companyId,
+              user.uid,
+              cand,
+              actualRole
+            ).catch(() => {});
+          }
+        }
+        if (!cancelled) {
+          companyHydratedIdRef.current = activeCompany.companyId;
+        }
+      } catch (err) {
+        console.warn('Company candidate hydration notice:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, activeCompany?.companyId]);
+
+  // Auto-sync candidate evaluations & feedback updates into Firestore Company Workspace
+  useEffect(() => {
+    if (
+      !user ||
+      !activeCompany ||
+      companyHydratedIdRef.current !== activeCompany.companyId ||
+      suppressNextSyncRef.current
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      const toSync = candidates.slice(0, 20);
+      for (const cand of toSync) {
+        void syncCompanyCandidate(
+          activeCompany.companyId,
+          user.uid,
+          cand,
+          actualRole
+        ).catch(() => {});
+      }
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [candidates, user?.uid, activeCompany?.companyId, actualRole]);
 
   // Auto-persist Hiring Brief changes when signed in
   useEffect(() => {
@@ -469,6 +579,107 @@ function AppContent() {
       subject,
     };
     setEvents((prev) => [...prev, newEvent]);
+    if (isRealCompanyActive) {
+      void recordCompanyAudit(newEvent);
+    }
+  };
+
+  const handleDeleteCandidates = async (candidateIds: string[]): Promise<number> => {
+    if (!permissions.canManageCandidates || candidateIds.length === 0) return 0;
+    const idSet = new Set(candidateIds);
+    const matching = candidates.filter((c) => idSet.has(c.candidate_id));
+    if (matching.length === 0) return 0;
+
+    const remaining = candidates.filter((c) => !idSet.has(c.candidate_id));
+    setCandidates(remaining);
+    setScheduledInterviews((prev) => prev.filter((item) => !idSet.has(item.candidateId)));
+    setOutreachQueue((prev) => prev.filter((draft) => !idSet.has(draft.candidate_id)));
+    if (selectedCandidateId && idSet.has(selectedCandidateId)) {
+      setSelectedCandidateId(remaining[0]?.candidate_id || null);
+    }
+
+    if (isRealCompanyActive && activeCompany) {
+      await Promise.all(
+        matching.map((cand) =>
+          deleteCompanyCandidateData(activeCompany.companyId, cand.candidate_id).catch(() => {})
+        )
+      );
+    }
+
+    const actorName = activeMembership?.displayName || user?.displayName || 'Recruiter';
+    appendAudit(
+      actorName,
+      `Deleted ${matching.length} candidate record(s) & linked interview schedules (privacy/retention)`,
+      matching
+        .slice(0, 3)
+        .map((c) => `${c.name} (${c.candidate_id})`)
+        .join(', ')
+    );
+    return matching.length;
+  };
+
+  const handleUpdateCandidateConsent = (
+    candidateId: string,
+    consentStatus: 'granted' | 'pending' | 'withdrawn',
+    talentPoolRetention?: boolean
+  ) => {
+    if (!permissions.canManageCandidates) return;
+    const target = candidates.find((c) => c.candidate_id === candidateId);
+    if (!target) return;
+
+    const nowIso = new Date().toISOString();
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        const nextRetentionDays = c.retention_days ?? effectiveRetentionDays;
+        return {
+          ...c,
+          consent_status: consentStatus,
+          consent_granted_at:
+            consentStatus === 'granted' ? c.consent_granted_at || nowIso : c.consent_granted_at,
+          consent_scope: {
+            automatedEvaluation: consentStatus === 'granted',
+            recordingAndTranscript: c.consent_scope?.recordingAndTranscript ?? false,
+            talentPoolRetention:
+              talentPoolRetention !== undefined
+                ? talentPoolRetention
+                : c.consent_scope?.talentPoolRetention ?? false,
+          },
+          retention_days: nextRetentionDays,
+          retention_expires_at:
+            consentStatus === 'granted'
+              ? c.retention_expires_at || computeRetentionExpiryIso(nowIso, nextRetentionDays)
+              : c.retention_expires_at,
+        };
+      })
+    );
+
+    const actorName = activeMembership?.displayName || user?.displayName || 'Recruiter';
+    appendAudit(
+      actorName,
+      `Updated candidate consent status to ${consentStatus}`,
+      `${target.name} (${target.candidate_id})`
+    );
+  };
+
+  const handlePurgeExpiredCandidates = async (): Promise<number> => {
+    if (!permissions.canManageCandidates) return 0;
+    const purgeIds = candidates
+      .filter((cand) => {
+        if (cand.consent_status === 'withdrawn') return true;
+        const expiryIso =
+          cand.retention_expires_at ||
+          computeRetentionExpiryIso(
+            cand.consent_granted_at || cand.processed_at,
+            cand.retention_days ?? effectiveRetentionDays
+          );
+        const daysLeft = getDaysUntilRetentionExpiry(expiryIso);
+        return daysLeft !== null && daysLeft <= 0;
+      })
+      .map((c) => c.candidate_id);
+
+    if (purgeIds.length === 0) return 0;
+    return handleDeleteCandidates(purgeIds);
   };
 
   const handleConfirmScheduledInterview = (scheduled: ScheduledInterview) => {
@@ -485,6 +696,10 @@ function AppContent() {
         };
       })
     );
+
+    if (user && activeCompany && (actualRole === 'admin' || actualRole === 'recruiter')) {
+      void syncCompanyInterview(activeCompany.companyId, user.uid, scheduled).catch(() => {});
+    }
 
     if (user && idToken && hydratedUidRef.current === user.uid) {
       saveScheduledInterviewApi(idToken, scheduled).catch((err) => {
@@ -514,9 +729,47 @@ function AppContent() {
     };
     setOutreachQueue((prev) => [draft, ...prev]);
     appendAudit(
-      'Scheduler',
-      `Scheduled ${scheduled.durationMinutes}m ${scheduled.roundName} (${platformLabel}) on ${scheduled.dateStr} at ${scheduled.startTime} EST`,
+      scheduled.isRealGoogleCalendarEvent ? 'Google Calendar & Meet' : 'Scheduler',
+      `Scheduled ${scheduled.durationMinutes}m ${scheduled.roundName} (${platformLabel}${scheduled.isRealGoogleCalendarEvent ? ' · synced to Google Calendar' : ''}) on ${scheduled.dateStr} at ${scheduled.startTime}`,
       `${scheduled.candidateName} (${scheduled.candidateId})`
+    );
+  };
+
+  const handleUpdateScheduledInterview = (updated: ScheduledInterview) => {
+    setScheduledInterviews((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item))
+    );
+    if (user && idToken && hydratedUidRef.current === user.uid) {
+      saveScheduledInterviewApi(idToken, updated).catch((err) => {
+        console.error('Failed to update scheduled interview:', err);
+      });
+    }
+    appendAudit(
+      updated.isRealGoogleCalendarEvent ? 'Google Calendar' : 'Scheduler',
+      `Rescheduled ${updated.roundName} to ${updated.dateStr} at ${updated.startTime}`,
+      `${updated.candidateName} (${updated.candidateId})`
+    );
+  };
+
+  const handleCancelScheduledInterview = (interviewId: string) => {
+    const target = scheduledInterviews.find((item) => item.id === interviewId);
+    if (!target) return;
+    const cancelled: ScheduledInterview = {
+      ...target,
+      status: 'Cancelled',
+    };
+    setScheduledInterviews((prev) =>
+      prev.map((item) => (item.id === interviewId ? cancelled : item))
+    );
+    if (user && idToken && hydratedUidRef.current === user.uid) {
+      saveScheduledInterviewApi(idToken, cancelled).catch((err) => {
+        console.error('Failed to persist cancelled interview:', err);
+      });
+    }
+    appendAudit(
+      target.isRealGoogleCalendarEvent ? 'Google Calendar' : 'Scheduler',
+      `Cancelled ${target.roundName} scheduled for ${target.dateStr} at ${target.startTime}`,
+      `${target.candidateName} (${target.candidateId})`
     );
   };
 
@@ -556,22 +809,24 @@ function AppContent() {
             ? currentReports.map((r) => (r.id === feedback.id ? { ...r, ...feedback } : r))
             : [feedback, ...currentReports];
 
-        // When System Autopilot is ON, auto-advance candidate stage cleanly from guest/AI verdict
+        // Only Recruiters & Admins (never Interviewers) may update candidate stage or decisionStatus
         let nextStage = c.stage;
         let nextDecisionStatus = c.decision_status;
-        if (isSystemAutopilot) {
-          if (feedback.overallRecommendation === 'Strong Hire') {
-            nextStage = 'Offered';
-            nextDecisionStatus = 'Hired by recruiter';
-          } else if (feedback.overallRecommendation === 'No Hire') {
-            nextStage = 'Rejected';
-            nextDecisionStatus = 'Not proceeding (recruiter decision)';
-          } else if (!nextStage || nextStage === 'Screening' || nextStage === 'Technical') {
+        if (permissions.canManageCandidates) {
+          if (isSystemAutopilot) {
+            if (feedback.overallRecommendation === 'Strong Hire') {
+              nextStage = 'Offered';
+              nextDecisionStatus = 'Hired by recruiter';
+            } else if (feedback.overallRecommendation === 'No Hire') {
+              nextStage = 'Rejected';
+              nextDecisionStatus = 'Not proceeding (recruiter decision)';
+            } else if (!nextStage || nextStage === 'Screening' || nextStage === 'Technical') {
+              nextStage = 'Interview';
+              nextDecisionStatus = 'Advanced by recruiter';
+            }
+          } else if (c.stage === 'Screening') {
             nextStage = 'Interview';
-            nextDecisionStatus = 'Advanced by recruiter';
           }
-        } else if (c.stage === 'Screening') {
-          nextStage = 'Interview';
         }
 
         return {
@@ -620,6 +875,30 @@ function AppContent() {
             syncedGuestTokensRef.current.add(inv.token);
             if (detail.candidateId) {
               handleSaveInterviewFeedback(detail.candidateId, detail.feedbackReport);
+              if (detail.submission?.consent) {
+                const subConsent = detail.submission.consent;
+                setCandidates((prev) =>
+                  prev.map((c) =>
+                    c.candidate_id === detail.candidateId
+                      ? {
+                          ...c,
+                          consent_status: subConsent.automatedEvaluation ? 'granted' : 'pending',
+                          consent_granted_at: subConsent.consentedAt,
+                          consent_scope: {
+                            automatedEvaluation: subConsent.automatedEvaluation,
+                            recordingAndTranscript: subConsent.recordingAndTranscript,
+                            talentPoolRetention: subConsent.talentPoolRetention,
+                          },
+                          retention_days: effectiveRetentionDays,
+                          retention_expires_at: computeRetentionExpiryIso(
+                            subConsent.consentedAt,
+                            effectiveRetentionDays
+                          ),
+                        }
+                      : c
+                  )
+                );
+              }
               setAutopilotActionsCount((n) => n + 1);
               appendAudit(
                 'Autopilot Watchdog',
@@ -922,6 +1201,68 @@ function AppContent() {
     }
   };
 
+  // Sync brief status updates into Firestore Company Workspace when active
+  useEffect(() => {
+    if (!user || !activeCompany || !brief) return;
+    if (actualRole !== 'admin' && actualRole !== 'recruiter') return;
+    const timer = setTimeout(() => {
+      void updateCompanyDetails({
+        activeJobTitle: brief.job_title,
+        briefStatus: brief.status,
+      }).catch(() => {});
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [brief?.job_title, brief?.status, user?.uid, activeCompany?.companyId, actualRole]);
+
+  // Redirect Interviewer away from Agent Orchestra tab if role changes
+  useEffect(() => {
+    if (effectiveRole === 'interviewer' && activeTab === 'architecture') {
+      setActiveTab('workflow');
+    }
+  }, [effectiveRole, activeTab]);
+
+  // Enforce automatic retention purge once per company hydration when enabled
+  useEffect(() => {
+    if (
+      !user ||
+      !activeCompany ||
+      !isRealCompanyActive ||
+      !permissions.canManageCandidates ||
+      companyHydratedIdRef.current !== activeCompany.companyId ||
+      activeCompany.autoDeleteExpiredCandidates === false
+    ) {
+      return;
+    }
+    const key = `${activeCompany.companyId}:${effectiveRetentionDays}`;
+    if (retentionCheckedCompanyRef.current === key) return;
+    retentionCheckedCompanyRef.current = key;
+
+    const expiredIds = candidates
+      .filter((cand) => {
+        if (cand.consent_status === 'withdrawn') return true;
+        if (!cand.retention_expires_at) return false;
+        const daysLeft = getDaysUntilRetentionExpiry(cand.retention_expires_at);
+        return daysLeft !== null && daysLeft <= 0;
+      })
+      .map((c) => c.candidate_id);
+
+    if (expiredIds.length > 0) {
+      void handleDeleteCandidates(expiredIds);
+    }
+  }, [
+    user?.uid,
+    activeCompany?.companyId,
+    activeCompany?.autoDeleteExpiredCandidates,
+    effectiveRetentionDays,
+    isRealCompanyActive,
+    permissions.canManageCandidates,
+    candidates.length,
+  ]);
+
+  if (!authReady || !user || isLoadingCompany || !isRealCompanyActive) {
+    return <InviteOnlySignInGate brief={brief} />;
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#f8fafc] text-slate-900">
       <Header
@@ -933,6 +1274,11 @@ function AppContent() {
         isSigningIn={isSigningIn}
         onSignIn={signInWithGoogle}
         onSignOut={signOutUser}
+        companyName={activeCompany?.name || brief?.company_name}
+        roleLabel={ROLE_DISPLAY_META[effectiveRole].label}
+        pendingInvitesCount={pendingUserInvites.length}
+        onOpenCompanyAccounts={() => setActiveTab('company')}
+        canResetDemoData={permissions.canResetDemoData}
       />
 
       <div className="flex-1 flex flex-col lg:flex-row max-w-7xl w-full mx-auto">
@@ -952,21 +1298,23 @@ function AppContent() {
           onToggleSystemAutopilot={setIsSystemAutopilot}
           autopilotActionsCount={autopilotActionsCount}
           agentMeshStatus={agentMeshHealth?.overallStatus ?? null}
+          userRole={effectiveRole}
+          permissions={permissions}
+          pendingInvitesCount={pendingUserInvites.length}
         />
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto space-y-4">
-          {authReady && !user && (
-            <div className="max-w-6xl mx-auto px-4 py-2.5 bg-white border border-purple-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
-              <span className="text-slate-700">
-                Sign in with your Google account to save and access your candidate, interview, and audit records across sessions.
+          {pendingUserInvites.length > 0 && activeTab !== 'company' && (
+            <div className="max-w-6xl mx-auto px-4 py-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-950">
+              <span>
+                You have <strong>{pendingUserInvites.length}</strong> pending company invitation(s) ready to accept.
               </span>
               <button
                 type="button"
-                onClick={signInWithGoogle}
-                disabled={isSigningIn}
-                className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                onClick={() => setActiveTab('company')}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg cursor-pointer"
               >
-                {isSigningIn ? 'Signing in...' : 'Sign in with Google'}
+                Review Invitation
               </button>
             </div>
           )}
@@ -1002,6 +1350,8 @@ function AppContent() {
               onSelectCandidateId={setSelectedCandidateId}
               scheduledInterviews={scheduledInterviews}
               onConfirmScheduledInterview={handleConfirmScheduledInterview}
+              onUpdateScheduledInterview={handleUpdateScheduledInterview}
+              onCancelScheduledInterview={handleCancelScheduledInterview}
               onLaunchOnlineInterview={handleLaunchOnlineInterview}
               isSystemAutopilot={isSystemAutopilot}
               onToggleSystemAutopilot={setIsSystemAutopilot}
@@ -1020,6 +1370,15 @@ function AppContent() {
               executedDirectivesExternal={executedOrchestraDirectives}
               onRunMasterOrchestraExternal={handleRunMasterOrchestra}
               onOpenOrchestraHub={() => setActiveTab('architecture')}
+              userRole={effectiveRole}
+              permissions={permissions}
+              assignedCandidateIds={activeMembership?.assignedCandidateIds || []}
+              onOpenCompanyAccounts={() => setActiveTab('company')}
+              retentionDays={effectiveRetentionDays}
+              onDeleteCandidates={(ids) => {
+                void handleDeleteCandidates(ids);
+              }}
+              onUpdateCandidateConsent={handleUpdateCandidateConsent}
             />
           )}
 
@@ -1039,10 +1398,13 @@ function AppContent() {
               sharedGuestInvites={guestInvites}
               onRegisterGuestInvite={handleRegisterGuestInvite}
               requestedViewMode={interviewViewModeRequest}
+              canScheduleInterviews={permissions.canScheduleInterviews}
+              canSendOutreach={permissions.canSendOutreach}
+              userRole={effectiveRole}
             />
           )}
 
-          {activeTab === 'architecture' && (
+          {activeTab === 'architecture' && effectiveRole !== 'interviewer' && (
             <ArchitectureTab
               healthReport={agentMeshHealth}
               isTestingAgents={isTestingAgents}
@@ -1064,6 +1426,15 @@ function AppContent() {
                 });
                 setActiveTab('interview');
               }}
+            />
+          )}
+
+          {activeTab === 'company' && (
+            <CompanyAccountsTab
+              brief={brief}
+              candidates={candidates}
+              onAppendAudit={appendAudit}
+              onPurgeExpiredCandidates={handlePurgeExpiredCandidates}
             />
           )}
         </main>
@@ -1102,13 +1473,21 @@ export function App() {
   const [guestToken] = useState<string | null>(() => getGuestTokenFromLocation());
 
   if (guestToken) {
-    return <GuestCandidatePortal token={guestToken} />;
+    return (
+      <ErrorBoundary>
+        <GuestCandidatePortal token={guestToken} />
+      </ErrorBoundary>
+    );
   }
 
   return (
-    <AuthProvider>
-      <AppContent />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <CompanyProvider>
+          <AppContent />
+        </CompanyProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 

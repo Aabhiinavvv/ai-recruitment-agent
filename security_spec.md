@@ -1,0 +1,30 @@
+# Security Specification & Threat Model: Company Accounts & Multi-Role RBAC
+
+## 1. Core Data Invariants
+1. **Verified User Identity**: Every authenticated write requires `request.auth != null && request.auth.token.email_verified == true`.
+2. **No Self-Assigned Roles**:
+   - A user creating a brand-new company (`/companies/{companyId}`) may only register themselves as `admin` if they are the `ownerUid` of that new company (`getAfter` / `existsAfter` atomic batch verification).
+   - A user joining an existing company (`/companies/{companyId}/members/{uid}`) MUST reference an active `/companies/{companyId}/invites/{inviteId}` where `invite.invitedEmail == request.auth.token.email`, `invite.status == 'pending'`, and `member.role == invite.role`, and must atomically mark the invite as `accepted`.
+3. **Role Hierarchy (`admin` > `recruiter` > `interviewer`)**:
+   - `admin`: Manage company profile, invite team members, assign/change/suspend member roles (`admin`, `recruiter`, `interviewer`), manage candidates/briefs/interviews/audit logs.
+   - `recruiter`: Read company workspace, manage hiring brief, create/update/advance/reject candidates, schedule/update interviews, append audit logs. Cannot modify company members, roles, or invites.
+   - `interviewer`: Read company workspace, candidates, and scheduled interviews; update ONLY evaluation feedback (`interviewerNotes`, `payload`, `updatedByUid`, `updatedAt`) on candidates. Cannot modify member roles, invites, hiring briefs, or candidate hiring stages/decisions.
+4. **Master Gate & Instant Revocation**: Every subcollection operation under `/companies/{companyId}/...` verifies active membership in `/companies/{companyId}/members/{request.auth.uid}` (`status == 'active'`). Changing a member's status to `suspended` or removing the member immediately blocks subcollection reads and writes.
+5. **PII Isolation & Query Enforcement**:
+   - User email and personal workspace state live under `/users/{userId}/private/profile`, strictly readable/writable only by `request.auth.uid == userId`.
+   - Company invites (`allow list` / `allow get`) only return documents where the caller is a company `admin` OR `resource.data.invitedEmail == request.auth.token.email`.
+6. **Immutable Fields & Server Timestamps**: `ownerUid`, `companyId`, `createdByUid`, `createdAt` cannot be modified after creation; `createdAt` and `updatedAt` must equal `request.time`.
+
+## 2. Adversarial Test Payloads ("Dirty Dozen")
+1. **Self-Privilege Escalation on Join**: Invited `interviewer` submits `role: 'admin'` when creating `/companies/{c}/members/{uid}` -> MUST BE DENIED.
+2. **Invite Email Spoofing**: User B tries to accept User A's invite where `invitedEmail != request.auth.token.email` -> MUST BE DENIED.
+3. **Unverified Email Bypass**: Attacker with `email_verified: false` tries to create a company or claim an invite -> MUST BE DENIED.
+4. **Role Self-Promotion on Update**: An active `recruiter` or `interviewer` updates their own `/members/{uid}` document setting `role: 'admin'` -> MUST BE DENIED.
+5. **Interviewer Stage Override**: An `interviewer` updates `/candidates/{id}` trying to change `stage: 'Offered'` or `decisionStatus` -> MUST BE DENIED.
+6. **Recruiter Member Tampering**: A `recruiter` attempts to create an invite in `/companies/{c}/invites/{id}` -> MUST BE DENIED.
+7. **Suspended Member Access**: A member with `status: 'suspended'` attempts to read `/candidates/{id}` or write `/auditLogs/{id}` -> MUST BE DENIED.
+8. **Shadow Field Injection**: A payload includes an unexpected field `isSuperAdmin: true` on `/members/{uid}` or `/candidates/{id}` -> MUST BE DENIED via `keys().hasOnly(...)`.
+9. **Path ID Poisoning**: Document creation with oversized (>128 chars) or invalid characters in `companyId` or `candidateDocId` -> MUST BE DENIED via `isValidId()`.
+10. **PII Scraping List Query**: Signed-in non-admin user runs `collectionGroup('invites')` or `collection(db, 'companies/c1/invites')` without matching `invitedEmail` -> MUST BE DENIED.
+11. **Backdated Timestamp Spoofing**: Client sends a custom past `Date` for `createdAt` or `updatedAt` instead of `serverTimestamp()` -> MUST BE DENIED (`== request.time`).
+12. **Orphaned Company Without Owner Member**: Creating `/companies/{c}` with `ownerUid` set to another user's UID -> MUST BE DENIED (`ownerUid == request.auth.uid`).

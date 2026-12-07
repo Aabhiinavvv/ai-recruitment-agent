@@ -43,7 +43,6 @@ interface CandidateKanbanBoardProps {
   onInspectCandidate: (candidateId: string) => void;
   onSaveNotes: (candidateId: string, notes: string) => void;
   auditEvents: AuditEvent[];
-  onOpenLinkedInImport?: () => void;
   onOpenPersona?: (candidate: Candidate) => void;
   onLaunchCompare?: (candidateAId?: string, candidateBId?: string) => void;
   onOpenScheduler?: (candidate: Candidate) => void;
@@ -102,7 +101,6 @@ export const CandidateKanbanBoard: React.FC<CandidateKanbanBoardProps> = ({
   onInspectCandidate,
   onSaveNotes,
   auditEvents,
-  onOpenLinkedInImport,
   onOpenPersona,
   onLaunchCompare,
   onOpenScheduler,
@@ -219,20 +217,6 @@ export const CandidateKanbanBoard: React.FC<CandidateKanbanBoardProps> = ({
             >
               <Scale className="w-3.5 h-3.5" />
               <span>⚡ Split-Screen Compare</span>
-            </button>
-          )}
-
-          {onOpenLinkedInImport && (
-            <button
-              type="button"
-              onClick={onOpenLinkedInImport}
-              className="px-2.5 py-1 bg-[#0a66c2] hover:bg-[#004182] text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-all hover:shadow-xs active:scale-95"
-              title="Import and generate candidates from LinkedIn with AI agent"
-            >
-              <span className="w-3.5 h-3.5 rounded bg-white text-[#0a66c2] font-black text-[9px] flex items-center justify-center leading-none">
-                in
-              </span>
-              <span>Import from LinkedIn</span>
             </button>
           )}
 

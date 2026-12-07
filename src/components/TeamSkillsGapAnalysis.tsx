@@ -9,7 +9,7 @@ interface TeamSkillsGapAnalysisProps {
   cutoffScore?: number;
   onInspectCandidate?: (candidateId: string) => void;
   onFilterBySkill?: (skill: string) => void;
-  onOpenLinkedInImport?: () => void;
+  onOpenResumeIntake?: () => void;
 }
 
 export const TeamSkillsGapAnalysis: React.FC<TeamSkillsGapAnalysisProps> = ({
@@ -18,7 +18,7 @@ export const TeamSkillsGapAnalysis: React.FC<TeamSkillsGapAnalysisProps> = ({
   cutoffScore = 75,
   onInspectCandidate,
   onFilterBySkill,
-  onOpenLinkedInImport,
+  onOpenResumeIntake,
 }) => {
   const [thresholdMode, setThresholdMode] = useState<'cutoff' | 'top85' | 'all'>('cutoff');
   const [statusFilter, setStatusFilter] = useState<'all' | SkillCoverageStatus>('all');
@@ -442,13 +442,13 @@ export const TeamSkillsGapAnalysis: React.FC<TeamSkillsGapAnalysisProps> = ({
                     {missingSkillNames.length > 5 && ` +${missingSkillNames.length - 5} more`}
                   </div>
 
-                  {onOpenLinkedInImport && (
+                  {onOpenResumeIntake && (
                     <button
                       type="button"
-                      onClick={onOpenLinkedInImport}
+                      onClick={onOpenResumeIntake}
                       className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
                     >
-                      Source Missing Skills
+                      Upload Candidate Resume
                     </button>
                   )}
                 </div>

@@ -132,6 +132,10 @@ import {
   requestSideBySideComparisonAgent,
   SideBySideComparisonReport,
 } from '../services/debriefFollowUpAgentApi';
+import {
+  CANDIDATE_CHART_SERIES_COLORS,
+  MultiCandidateInterviewGraphs,
+} from './CandidateComparisonCharts';
 
 interface AIInterviewTabProps {
   brief?: HiringBrief | null;
@@ -151,6 +155,9 @@ interface AIInterviewTabProps {
     mode: 'recruiter_console' | 'async_candidate_portal' | 'practice_interview' | 'compare_candidates';
     nonce: number;
   } | null;
+  canScheduleInterviews?: boolean;
+  canSendOutreach?: boolean;
+  userRole?: 'admin' | 'recruiter' | 'interviewer';
 }
 
 type InterviewPhase = 'lobby' | 'in_progress' | 'completed';
@@ -177,6 +184,9 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   sharedGuestInvites,
   onRegisterGuestInvite,
   requestedViewMode,
+  canScheduleInterviews = true,
+  canSendOutreach = true,
+  userRole = 'admin',
 }) => {
   const { user, idToken, gmailAccessToken, connectGmail, clearGmailAccessToken } = useAuth();
 
@@ -430,6 +440,9 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     useState<SideBySideComparisonReport | null>(null);
   const [isComparingCandidates, setIsComparingCandidates] = useState<boolean>(false);
   const [comparisonNotice, setComparisonNotice] = useState<string | null>(null);
+  const [compareDisplayMode, setCompareDisplayMode] = useState<
+    'all' | 'graphs' | 'matrix' | 'cards'
+  >('all');
 
   useEffect(() => {
     setFollowUpEmailTo(activeCandidate?.email || '');
@@ -2792,8 +2805,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             </select>
           </div>
 
-          {/* Schedule Zoom Interview CTA */}
-          {activeCandidate && (
+          {/* Schedule Zoom Interview CTA (Recruiter & Admin only) */}
+          {activeCandidate && canScheduleInterviews && (
             <button
               type="button"
               onClick={() => setShowSchedulerModal(true)}
@@ -2805,16 +2818,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             </button>
           )}
 
-          {/* Share Candidate Invite Link */}
-          <button
-            type="button"
-            onClick={() => setShowInviteModal(true)}
-            className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
-            title="Generate online candidate portal invite link"
-          >
-            <Share2 className="w-3.5 h-3.5 text-[#6743ee]" />
-            <span>Candidate Link</span>
-          </button>
+          {/* Share Candidate Invite Link (Recruiter & Admin only) */}
+          {canScheduleInterviews && (
+            <button
+              type="button"
+              onClick={() => setShowInviteModal(true)}
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+              title="Generate online candidate portal invite link"
+            >
+              <Share2 className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>Candidate Link</span>
+            </button>
+          )}
 
           {/* Environmental Integrity Drawer Button */}
           <button
@@ -2985,23 +3000,24 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       {/* SIDE-BY-SIDE CANDIDATE COMPARISON AGENT VIEW                        */}
       {/* =================================================================== */}
       {viewMode === 'compare_candidates' && (
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-6">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-6">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 pb-4">
             <div className="flex items-start gap-3">
-              <div className="w-11 h-11 rounded-xl bg-purple-100 text-[#6743ee] flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
                 <ArrowLeftRight className="w-5 h-5" />
               </div>
               <div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                   <h3 className="text-lg font-bold text-slate-900">
-                    Side-by-Side Candidate Comparison &amp; Debrief Agent
+                    Side-by-Side Candidate Comparison
                   </h3>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-[#6743ee] uppercase">
-                    Agent Calibration
+                  <span aria-hidden="true">·</span>
+                  <span className="font-medium text-indigo-700">
+                    {selectedComparisonSnapshots.length} Selected
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Select 2 to 4 candidates to contrast interview scores, competency rubrics, auto-captured notes, and final hiring verdicts side-by-side.
+                  Compare 2 to 4 candidates with interactive score graphs, an aspect-by-aspect table, auto-notes, and hiring verdicts.
                 </p>
               </div>
             </div>
@@ -3018,53 +3034,130 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                 type="button"
                 disabled={isComparingCandidates || selectedComparisonSnapshots.length < 2}
                 onClick={() => void handleRunSideBySideComparison()}
-                className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs disabled:opacity-60 cursor-pointer"
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-2xs disabled:opacity-60 cursor-pointer"
               >
                 <Sparkles className={`w-3.5 h-3.5 ${isComparingCandidates ? 'animate-spin' : ''}`} />
                 <span>
                   {isComparingCandidates
                     ? 'Comparing Dossiers...'
-                    : `Run Comparison Agent (${selectedComparisonSnapshots.length})`}
+                    : `Run AI Debrief Comparison (${selectedComparisonSnapshots.length})`}
                 </span>
               </button>
             </div>
           </div>
 
-          {/* Candidate Selection Bar */}
-          <div className="space-y-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
-              Select Candidates to Compare (Min 2, Max 4)
-            </span>
-            <div className="flex flex-wrap gap-2">
-              {comparisonSnapshots.map((snap) => {
-                const isSelected = comparedCandidateIds.includes(snap.candidateId);
-                return (
-                  <button
-                    key={snap.candidateId}
-                    type="button"
-                    onClick={() => handleToggleCompareCandidate(snap.candidateId)}
-                    className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-purple-50 border-[#6743ee] text-slate-900 shadow-2xs'
-                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    <span
-                      className={`w-4 h-4 rounded flex items-center justify-center text-[10px] font-bold ${
-                        isSelected ? 'bg-[#6743ee] text-white' : 'bg-white border border-slate-300'
+          {/* Candidate Selection Bar + Section Display Tabs */}
+          <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+            <div className="space-y-2 flex-1">
+              <span className="text-xs font-semibold text-slate-700 block">
+                Select Candidates to Compare (2 to 4 candidates)
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {comparisonSnapshots.map((snap) => {
+                  const selectedIdx = comparedCandidateIds.indexOf(snap.candidateId);
+                  const isSelected = selectedIdx !== -1;
+                  const seriesColor = isSelected
+                    ? CANDIDATE_CHART_SERIES_COLORS[selectedIdx % CANDIDATE_CHART_SERIES_COLORS.length]
+                    : undefined;
+                  return (
+                    <button
+                      key={snap.candidateId}
+                      type="button"
+                      onClick={() => handleToggleCompareCandidate(snap.candidateId)}
+                      className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-slate-900 border-slate-900 text-white'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
                       }`}
                     >
-                      {isSelected ? <Check className="w-3 h-3" /> : null}
-                    </span>
-                    <span>{snap.candidateName}</span>
-                    <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold text-[#6743ee]">
-                      {snap.compositeScore}%
-                    </span>
-                  </button>
-                );
-              })}
+                      <span
+                        className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+                        style={{
+                          backgroundColor: isSelected ? seriesColor : '#FFFFFF',
+                        }}
+                      />
+                      <span>{snap.candidateName}</span>
+                      <span
+                        className={`font-mono tabular-nums text-[11px] ${
+                          isSelected ? 'text-slate-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {snap.compositeScore}%
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl text-xs font-medium self-start xl:self-auto">
+              {(
+                [
+                  { id: 'all', label: 'All Views' },
+                  { id: 'graphs', label: 'Graphs Only' },
+                  { id: 'matrix', label: 'Aspect Table' },
+                  { id: 'cards', label: 'Candidate Cards' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setCompareDisplayMode(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                    compareDisplayMode === tab.id
+                      ? 'bg-white text-slate-900 font-semibold shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
           </div>
+
+          {/* Plain-English At-a-Glance Summary Strip */}
+          {selectedComparisonSnapshots.length >= 2 &&
+            (() => {
+              const sortedByScore = [...selectedComparisonSnapshots].sort(
+                (a, b) => b.compositeScore - a.compositeScore
+              );
+              const leader = sortedByScore[0];
+              const runnerUp = sortedByScore[1];
+              const margin = leader.compositeScore - runnerUp.compositeScore;
+              const highestTech = [...selectedComparisonSnapshots].sort(
+                (a, b) => b.ratings.technicalDepth - a.ratings.technicalDepth
+              )[0];
+              const highestComm = [...selectedComparisonSnapshots].sort(
+                (a, b) => b.ratings.communicationClarity - a.ratings.communicationClarity
+              )[0];
+
+              return (
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Quick Takeaway:{' '}
+                      {margin === 0
+                        ? `${leader.candidateName} and ${runnerUp.candidateName} are tied at ${leader.compositeScore}% overall.`
+                        : `${leader.candidateName} leads overall at ${leader.compositeScore}% (${margin} pts ahead of ${runnerUp.candidateName}).`}
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      Strongest technical depth:{' '}
+                      <strong className="text-slate-800">{highestTech.candidateName}</strong> (
+                      <span className="tabular-nums">{highestTech.ratings.technicalDepth.toFixed(1)}/10</span>
+                      ) · Strongest communication:{' '}
+                      <strong className="text-slate-800">{highestComm.candidateName}</strong> (
+                      <span className="tabular-nums">
+                        {highestComm.ratings.communicationClarity.toFixed(1)}/10
+                      </span>
+                      ).
+                    </p>
+                  </div>
+                  <div className="text-xs font-medium text-slate-500 shrink-0 tabular-nums">
+                    Comparing {selectedComparisonSnapshots.length} candidates across 5 competencies
+                  </div>
+                </div>
+              );
+            })()}
 
           {comparisonNotice && (
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-3">
@@ -3083,15 +3176,15 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
           {/* AI Comparison Summary Banner */}
           {comparisonReport && (
-            <div className="p-5 rounded-2xl bg-gradient-to-br from-purple-50/80 via-white to-indigo-50/70 border border-purple-200 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-100 pb-3">
+            <div className="p-5 rounded-2xl bg-indigo-50/40 border border-indigo-200 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100 pb-3">
                 <div className="flex items-center gap-2">
-                  <Award className="w-4 h-4 text-[#6743ee]" />
+                  <Award className="w-4 h-4 text-indigo-700" />
                   <h4 className="font-bold text-slate-900 text-sm">
                     Top Recommendation: {comparisonReport.topRecommendedCandidateName}
                   </h4>
                 </div>
-                <span className="px-2.5 py-0.5 rounded-full bg-purple-100 text-[#6743ee] text-[10px] font-bold">
+                <span className="text-xs font-medium text-indigo-700">
                   {comparisonReport.engine}
                 </span>
               </div>
@@ -3103,18 +3196,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                 {comparisonReport.dimensionWinners.map((dw, idx) => (
                   <div key={idx} className="p-3 bg-white border border-slate-200 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                    <span className="text-[11px] font-semibold text-slate-500 block">
                       {dw.dimension}
                     </span>
-                    <span className="font-bold text-[#6743ee] block">{dw.winnerName}</span>
+                    <span className="font-bold text-indigo-700 block">{dw.winnerName}</span>
                     <span className="text-[11px] text-slate-600 block">{dw.marginNote}</span>
                   </div>
                 ))}
               </div>
 
               {comparisonReport.tieBreakerQuestions.length > 0 && (
-                <div className="p-3.5 bg-white border border-purple-200/70 rounded-xl text-xs space-y-1.5">
-                  <span className="font-bold text-slate-900 uppercase tracking-wider text-[10px] block">
+                <div className="p-3.5 bg-white border border-indigo-100 rounded-xl text-xs space-y-1.5">
+                  <span className="font-semibold text-slate-900 text-xs block">
                     Suggested Final Tie-Breaker Checks
                   </span>
                   <ul className="list-disc list-inside text-slate-700 space-y-0.5">
@@ -3127,124 +3220,365 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             </div>
           )}
 
-          {/* Side-by-Side Candidate Matrix Grid */}
-          <div
-            className={`grid grid-cols-1 gap-4 ${
-              selectedComparisonSnapshots.length === 2
-                ? 'md:grid-cols-2'
-                : selectedComparisonSnapshots.length === 3
-                  ? 'md:grid-cols-3'
-                  : 'md:grid-cols-2 xl:grid-cols-4'
-            }`}
-          >
-            {selectedComparisonSnapshots.map((snap) => {
-              const isLeader = comparisonReport?.topRecommendedCandidateId === snap.candidateId;
-              const competencyRows = [
-                { label: 'Technical Depth', value: snap.ratings.technicalDepth },
-                { label: 'System Architecture', value: snap.ratings.systemArchitecture },
-                { label: 'Problem Solving Speed', value: snap.ratings.problemSolvingSpeed },
-                { label: 'Communication', value: snap.ratings.communicationClarity },
-                { label: 'Leadership & Culture', value: snap.ratings.cultureAndLeadership },
-              ];
+          {/* Visual Performance & Competency Graphs */}
+          {(compareDisplayMode === 'all' || compareDisplayMode === 'graphs') &&
+            selectedComparisonSnapshots.length >= 2 && (
+              <MultiCandidateInterviewGraphs candidates={selectedComparisonSnapshots} />
+            )}
 
-              return (
-                <div
-                  key={snap.candidateId}
-                  className={`rounded-2xl border p-4 space-y-4 text-xs flex flex-col justify-between ${
-                    isLeader
-                      ? 'border-[#6743ee] bg-purple-50/30 shadow-xs'
-                      : 'border-slate-200 bg-slate-50/60'
-                  }`}
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <h4 className="font-bold text-slate-900 text-sm truncate">
-                            {snap.candidateName}
-                          </h4>
-                          {isLeader && (
-                            <span className="px-1.5 py-0.5 rounded bg-[#6743ee] text-white text-[10px] font-bold">
-                              Leader
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-slate-500 truncate">{snap.role}</p>
-                        <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
-                          {snap.calibratedLevel}
-                        </span>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="text-2xl font-black text-[#6743ee]">
-                          {snap.compositeScore}%
-                        </div>
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
-                          {snap.recommendedOutcome}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Competency Bars */}
-                    <div className="space-y-2">
-                      {competencyRows.map((row) => (
-                        <div key={row.label} className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-slate-600 font-medium">{row.label}</span>
-                            <span className="font-bold text-slate-900">{row.value.toFixed(1)}/10</span>
-                          </div>
-                          <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                            <div
-                              className="h-full bg-[#6743ee] rounded-full"
-                              style={{ width: `${Math.min(100, Math.max(0, row.value * 10))}%` }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-
-                    {/* Strengths & Risks */}
-                    <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5">
-                      <span className="font-bold text-emerald-800 text-[10px] uppercase block">
-                        Top Strengths
-                      </span>
-                      <ul className="list-disc list-inside text-[11px] text-slate-700 space-y-0.5">
-                        {(snap.keyStrengths.length > 0 ? snap.keyStrengths : ['Solid core alignment']).map(
-                          (st, sIdx) => (
-                            <li key={sIdx}>{st}</li>
-                          )
-                        )}
-                      </ul>
-                    </div>
-
-                    <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5">
-                      <span className="font-bold text-amber-800 text-[10px] uppercase block">
-                        Risks &amp; Auto-Notes
-                      </span>
-                      <p className="text-[11px] text-slate-600 leading-relaxed">
-                        {snap.noteExcerpts[0] || snap.finalConclusion}
-                      </p>
-                    </div>
+          {/* Structured Aspect-by-Aspect Comparison Table */}
+          {(compareDisplayMode === 'all' || compareDisplayMode === 'matrix') &&
+            selectedComparisonSnapshots.length >= 2 && (
+              <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-900">
+                      Complete Aspect-by-Aspect Comparison Matrix
+                    </h4>
+                    <p className="text-xs text-slate-500">
+                      Green highlighted cells indicate the highest score on each row.
+                    </p>
                   </div>
-
-                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-semibold text-emerald-700">
-                      Integrity: {snap.integrityTrustIndex}%
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleSelectCandidate(snap.candidateId);
-                        setViewMode('recruiter_console');
-                      }}
-                      className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-800 cursor-pointer"
-                    >
-                      Open Dossier
-                    </button>
-                  </div>
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    {selectedComparisonSnapshots.length} candidates · 10 criteria
+                  </span>
                 </div>
-              );
-            })}
-          </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50/80 border-b border-slate-200">
+                        <th className="p-3.5 font-semibold text-slate-700 w-44 min-w-[170px]">
+                          Evaluation Aspect
+                        </th>
+                        {selectedComparisonSnapshots.map((snap, idx) => (
+                          <th key={snap.candidateId} className="p-3.5 font-semibold text-slate-900 min-w-[190px]">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm shrink-0"
+                                style={{
+                                  backgroundColor:
+                                    CANDIDATE_CHART_SERIES_COLORS[
+                                      idx % CANDIDATE_CHART_SERIES_COLORS.length
+                                    ],
+                                }}
+                              />
+                              <span className="truncate">{snap.candidateName}</span>
+                            </div>
+                            <span className="text-[11px] font-normal text-slate-500 block mt-0.5 truncate">
+                              {snap.role}
+                            </span>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {(() => {
+                        const maxComposite = Math.max(
+                          ...selectedComparisonSnapshots.map((s) => s.compositeScore)
+                        );
+                        const maxIntegrity = Math.max(
+                          ...selectedComparisonSnapshots.map((s) => s.integrityTrustIndex)
+                        );
+                        const ratingRows: Array<{
+                          key: keyof CandidateComparisonSnapshot['ratings'];
+                          label: string;
+                        }> = [
+                          { key: 'technicalDepth', label: 'Technical Depth' },
+                          { key: 'systemArchitecture', label: 'System Architecture' },
+                          { key: 'problemSolvingSpeed', label: 'Problem Solving Speed' },
+                          { key: 'communicationClarity', label: 'Communication Clarity' },
+                          { key: 'cultureAndLeadership', label: 'Leadership & Culture' },
+                        ];
+
+                        return (
+                          <>
+                            <tr>
+                              <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40">
+                                Composite Interview Score
+                              </td>
+                              {selectedComparisonSnapshots.map((snap) => {
+                                const isTop = snap.compositeScore === maxComposite;
+                                return (
+                                  <td
+                                    key={snap.candidateId}
+                                    className={`p-3.5 font-semibold tabular-nums ${
+                                      isTop ? 'bg-emerald-50/60 text-emerald-900' : 'text-slate-900'
+                                    }`}
+                                  >
+                                    <span className="text-sm font-bold">{snap.compositeScore}%</span>
+                                    {isTop && (
+                                      <span className="ml-2 text-[11px] font-semibold text-emerald-700">
+                                        Highest
+                                      </span>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+
+                            <tr>
+                              <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40">
+                                Hiring Verdict &amp; Level
+                              </td>
+                              {selectedComparisonSnapshots.map((snap) => (
+                                <td key={snap.candidateId} className="p-3.5 text-slate-800">
+                                  <div className="font-semibold text-slate-900">
+                                    {snap.recommendedOutcome}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5">
+                                    {snap.calibratedLevel}
+                                  </div>
+                                </td>
+                              ))}
+                            </tr>
+
+                            {ratingRows.map((row) => {
+                              const rowMax = Math.max(
+                                ...selectedComparisonSnapshots.map((s) => s.ratings[row.key])
+                              );
+                              return (
+                                <tr key={row.key}>
+                                  <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40">
+                                    {row.label}
+                                  </td>
+                                  {selectedComparisonSnapshots.map((snap) => {
+                                    const val = snap.ratings[row.key];
+                                    const isTop = val === rowMax;
+                                    return (
+                                      <td
+                                        key={snap.candidateId}
+                                        className={`p-3.5 tabular-nums ${
+                                          isTop
+                                            ? 'bg-emerald-50/60 text-emerald-900 font-semibold'
+                                            : 'text-slate-800'
+                                        }`}
+                                      >
+                                        <span>{val.toFixed(1)} / 10</span>
+                                        <span className="text-[11px] text-slate-500 ml-1.5">
+                                          ({Math.round(val * 10)}%)
+                                        </span>
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              );
+                            })}
+
+                            <tr>
+                              <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40">
+                                Session Integrity Index
+                              </td>
+                              {selectedComparisonSnapshots.map((snap) => {
+                                const isTop = snap.integrityTrustIndex === maxIntegrity;
+                                return (
+                                  <td
+                                    key={snap.candidateId}
+                                    className={`p-3.5 tabular-nums ${
+                                      isTop ? 'bg-emerald-50/50 text-emerald-900 font-semibold' : 'text-slate-800'
+                                    }`}
+                                  >
+                                    {snap.integrityTrustIndex}%
+                                  </td>
+                                );
+                              })}
+                            </tr>
+
+                            <tr>
+                              <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40 align-top">
+                                Key Strengths
+                              </td>
+                              {selectedComparisonSnapshots.map((snap) => (
+                                <td key={snap.candidateId} className="p-3.5 align-top text-slate-700">
+                                  <ul className="list-disc list-inside space-y-1 text-[11px]">
+                                    {(snap.keyStrengths.length > 0
+                                      ? snap.keyStrengths
+                                      : ['Solid baseline alignment']
+                                    )
+                                      .slice(0, 3)
+                                      .map((st, sIdx) => (
+                                        <li key={sIdx}>{st}</li>
+                                      ))}
+                                  </ul>
+                                </td>
+                              ))}
+                            </tr>
+
+                            <tr>
+                              <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40 align-top">
+                                Risks &amp; Follow-up Probes
+                              </td>
+                              {selectedComparisonSnapshots.map((snap) => (
+                                <td key={snap.candidateId} className="p-3.5 align-top text-slate-700">
+                                  {snap.areasToProbeOrRisks && snap.areasToProbeOrRisks.length > 0 ? (
+                                    <ul className="list-disc list-inside space-y-1 text-[11px] text-amber-900">
+                                      {snap.areasToProbeOrRisks.slice(0, 3).map((risk, rIdx) => (
+                                        <li key={rIdx}>{risk}</li>
+                                      ))}
+                                    </ul>
+                                  ) : (
+                                    <span className="text-[11px] text-slate-500">
+                                      No major risk flags logged
+                                    </span>
+                                  )}
+                                </td>
+                              ))}
+                            </tr>
+
+                            <tr>
+                              <td className="p-3.5 font-medium text-slate-700 bg-slate-50/40 align-top">
+                                Auto-Notes &amp; Debrief Summary
+                              </td>
+                              {selectedComparisonSnapshots.map((snap) => (
+                                <td
+                                  key={snap.candidateId}
+                                  className="p-3.5 align-top text-[11px] text-slate-600 leading-relaxed"
+                                >
+                                  {snap.noteExcerpts[0] || snap.finalConclusion}
+                                </td>
+                              ))}
+                            </tr>
+                          </>
+                        );
+                      })()}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+          {/* Side-by-Side Candidate Dossier Cards */}
+          {(compareDisplayMode === 'all' || compareDisplayMode === 'cards') && (
+            <div
+              className={`grid grid-cols-1 gap-4 ${
+                selectedComparisonSnapshots.length === 2
+                  ? 'md:grid-cols-2'
+                  : selectedComparisonSnapshots.length === 3
+                    ? 'md:grid-cols-3'
+                    : 'md:grid-cols-2 xl:grid-cols-4'
+              }`}
+            >
+              {selectedComparisonSnapshots.map((snap, idx) => {
+                const isLeader = comparisonReport?.topRecommendedCandidateId === snap.candidateId;
+                const accentColor =
+                  CANDIDATE_CHART_SERIES_COLORS[idx % CANDIDATE_CHART_SERIES_COLORS.length];
+                const competencyRows = [
+                  { label: 'Technical Depth', value: snap.ratings.technicalDepth },
+                  { label: 'System Architecture', value: snap.ratings.systemArchitecture },
+                  { label: 'Problem Solving Speed', value: snap.ratings.problemSolvingSpeed },
+                  { label: 'Communication', value: snap.ratings.communicationClarity },
+                  { label: 'Leadership & Culture', value: snap.ratings.cultureAndLeadership },
+                ];
+
+                return (
+                  <div
+                    key={snap.candidateId}
+                    className={`rounded-2xl border p-4 space-y-4 text-xs flex flex-col justify-between ${
+                      isLeader
+                        ? 'border-indigo-400 bg-indigo-50/20 shadow-2xs'
+                        : 'border-slate-200 bg-slate-50/60'
+                    }`}
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className="w-2.5 h-2.5 rounded-sm shrink-0"
+                              style={{ backgroundColor: accentColor }}
+                            />
+                            <h4 className="font-bold text-slate-900 text-sm truncate">
+                              {snap.candidateName}
+                            </h4>
+                            {isLeader && (
+                              <span className="text-[11px] font-semibold text-indigo-700">
+                                · Top Pick
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate mt-0.5">{snap.role}</p>
+                          <span className="text-[11px] text-slate-500 block mt-0.5">
+                            {snap.calibratedLevel}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="text-2xl font-bold text-slate-900 tabular-nums">
+                            {snap.compositeScore}%
+                          </div>
+                          <span className="text-[11px] font-semibold text-emerald-700">
+                            {snap.recommendedOutcome}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Competency Bars */}
+                      <div className="space-y-2">
+                        {competencyRows.map((row) => (
+                          <div key={row.label} className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-600 font-medium">{row.label}</span>
+                              <span className="font-bold text-slate-900 tabular-nums">
+                                {row.value.toFixed(1)}/10
+                              </span>
+                            </div>
+                            <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, row.value * 10))}%`,
+                                  backgroundColor: accentColor,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Strengths & Risks */}
+                      <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5">
+                        <span className="font-semibold text-emerald-800 text-[11px] block">
+                          Top Strengths
+                        </span>
+                        <ul className="list-disc list-inside text-[11px] text-slate-700 space-y-0.5">
+                          {(snap.keyStrengths.length > 0
+                            ? snap.keyStrengths
+                            : ['Solid core alignment']
+                          ).map((st, sIdx) => (
+                            <li key={sIdx}>{st}</li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5">
+                        <span className="font-semibold text-amber-800 text-[11px] block">
+                          Risks &amp; Auto-Notes
+                        </span>
+                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                          {snap.noteExcerpts[0] || snap.finalConclusion}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-emerald-700 tabular-nums">
+                        Integrity: {snap.integrityTrustIndex}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSelectCandidate(snap.candidateId);
+                          setViewMode('recruiter_console');
+                        }}
+                        className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-semibold text-slate-800 cursor-pointer"
+                      >
+                        Open Dossier
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -5462,136 +5796,151 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[11px]">
-                      {(
-                        [
-                          { id: 'auto', label: 'Auto Verdict' },
-                          { id: 'pass_invite', label: 'Pass Invite' },
-                          { id: 'constructive_rejection', label: 'Constructive Close' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setFollowUpIntent(opt.id);
-                            hasUserEditedEmailRef.current = false;
-                            void handleGenerateFollowUpEmail(opt.id, conclusionSummary, true);
+                    {canSendOutreach && (
+                      <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[11px]">
+                        {(
+                          [
+                            { id: 'auto', label: 'Auto Verdict' },
+                            { id: 'pass_invite', label: 'Pass Invite' },
+                            { id: 'constructive_rejection', label: 'Constructive Close' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setFollowUpIntent(opt.id);
+                              hasUserEditedEmailRef.current = false;
+                              void handleGenerateFollowUpEmail(opt.id, conclusionSummary, true);
+                            }}
+                            className={`px-2 py-1 rounded font-bold cursor-pointer transition-colors ${
+                              followUpIntent === opt.id
+                                ? 'bg-white text-[#6743ee] shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {!canSendOutreach ? (
+                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 space-y-1.5">
+                      <p className="font-semibold text-slate-800">
+                        Interviewer Access Notice
+                      </p>
+                      <p>
+                        You are signed in as an <strong>{userRole === 'interviewer' ? 'Interviewer' : 'Restricted Member'}</strong>. Your scorecard and notes are saved for the hiring panel, while candidate outcome emails and stage decisions are sent by Recruiters &amp; Admins.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {followUpEmailNotice && (
+                        <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-center justify-between gap-2">
+                          <span>{followUpEmailNotice}</span>
+                          <button
+                            type="button"
+                            onClick={() => setFollowUpEmailNotice(null)}
+                            className="font-bold text-amber-800 shrink-0 cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
+
+                      {followUpEmailSentInfo && (
+                        <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 font-semibold">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <span>
+                              Sent via Gmail to {followUpEmailSentInfo.to} at {followUpEmailSentInfo.sentAt} (ID:{' '}
+                              {followUpEmailSentInfo.messageId})
+                            </span>
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                            Candidate Recipient Email
+                          </label>
+                          <input
+                            type="email"
+                            value={followUpEmailTo}
+                            onChange={(e) => setFollowUpEmailTo(e.target.value)}
+                            placeholder="candidate@company.com"
+                            className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                            Email Subject
+                          </label>
+                          <input
+                            type="text"
+                            value={followUpEmailSubject}
+                            onChange={(e) => {
+                              hasUserEditedEmailRef.current = true;
+                              setFollowUpEmailSubject(e.target.value);
+                            }}
+                            placeholder="Interview Follow-Up & Next Steps"
+                            className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                          Personalized Follow-Up Message
+                        </label>
+                        <textarea
+                          rows={5}
+                          value={followUpEmailBody}
+                          onChange={(e) => {
+                            hasUserEditedEmailRef.current = true;
+                            setFollowUpEmailBody(e.target.value);
                           }}
-                          className={`px-2 py-1 rounded font-bold cursor-pointer transition-colors ${
-                            followUpIntent === opt.id
-                              ? 'bg-white text-[#6743ee] shadow-2xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
+                          className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-800 leading-relaxed focus:outline-none focus:border-[#6743ee]"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isDraftingFollowUpEmail}
+                          onClick={() => {
+                            hasUserEditedEmailRef.current = false;
+                            void handleGenerateFollowUpEmail(followUpIntent, conclusionSummary, true);
+                          }}
+                          className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-[#6743ee] border border-purple-200 rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
                         >
-                          {opt.label}
+                          <Sparkles className={`w-3.5 h-3.5 ${isDraftingFollowUpEmail ? 'animate-spin' : ''}`} />
+                          <span>
+                            {isDraftingFollowUpEmail ? 'Agent Drafting...' : 'Regenerate Agent Draft'}
+                          </span>
                         </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  {followUpEmailNotice && (
-                    <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-center justify-between gap-2">
-                      <span>{followUpEmailNotice}</span>
-                      <button
-                        type="button"
-                        onClick={() => setFollowUpEmailNotice(null)}
-                        className="font-bold text-amber-800 shrink-0 cursor-pointer"
-                      >
-                        Dismiss
-                      </button>
-                    </div>
+                        <button
+                          type="button"
+                          disabled={isSendingFollowUpGmail || !followUpEmailBody.trim()}
+                          onClick={() => void handleSendConclusionEmailViaGmail()}
+                          className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs disabled:opacity-60 cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>
+                            {isSendingFollowUpGmail
+                              ? 'Sending via Gmail...'
+                              : gmailAccessToken
+                                ? 'One-Click Send via Gmail'
+                                : 'Connect Gmail & Send'}
+                          </span>
+                        </button>
+                      </div>
+                    </>
                   )}
-
-                  {followUpEmailSentInfo && (
-                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-center justify-between gap-2">
-                      <span className="flex items-center gap-1.5 font-semibold">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span>
-                          Sent via Gmail to {followUpEmailSentInfo.to} at {followUpEmailSentInfo.sentAt} (ID:{' '}
-                          {followUpEmailSentInfo.messageId})
-                        </span>
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
-                        Candidate Recipient Email
-                      </label>
-                      <input
-                        type="email"
-                        value={followUpEmailTo}
-                        onChange={(e) => setFollowUpEmailTo(e.target.value)}
-                        placeholder="candidate@company.com"
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
-                        Email Subject
-                      </label>
-                      <input
-                        type="text"
-                        value={followUpEmailSubject}
-                        onChange={(e) => {
-                          hasUserEditedEmailRef.current = true;
-                          setFollowUpEmailSubject(e.target.value);
-                        }}
-                        placeholder="Interview Follow-Up & Next Steps"
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
-                      Personalized Follow-Up Message
-                    </label>
-                    <textarea
-                      rows={5}
-                      value={followUpEmailBody}
-                      onChange={(e) => {
-                        hasUserEditedEmailRef.current = true;
-                        setFollowUpEmailBody(e.target.value);
-                      }}
-                      className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-800 leading-relaxed focus:outline-none focus:border-[#6743ee]"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={isDraftingFollowUpEmail}
-                      onClick={() => {
-                        hasUserEditedEmailRef.current = false;
-                        void handleGenerateFollowUpEmail(followUpIntent, conclusionSummary, true);
-                      }}
-                      className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-[#6743ee] border border-purple-200 rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-                    >
-                      <Sparkles className={`w-3.5 h-3.5 ${isDraftingFollowUpEmail ? 'animate-spin' : ''}`} />
-                      <span>
-                        {isDraftingFollowUpEmail ? 'Agent Drafting...' : 'Regenerate Agent Draft'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isSendingFollowUpGmail || !followUpEmailBody.trim()}
-                      onClick={() => void handleSendConclusionEmailViaGmail()}
-                      className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs disabled:opacity-60 cursor-pointer"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>
-                        {isSendingFollowUpGmail
-                          ? 'Sending via Gmail...'
-                          : gmailAccessToken
-                            ? 'One-Click Send via Gmail'
-                            : 'Connect Gmail & Send'}
-                      </span>
-                    </button>
-                  </div>
                 </div>
               </div>
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { LogOut } from 'lucide-react';
+import { Building2, LogOut } from 'lucide-react';
 import { HiringBrief } from '../types';
 
 interface HeaderProps {
@@ -11,6 +11,11 @@ interface HeaderProps {
   isSigningIn?: boolean;
   onSignIn?: () => void;
   onSignOut?: () => void;
+  companyName?: string | null;
+  roleLabel?: string | null;
+  pendingInvitesCount?: number;
+  onOpenCompanyAccounts?: () => void;
+  canResetDemoData?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -22,6 +27,11 @@ export const Header: React.FC<HeaderProps> = ({
   isSigningIn = false,
   onSignIn,
   onSignOut,
+  companyName,
+  roleLabel,
+  pendingInvitesCount = 0,
+  onOpenCompanyAccounts,
+  canResetDemoData = true,
 }) => {
   return (
     <header className="bg-white border-b border-slate-200 px-6 h-14 flex items-center sticky top-0 z-30">
@@ -29,11 +39,12 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Zone 1: Single-line Breadcrumb / Workspace Title */}
         <div className="flex items-center gap-2 text-sm whitespace-nowrap shrink-0">
           <span className="font-bold tracking-tight text-slate-900">TalentFlow</span>
-          {brief && (
+          {(companyName || brief) && (
             <>
               <span className="text-slate-300" aria-hidden="true">/</span>
               <span className="text-slate-600 font-medium truncate max-w-[220px] sm:max-w-md">
-                {brief.job_title} · {brief.company_name}
+                {companyName || brief?.company_name}
+                {brief ? ` · ${brief.job_title}` : ''}
               </span>
             </>
           )}
@@ -42,6 +53,12 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Zone 2: Quiet Workspace Metadata */}
         <div className="hidden md:flex items-center gap-2 text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
           <span>{candidateCount} candidates in pipeline</span>
+          {roleLabel && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-semibold text-indigo-700">{roleLabel}</span>
+            </>
+          )}
           {brief && (
             <>
               <span aria-hidden="true">·</span>
@@ -54,7 +71,23 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Zone 3: Utility & Account Controls */}
         <div className="flex items-center gap-2.5 shrink-0">
-          {onLoadSamples && (
+          {onOpenCompanyAccounts && (
+            <button
+              type="button"
+              onClick={onOpenCompanyAccounts}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Team &amp; Roles</span>
+              {pendingInvitesCount > 0 && (
+                <span className="text-[11px] font-bold text-emerald-700 tabular-nums">
+                  ({pendingInvitesCount})
+                </span>
+              )}
+            </button>
+          )}
+
+          {onLoadSamples && canResetDemoData && (
             <button
               type="button"
               onClick={onLoadSamples}
@@ -106,4 +139,3 @@ export const Header: React.FC<HeaderProps> = ({
     </header>
   );
 };
-

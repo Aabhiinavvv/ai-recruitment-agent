@@ -8,18 +8,21 @@ import {
 } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase';
 
-let cachedGmailAccessToken: string | null = null;
+let cachedWorkspaceAccessToken: string | null = null;
 
 interface AuthContextValue {
   user: User | null;
   idToken: string | null;
   gmailAccessToken: string | null;
+  workspaceAccessToken: string | null;
   authReady: boolean;
   isSigningIn: boolean;
   authError: string | null;
   signInWithGoogle: () => Promise<void>;
   connectGmail: () => Promise<string | null>;
+  connectWorkspace: (forceConsent?: boolean) => Promise<string | null>;
   clearGmailAccessToken: () => void;
+  clearWorkspaceAccessToken: () => void;
   signOutUser: () => Promise<void>;
   clearAuthError: () => void;
 }
@@ -31,7 +34,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
 }) => {
   const [user, setUser] = useState<User | null>(null);
   const [idToken, setIdToken] = useState<string | null>(null);
-  const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
+  const [workspaceAccessToken, setWorkspaceAccessToken] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -49,8 +52,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       } else {
         setIdToken(null);
-        cachedGmailAccessToken = null;
-        setGmailAccessToken(null);
+        cachedWorkspaceAccessToken = null;
+        setWorkspaceAccessToken(null);
       }
       setAuthReady(true);
     });
@@ -66,8 +69,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       const token = await result.user.getIdToken();
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const accessToken = credential?.accessToken || null;
-      cachedGmailAccessToken = accessToken;
-      setGmailAccessToken(accessToken);
+      cachedWorkspaceAccessToken = accessToken;
+      setWorkspaceAccessToken(accessToken);
       setUser(result.user);
       setIdToken(token);
     } catch (err: any) {
@@ -80,9 +83,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   };
 
-  const connectGmail = async (): Promise<string | null> => {
-    if (cachedGmailAccessToken) {
-      return cachedGmailAccessToken;
+  const connectWorkspace = async (forceConsent = false): Promise<string | null> => {
+    if (cachedWorkspaceAccessToken && !forceConsent) {
+      return cachedWorkspaceAccessToken;
     }
     setIsSigningIn(true);
     setAuthError(null);
@@ -93,10 +96,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const accessToken = credential?.accessToken || null;
       if (!accessToken) {
-        throw new Error('Google did not return a Gmail permission token. Please try again.');
+        throw new Error('Google did not return a Workspace permission token. Please try again.');
       }
-      cachedGmailAccessToken = accessToken;
-      setGmailAccessToken(accessToken);
+      cachedWorkspaceAccessToken = accessToken;
+      setWorkspaceAccessToken(accessToken);
       setUser(result.user);
       setIdToken(token);
       return accessToken;
@@ -104,9 +107,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       if (err?.code === 'auth/popup-closed-by-user') {
         return null;
       }
-      console.error('Gmail authorization error:', err);
+      console.error('Workspace authorization error:', err);
       throw new Error(
-        err?.message || 'Could not connect your Gmail account. Please try again.'
+        err?.message || 'Could not connect your Google Workspace account. Please try again.'
       );
     } finally {
       googleAuthProvider.setCustomParameters({});
@@ -114,9 +117,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   };
 
-  const clearGmailAccessToken = () => {
-    cachedGmailAccessToken = null;
-    setGmailAccessToken(null);
+  const connectGmail = async (): Promise<string | null> => connectWorkspace(false);
+
+  const clearWorkspaceAccessToken = () => {
+    cachedWorkspaceAccessToken = null;
+    setWorkspaceAccessToken(null);
   };
 
   const signOutUser = async () => {
@@ -124,8 +129,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       await signOut(auth);
       setUser(null);
       setIdToken(null);
-      cachedGmailAccessToken = null;
-      setGmailAccessToken(null);
+      cachedWorkspaceAccessToken = null;
+      setWorkspaceAccessToken(null);
     } catch (err) {
       console.error('Sign-out error:', err);
     }
@@ -136,13 +141,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       value={{
         user,
         idToken,
-        gmailAccessToken,
+        gmailAccessToken: workspaceAccessToken,
+        workspaceAccessToken,
         authReady,
         isSigningIn,
         authError,
         signInWithGoogle,
         connectGmail,
-        clearGmailAccessToken,
+        connectWorkspace,
+        clearGmailAccessToken: clearWorkspaceAccessToken,
+        clearWorkspaceAccessToken,
         signOutUser,
         clearAuthError: () => setAuthError(null),
       }}

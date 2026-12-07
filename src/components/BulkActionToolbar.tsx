@@ -25,7 +25,8 @@ import {
   Check,
   Send,
   Award,
-  FileText
+  FileText,
+  Trash2
 } from 'lucide-react';
 
 interface BulkActionToolbarProps {
@@ -43,6 +44,7 @@ interface BulkActionToolbarProps {
   onBulkAssignCoding?: (candidateIds: string[]) => void;
   onBulkQueueEmails: (drafts: OutreachDraft[], description: string) => void;
   onLaunchCompare?: (idA: string, idB: string) => void;
+  onBulkDelete?: (candidateIds: string[]) => void;
 }
 
 export const BulkActionToolbar: React.FC<BulkActionToolbarProps> = ({
@@ -60,10 +62,12 @@ export const BulkActionToolbar: React.FC<BulkActionToolbarProps> = ({
   onBulkAssignCoding,
   onBulkQueueEmails,
   onLaunchCompare,
+  onBulkDelete,
 }) => {
   const [showStageDropdown, setShowStageDropdown] = useState<boolean>(false);
   const [showExportDropdown, setShowExportDropdown] = useState<boolean>(false);
   const [showBatchEmailModal, setShowBatchEmailModal] = useState<boolean>(false);
+  const [confirmingBulkDelete, setConfirmingBulkDelete] = useState<boolean>(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
 
   // Batch Email Config State
@@ -421,10 +425,26 @@ export const BulkActionToolbar: React.FC<BulkActionToolbarProps> = ({
               </button>
             )}
 
+            {/* Permanent Candidate Data Deletion */}
+            {hasSelection && onBulkDelete && !confirmingBulkDelete && (
+              <button
+                type="button"
+                onClick={() => setConfirmingBulkDelete(true)}
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-rose-700 text-rose-200 hover:text-white border border-rose-500/40 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+                title="Permanently delete selected candidate records"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Delete</span>
+              </button>
+            )}
+
             {/* Close / Deselect button */}
             <button
               type="button"
-              onClick={onDeselectAll}
+              onClick={() => {
+                setConfirmingBulkDelete(false);
+                onDeselectAll();
+              }}
               className="p-1.5 text-slate-400 hover:text-white hover:bg-white/10 rounded-lg transition-colors ml-0.5 cursor-pointer"
               title="Clear candidate selection"
             >
@@ -432,6 +452,37 @@ export const BulkActionToolbar: React.FC<BulkActionToolbarProps> = ({
             </button>
           </div>
         </div>
+        )}
+
+        {/* Inline Bulk Delete Confirmation Bar */}
+        {hasSelection && confirmingBulkDelete && onBulkDelete && (
+          <div className="mt-1.5 px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-950">
+            <span>
+              Permanently delete <strong>{selectedCount}</strong> candidate record
+              {selectedCount === 1 ? '' : 's'} and associated scheduled interviews? This cannot be undone.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmingBulkDelete(false)}
+                className="px-3 py-1 bg-white border border-rose-200 hover:bg-rose-100/60 text-slate-700 rounded-lg font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const deletedCount = selectedCount;
+                  onBulkDelete(selectedCandidateIds);
+                  setConfirmingBulkDelete(false);
+                  showToast(`Deleted ${deletedCount} candidate record(s)`);
+                }}
+                className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-semibold cursor-pointer"
+              >
+                Confirm Delete ({selectedCount})
+              </button>
+            </div>
+          </div>
         )}
 
         {/* Temporary Feedback Notification Toast */}

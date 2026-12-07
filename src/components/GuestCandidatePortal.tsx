@@ -97,6 +97,11 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
   const [pasteCount, setPasteCount] = useState<number>(0);
   const [integrityEvents, setIntegrityEvents] = useState<GuestIntegrityEvent[]>([]);
 
+  // Candidate Privacy & Consent
+  const [consentAutoEval, setConsentAutoEval] = useState<boolean>(false);
+  const [consentTalentPool, setConsentTalentPool] = useState<boolean>(false);
+  const [consentTimestampIso, setConsentTimestampIso] = useState<string | null>(null);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<any>(null);
@@ -253,6 +258,12 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
   };
 
   const handleStartAssessment = async () => {
+    if (!consentAutoEval) {
+      setErrorMsg('Please confirm automated assessment consent above before beginning.');
+      return;
+    }
+    setErrorMsg(null);
+    setConsentTimestampIso(new Date().toISOString());
     if (!isCameraActive) {
       await enableCameraAndMic();
     }
@@ -349,6 +360,12 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
           pasteCount,
           cameraVerified,
           events: integrityEvents,
+        },
+        consent: {
+          automatedEvaluation: consentAutoEval,
+          recordingAndTranscript: cameraVerified || isCameraActive,
+          talentPoolRetention: consentTalentPool,
+          consentedAt: consentTimestampIso || new Date().toISOString(),
         },
       });
       setReceiptCode(receipt.receiptCode);
@@ -658,13 +675,52 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
                 </div>
               </div>
 
+              {/* Explicit Candidate Privacy & Consent Checkboxes */}
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs text-slate-700">
+                <div className="font-bold text-slate-900 text-[11px] uppercase tracking-wider">
+                  Candidate Consent &amp; Data Notice
+                </div>
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={consentAutoEval}
+                    onChange={(e) => setConsentAutoEval(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-[#6743ee] focus:ring-[#6743ee]"
+                  />
+                  <span>
+                    <strong className="text-slate-900">Required:</strong> I consent to automated AI
+                    evaluation of my interview responses, code runs, and session integrity metrics
+                    by {session.companyName} for this role. You may request deletion or withdraw
+                    consent at any time.
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={consentTalentPool}
+                    onChange={(e) => setConsentTalentPool(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-[#6743ee] focus:ring-[#6743ee]"
+                  />
+                  <span>
+                    <strong className="text-slate-900">Optional:</strong> Retain my assessment
+                    profile within {session.companyName}&apos;s data retention limit for matching
+                    future roles.
+                  </span>
+                </label>
+              </div>
+
               <button
                 type="button"
+                disabled={!consentAutoEval}
                 onClick={() => void handleStartAssessment()}
-                className="w-full py-3 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold shadow-md flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                className="w-full py-3 bg-[#6743ee] hover:bg-[#5637d2] disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-xl text-xs font-bold shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed transition-colors"
               >
                 <Play className="w-4 h-4 fill-white" />
-                <span>Start Locked Assessment</span>
+                <span>
+                  {consentAutoEval
+                    ? 'Start Locked Assessment'
+                    : 'Confirm Consent Above to Start Assessment'}
+                </span>
               </button>
             </div>
 

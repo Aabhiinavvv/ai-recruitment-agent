@@ -31,10 +31,12 @@
     "tsx": "^4.23.15"
   },
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@tailwindcss/vite": "^4.1.0",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^10.16.0",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.7.3",
     "vite": "^6.2.0"

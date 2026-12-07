@@ -1,5 +1,6 @@
 import type {
   GuestAnswerRecord,
+  GuestConsentRecord,
   GuestIntegrityReport,
   GuestInviteSummary,
   GuestPortalQuestion,
@@ -217,6 +218,7 @@ export async function submitGuestPortalAssessmentApi(
     durationSeconds: number;
     answers: GuestAnswerRecord[];
     integrity: Omit<GuestIntegrityReport, 'trustIndex' | 'status'>;
+    consent?: GuestConsentRecord;
   }
 ): Promise<{ ok: boolean; receiptCode: string; submittedAt: string }> {
   const res = await fetch(`/api/guest-portal/${encodeURIComponent(token)}/submit`, {
