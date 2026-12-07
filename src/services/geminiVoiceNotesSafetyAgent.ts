@@ -217,7 +217,6 @@ export async function runVoiceNotesSafetyAgentWithGemini(
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema,
-          temperature: 0.2,
         },
       })
     );

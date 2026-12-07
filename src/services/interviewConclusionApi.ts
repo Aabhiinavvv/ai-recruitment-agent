@@ -1,4 +1,9 @@
 import type { AutoInterviewNoteItem, InterviewConclusionSummary } from '../types';
+import {
+  buildAgentCacheKey,
+  getCachedAgentOutput,
+  setCachedAgentOutput,
+} from './agentResponseCache';
 
 export interface RequestInterviewConclusionPayload {
   candidateName: string;
@@ -26,6 +31,15 @@ export async function fetchAIInterviewConclusion(
   autoNotes: AutoInterviewNoteItem[];
   conclusion: InterviewConclusionSummary;
 }> {
+  const cacheKey = buildAgentCacheKey('interview_conclusion', payload);
+  const cached = getCachedAgentOutput<{
+    autoNotes: AutoInterviewNoteItem[];
+    conclusion: InterviewConclusionSummary;
+  }>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const response = await fetch('/api/ai/interview-conclusion', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -42,8 +56,10 @@ export async function fetchAIInterviewConclusion(
     throw new Error(data.error || 'Failed to synthesize AI interview notes and conclusion.');
   }
 
-  return {
+  const result = {
     autoNotes: Array.isArray(data.autoNotes) ? data.autoNotes : [],
     conclusion: data.conclusion,
   };
+  setCachedAgentOutput(cacheKey, result);
+  return result;
 }

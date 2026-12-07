@@ -44,6 +44,7 @@ import {
   runFollowUpEmailAgentWithGemini,
   runSideBySideComparisonAgentWithGemini,
 } from './src/services/geminiDebriefFollowUpAgent.ts';
+import { runAgentMeshDiagnostics } from './src/services/agentOrchestraDiagnostics.ts';
 import type {
   GuestAnswerRecord,
   GuestIntegrityEvent,
@@ -129,6 +130,29 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/agents/health', async (_req, res) => {
+    try {
+      const report = await runAgentMeshDiagnostics({ runLiveGeminiProbe: false });
+      res.json(report);
+    } catch (error) {
+      console.error('GET /api/agents/health failed:', error);
+      res.status(500).json({ error: 'Failed to check agent orchestra health.' });
+    }
+  });
+
+  app.post('/api/agents/test', async (req, res) => {
+    try {
+      const report = await runAgentMeshDiagnostics({
+        runLiveGeminiProbe: true,
+        forceRefresh: Boolean(req.body?.forceRefresh),
+      });
+      res.json(report);
+    } catch (error) {
+      console.error('POST /api/agents/test failed:', error);
+      res.status(500).json({ error: 'Failed to execute live agent diagnostics test.' });
+    }
   });
 
   app.get('/api/workspace', requireAuth, async (req: AuthRequest, res) => {

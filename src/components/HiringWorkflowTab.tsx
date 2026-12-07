@@ -38,6 +38,10 @@ import {
   AutonomousCommandCenter,
   ExecutedDirectiveLogItem,
 } from './AutonomousCommandCenter';
+import type {
+  AgentMeshHealthReport,
+  MasterOrchestraRunReport,
+} from '../services/masterOrchestraApi';
 import { CandidateResumeInsightsPanel } from './CandidateResumeInsightsPanel';
 import { CandidateATSScorePanel } from './CandidateATSScorePanel';
 import { TeamSkillsGapAnalysis } from './TeamSkillsGapAnalysis';
@@ -118,6 +122,16 @@ interface HiringWorkflowTabProps {
   guestInvites?: GuestInviteSummary[];
   onRegisterGuestInvite?: (invite: GuestInviteSummary) => void;
   onIncrementAutopilotActions?: (count?: number) => void;
+  agentMeshHealth?: AgentMeshHealthReport | null;
+  isTestingAgents?: boolean;
+  onRunAgentsTest?: () => void;
+  masterOrchestraReportExternal?: MasterOrchestraRunReport | null;
+  isRunningOrchestraExternal?: boolean;
+  orchestraErrorExternal?: string | null;
+  onDismissOrchestraErrorExternal?: () => void;
+  executedDirectivesExternal?: ExecutedDirectiveLogItem[];
+  onRunMasterOrchestraExternal?: () => void;
+  onOpenOrchestraHub?: () => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -161,6 +175,16 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   guestInvites: controlledGuestInvites,
   onRegisterGuestInvite,
   onIncrementAutopilotActions,
+  agentMeshHealth,
+  isTestingAgents,
+  onRunAgentsTest,
+  masterOrchestraReportExternal,
+  isRunningOrchestraExternal,
+  orchestraErrorExternal,
+  onDismissOrchestraErrorExternal,
+  executedDirectivesExternal,
+  onRunMasterOrchestraExternal,
+  onOpenOrchestraHub,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
 
@@ -2219,14 +2243,19 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         isGmailConnected={Boolean(gmailAccessToken)}
         userEmail={user?.email}
         candidateCount={candidates.length}
-        isRunning={isRunningAutopilot}
-        error={autopilotError}
-        onDismissError={() => setAutopilotError(null)}
-        onRunFullSystemAutopilot={handleRunFullSystemAutopilot}
-        lastRunResult={lastAutopilotResult}
-        executedDirectives={executedDirectives}
+        isRunning={isRunningOrchestraExternal ?? isRunningAutopilot}
+        error={orchestraErrorExternal !== undefined ? orchestraErrorExternal : autopilotError}
+        onDismissError={onDismissOrchestraErrorExternal ?? (() => setAutopilotError(null))}
+        onRunFullSystemAutopilot={onRunMasterOrchestraExternal ?? handleRunFullSystemAutopilot}
+        lastRunResult={masterOrchestraReportExternal?.pipelineResult ?? lastAutopilotResult}
+        executedDirectives={executedDirectivesExternal ?? executedDirectives}
         recentAutoActionsNotice={recentAutoActionsNotice}
         guestInvites={effectiveGuestInvites}
+        agentMeshHealth={agentMeshHealth}
+        isTestingAgents={isTestingAgents}
+        onTestAllAgents={onRunAgentsTest}
+        masterReport={masterOrchestraReportExternal}
+        onOpenOrchestraHub={onOpenOrchestraHub}
       />
 
       {/* Workspace Section Tabs */}

@@ -1,4 +1,9 @@
 import type { ResumeAIInsights } from '../types';
+import {
+  buildAgentCacheKey,
+  getCachedAgentOutput,
+  setCachedAgentOutput,
+} from './agentResponseCache';
 
 export interface ResumeInsightsRequest {
   candidateName: string;
@@ -15,6 +20,18 @@ export async function generateResumeAIInsights(
   payload: ResumeInsightsRequest,
   idToken?: string | null
 ): Promise<ResumeAIInsights> {
+  const cacheKey = buildAgentCacheKey('resume_insights', {
+    candidateName: payload.candidateName,
+    targetRole: payload.targetRole,
+    overallScore: payload.overallScore,
+    requiredSkills: payload.requiredSkills,
+    resumeText: payload.resumeText.slice(0, 4000),
+  });
+  const cached = getCachedAgentOutput<ResumeAIInsights>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -32,5 +49,7 @@ export async function generateResumeAIInsights(
   if (!response.ok) {
     throw new Error(data?.error || `AI analysis failed (${response.status})`);
   }
-  return data.insights as ResumeAIInsights;
+  const insights = data.insights as ResumeAIInsights;
+  setCachedAgentOutput(cacheKey, insights);
+  return insights;
 }

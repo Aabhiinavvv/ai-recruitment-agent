@@ -8,6 +8,12 @@ import type {
   SandboxExecutionResult,
 } from './onlineInterviewService';
 
+import {
+  buildAgentCacheKey,
+  getCachedAgentOutput,
+  setCachedAgentOutput,
+} from './agentResponseCache';
+
 export type {
   ExecutableUnitTestCase,
   ExecutedUnitTestResult,
@@ -30,10 +36,26 @@ export async function requestRealCodeSandboxRun(payload: {
   candidateName?: string;
   runAgentReview?: boolean;
 }): Promise<RunCodeSandboxResponse> {
+  // Always execute code deterministically in the real Node VM; cache only the optional AI review
+  const reviewCacheKey = payload.runAgentReview
+    ? buildAgentCacheKey('code_review', {
+        code: payload.code,
+        language: payload.language,
+        questionPrompt: payload.questionPrompt,
+        testIds: (payload.testCases || []).map((t) => `${t.id}:${t.expected}`),
+      })
+    : null;
+  const cachedReview = reviewCacheKey
+    ? getCachedAgentOutput<CodeVerifierAgentReport>(reviewCacheKey)
+    : null;
+
   const res = await fetch('/api/ai/code-sandbox/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      runAgentReview: cachedReview ? false : payload.runAgentReview,
+    }),
   });
 
   const data = (await res.json().catch(() => ({}))) as Partial<RunCodeSandboxResponse> & {
@@ -44,9 +66,14 @@ export async function requestRealCodeSandboxRun(payload: {
     throw new Error(data.error || 'Real code sandbox execution failed.');
   }
 
+  const finalAgentReport = cachedReview || data.agentReport || null;
+  if (reviewCacheKey && data.agentReport && !cachedReview) {
+    setCachedAgentOutput(reviewCacheKey, data.agentReport);
+  }
+
   return {
     execution: data.execution,
-    agentReport: data.agentReport || null,
+    agentReport: finalAgentReport,
     agentError: data.agentError,
   };
 }
@@ -56,6 +83,16 @@ export async function requestAgentGeneratedEdgeTests(payload: {
   code: string;
   language: string;
 }): Promise<{ tests: ExecutableUnitTestCase[] }> {
+  const cacheKey = buildAgentCacheKey('edge_tests', {
+    questionPrompt: payload.questionPrompt,
+    language: payload.language,
+    code: payload.code,
+  });
+  const cached = getCachedAgentOutput<{ tests: ExecutableUnitTestCase[] }>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const res = await fetch('/api/ai/code-sandbox/generate-tests', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -71,7 +108,9 @@ export async function requestAgentGeneratedEdgeTests(payload: {
     throw new Error(data.error || 'Failed to generate executable edge-case tests.');
   }
 
-  return { tests: data.tests };
+  const result = { tests: data.tests };
+  setCachedAgentOutput(cacheKey, result);
+  return result;
 }
 
 /**

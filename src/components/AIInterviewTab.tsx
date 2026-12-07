@@ -147,6 +147,10 @@ interface AIInterviewTabProps {
   isSystemAutopilot?: boolean;
   sharedGuestInvites?: GuestInviteSummary[];
   onRegisterGuestInvite?: (invite: GuestInviteSummary) => void;
+  requestedViewMode?: {
+    mode: 'recruiter_console' | 'async_candidate_portal' | 'practice_interview' | 'compare_candidates';
+    nonce: number;
+  } | null;
 }
 
 type InterviewPhase = 'lobby' | 'in_progress' | 'completed';
@@ -172,11 +176,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   isSystemAutopilot = true,
   sharedGuestInvites,
   onRegisterGuestInvite,
+  requestedViewMode,
 }) => {
   const { user, idToken, gmailAccessToken, connectGmail, clearGmailAccessToken } = useAuth();
 
   // Top-level View Mode: Recruiter Console vs Asynchronous Candidate Self-Serve Portal
   const [viewMode, setViewMode] = useState<ViewMode>('recruiter_console');
+
+  useEffect(() => {
+    if (requestedViewMode?.mode) {
+      setViewMode(requestedViewMode.mode);
+    }
+  }, [requestedViewMode]);
 
   // Candidate selection
   const [activeCandId, setActiveCandId] = useState<string>(

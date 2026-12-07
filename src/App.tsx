@@ -7,17 +7,40 @@ import { ArchitectureTab } from './components/ArchitectureTab';
 import { FairnessModal } from './components/FairnessModal';
 import { ResumeToolsModal } from './components/ResumeToolsModal';
 import { GuestCandidatePortal } from './components/GuestCandidatePortal';
-import { Candidate, HiringBrief, OutreachDraft, AuditEvent, InterviewRoundFeedback, ScheduledInterview, GuestInviteSummary } from './types';
+import {
+  Candidate,
+  HiringBrief,
+  HiringStage,
+  OutreachDraft,
+  AuditEvent,
+  InterviewRoundFeedback,
+  ScheduledInterview,
+  GuestInviteSummary,
+} from './types';
 import { ROLE_REQUIREMENTS, SAMPLE_CANDIDATES } from './data/roles';
 import { recruitmentAgent } from './services/recruitmentAgent';
 import { generateInterviewEmailConfirmation, getFormatDisplayLabel } from './services/interviewSchedulerService';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { AutopilotPolicy, DEFAULT_AUTOPILOT_POLICY } from './services/autopilotOrchestratorApi';
 import {
+  createGuestInviteApi,
   fetchGuestInviteFeedbackApi,
   fetchPreviewGuestInvitesApi,
   fetchRecruiterGuestInvitesApi,
 } from './services/guestPortalApi';
+import {
+  GmailAuthError,
+  isValidEmailAddress,
+  sendCandidateEmailViaGmail,
+} from './services/gmailService';
+import {
+  conductMasterAgentOrchestra,
+  fetchAgentsHealthReport,
+  runLiveAgentsDiagnosticsTest,
+  type AgentMeshHealthReport,
+  type MasterOrchestraRunReport,
+} from './services/masterOrchestraApi';
+import type { ExecutedDirectiveLogItem } from './components/AutonomousCommandCenter';
 import {
   fetchWorkspaceRecords,
   saveAuditEventApi,
@@ -27,6 +50,23 @@ import {
   saveScheduledInterviewApi,
   seedWorkspaceRecordsApi,
 } from './services/workspaceApi';
+
+function resolveCandidateStage(cand: Candidate): HiringStage {
+  if (cand.stage) return cand.stage;
+  if (cand.decision_status?.includes('Not proceeding') || cand.recruiter_decision === 'reject') {
+    return 'Rejected';
+  }
+  if (cand.decision_status?.includes('Hired')) {
+    return 'Offered';
+  }
+  if (cand.current_round === 'coding' || cand.current_round === 'technical') {
+    return 'Technical';
+  }
+  if (cand.current_round === 'hr') {
+    return 'Interview';
+  }
+  return 'Screening';
+}
 
 function createInitialBrief(): HiringBrief {
   const { jd, rubric } = recruitmentAgent.generateJobDescription({
@@ -169,6 +209,8 @@ function AppContent() {
   const {
     user,
     idToken,
+    gmailAccessToken,
+    clearGmailAccessToken,
     authReady,
     isSigningIn,
     authError,
@@ -178,6 +220,10 @@ function AppContent() {
   } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'workflow' | 'interview' | 'architecture'>('workflow');
+  const [interviewViewModeRequest, setInterviewViewModeRequest] = useState<{
+    mode: 'recruiter_console' | 'async_candidate_portal' | 'practice_interview' | 'compare_candidates';
+    nonce: number;
+  } | null>(null);
 
   // AI settings
   const [provider, setProvider] = useState<'Groq' | 'Gemini'>('Gemini');
@@ -204,16 +250,40 @@ function AppContent() {
   const [activeScheduledSessionId, setActiveScheduledSessionId] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
 
-  // Full-System Autonomous Multi-Agent State
+  // Full-System Autonomous Multi-Agent & Master Orchestra State
   const [isSystemAutopilot, setIsSystemAutopilot] = useState<boolean>(true);
   const [autopilotPolicy, setAutopilotPolicy] = useState<AutopilotPolicy>(DEFAULT_AUTOPILOT_POLICY);
   const [autopilotActionsCount, setAutopilotActionsCount] = useState<number>(0);
   const [guestInvites, setGuestInvites] = useState<GuestInviteSummary[]>([]);
   const syncedGuestTokensRef = useRef<Set<string>>(new Set());
 
+  const [agentMeshHealth, setAgentMeshHealth] = useState<AgentMeshHealthReport | null>(null);
+  const [isTestingAgents, setIsTestingAgents] = useState<boolean>(false);
+  const [masterOrchestraReport, setMasterOrchestraReport] = useState<MasterOrchestraRunReport | null>(null);
+  const [isRunningMasterOrchestra, setIsRunningMasterOrchestra] = useState<boolean>(false);
+  const [orchestraError, setOrchestraError] = useState<string | null>(null);
+  const [executedOrchestraDirectives, setExecutedOrchestraDirectives] = useState<
+    ExecutedDirectiveLogItem[]
+  >([]);
+
   const hydratedUidRef = useRef<string | null>(null);
   const suppressNextSyncRef = useRef<boolean>(false);
   const persistedEventCountRef = useRef<number>(0);
+
+  // Passive health check on load
+  useEffect(() => {
+    let cancelled = false;
+    fetchAgentsHealthReport()
+      .then((report) => {
+        if (!cancelled) setAgentMeshHealth(report);
+      })
+      .catch(() => {
+        // non-fatal initial probe
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Update agent config whenever settings change
   useEffect(() => {
@@ -576,6 +646,282 @@ function AppContent() {
     };
   }, [isSystemAutopilot, autopilotPolicy.autoSyncGuestWatchdog, idToken]);
 
+  const handleRunAgentsTest = async () => {
+    if (isTestingAgents) return;
+    setIsTestingAgents(true);
+    setOrchestraError(null);
+    try {
+      const report = await runLiveAgentsDiagnosticsTest(true);
+      setAgentMeshHealth(report);
+      appendAudit(
+        'Agent Diagnostics',
+        `Tested ${report.agents.length} agents (${report.summaryHeadline})`,
+        'System Mesh'
+      );
+    } catch (err: unknown) {
+      setOrchestraError(
+        err instanceof Error ? err.message : 'Failed to run live agent health test.'
+      );
+    } finally {
+      setIsTestingAgents(false);
+    }
+  };
+
+  const handleRunMasterOrchestra = async () => {
+    if (isRunningMasterOrchestra || candidates.length === 0) return;
+    setIsRunningMasterOrchestra(true);
+    setOrchestraError(null);
+
+    try {
+      const activeBrief: HiringBrief = brief || createInitialBrief();
+      const report = await conductMasterAgentOrchestra({
+        brief: activeBrief,
+        candidates,
+        outreachQueue,
+        scheduledInterviews,
+        guestInvites,
+        cutoffScore,
+        autoIssueGuestLinks: autopilotPolicy.autoIssueGuestLinks,
+        autoDraftOutreach: autopilotPolicy.autoDraftOutreach,
+        idToken,
+        recruiterName: user?.displayName || user?.email || 'Hiring Team',
+      });
+
+      setAgentMeshHealth(report.healthReport);
+
+      if (brief && !brief.status.includes('Approved')) {
+        setBrief({
+          ...brief,
+          status: 'Approved by recruiter — publishing integration required',
+        });
+      }
+
+      const directiveMap = new Map(
+        report.pipelineResult.candidateDirectives.map((d) => [d.candidateId, d])
+      );
+      let actionsAppliedCount =
+        report.enrichedCandidateCount + report.codeVerifiedCount;
+
+      const updatedCandidates = report.enrichedCandidates.map((c) => {
+        const dir = directiveMap.get(c.candidate_id);
+        if (!dir) return c;
+        const prevStage = resolveCandidateStage(c);
+        let nextDecisionStatus = c.decision_status;
+        let nextRecruiterDecision = c.recruiter_decision;
+        let nextRound = c.current_round;
+
+        if (dir.targetStage === 'Offered') {
+          nextDecisionStatus = 'Hired by recruiter';
+          nextRecruiterDecision = 'advance';
+        } else if (dir.targetStage === 'Rejected') {
+          nextDecisionStatus = 'Not proceeding (recruiter decision)';
+          nextRecruiterDecision = 'reject';
+        } else if (dir.targetStage === 'Technical') {
+          nextDecisionStatus = 'Advanced by recruiter';
+          nextRecruiterDecision = 'advance';
+          nextRound = 'coding';
+        } else if (dir.targetStage === 'Interview') {
+          nextDecisionStatus = 'Advanced by recruiter';
+          nextRecruiterDecision = 'advance';
+          nextRound = 'technical';
+        }
+
+        let updatedRounds = c.rounds;
+        if (dir.assignCodingChallenge && !c.rounds?.coding?.challenge) {
+          const challenge = recruitmentAgent.generateCodingChallenge(
+            activeBrief.job_title,
+            'Medium'
+          );
+          updatedRounds = {
+            ...c.rounds,
+            coding: {
+              ...c.rounds.coding,
+              challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+              challenge,
+              candidate_submission:
+                c.rounds.coding?.candidate_submission || challenge.starter_code,
+            },
+          };
+        }
+
+        if (
+          prevStage !== dir.targetStage ||
+          (dir.assignCodingChallenge && !c.rounds?.coding?.challenge)
+        ) {
+          actionsAppliedCount += 1;
+        }
+
+        return {
+          ...c,
+          stage: dir.targetStage,
+          decision_status: nextDecisionStatus,
+          recruiter_decision: nextRecruiterDecision,
+          current_round: nextRound,
+          rounds: updatedRounds,
+        };
+      });
+
+      setCandidates(updatedCandidates);
+
+      const completedGuestIds = new Set(
+        guestInvites.filter((g) => g.status === 'completed').map((g) => g.candidateId)
+      );
+      const executionLogs: ExecutedDirectiveLogItem[] = [];
+      const newDrafts: OutreachDraft[] = [];
+
+      for (const dir of report.pipelineResult.candidateDirectives) {
+        const cand = updatedCandidates.find((c) => c.candidate_id === dir.candidateId);
+        if (!cand) continue;
+        const fromStage = resolveCandidateStage(cand);
+
+        const existingActiveLink = guestInvites.find(
+          (i) => i.candidateId === cand.candidate_id && i.status === 'active'
+        )?.portalUrl;
+
+        let mintedUrl: string | undefined = existingActiveLink;
+        if (
+          dir.shouldGenerateGuestLink &&
+          autopilotPolicy.autoIssueGuestLinks &&
+          !existingActiveLink &&
+          !completedGuestIds.has(cand.candidate_id)
+        ) {
+          try {
+            const created = await createGuestInviteApi(
+              {
+                candidateId: cand.candidate_id,
+                candidateName: cand.name,
+                candidateEmail: cand.email,
+                companyName: activeBrief.company_name,
+                targetRole: activeBrief.job_title,
+                roundType: dir.recommendedRoundType,
+                resumeSummary: cand.ai_insights?.briefSummary,
+                candidateSkills:
+                  cand.extracted_skills || Object.keys(cand.skill_scores || {}),
+                missingSkills: cand.missing_skills,
+              },
+              idToken
+            );
+            handleRegisterGuestInvite(created.invite);
+            mintedUrl = created.invite.portalUrl;
+            actionsAppliedCount += 1;
+          } catch {
+            // non-fatal if guest link minting fails
+          }
+        }
+
+        let outreachQueued = false;
+        let gmailSent = false;
+        const alreadyQueued = outreachQueue.some(
+          (d) =>
+            d.candidate_id === cand.candidate_id &&
+            d.type === (dir.outreachType === 'rejection' ? 'rejection' : 'progress')
+        );
+
+        if (
+          dir.shouldQueueOutreach &&
+          autopilotPolicy.autoDraftOutreach &&
+          dir.outreachType !== 'none' &&
+          !alreadyQueued
+        ) {
+          const finalBody = mintedUrl
+            ? dir.outreachBody.includes('[GUEST_PORTAL_LINK]')
+              ? dir.outreachBody.replace('[GUEST_PORTAL_LINK]', mintedUrl)
+              : `${dir.outreachBody}\n\nYour Locked Candidate Interview Link (48h validity):\n${mintedUrl}`
+            : dir.outreachBody.replace('[GUEST_PORTAL_LINK]', '').trim();
+
+          let draftObj: OutreachDraft = {
+            id: `draft-orch-${Date.now()}-${cand.candidate_id}`,
+            type: dir.outreachType === 'rejection' ? 'rejection' : 'progress',
+            candidate_id: cand.candidate_id,
+            candidate_name: cand.name,
+            candidate_email: cand.email,
+            candidate_phone: cand.phone,
+            round_name:
+              dir.recommendedRoundType === 'coding'
+                ? 'coding'
+                : dir.recommendedRoundType === 'behavioral'
+                  ? 'hr'
+                  : 'technical',
+            interview_format: mintedUrl
+              ? `Locked AI Guest Portal (${dir.recommendedRoundType})`
+              : `${dir.targetStage} Stage Update`,
+            subject: dir.outreachSubject,
+            body: finalBody,
+            call_script: `Hi ${cand.name}, calling from ${activeBrief.company_name} with an update on your ${activeBrief.job_title} application.`,
+            availability: mintedUrl ? '48-hour AI Guest Portal' : 'Upcoming weekdays',
+            status: 'Draft — not sent or scheduled',
+            delivery_channel: 'queue',
+          };
+
+          if (
+            autopilotPolicy.autoSendGmailWhenConnected &&
+            gmailAccessToken &&
+            isValidEmailAddress(cand.email)
+          ) {
+            try {
+              const sentRes = await sendCandidateEmailViaGmail({
+                to: cand.email,
+                subject: draftObj.subject,
+                body: draftObj.body,
+                accessToken: gmailAccessToken,
+              });
+              gmailSent = true;
+              draftObj = {
+                ...draftObj,
+                status: 'Sent / Dispatched',
+                sent_at: new Date().toISOString(),
+                reminder_days: 3,
+                response_status: 'waiting',
+                delivery_channel: 'gmail',
+                gmail_message_id: sentRes.id,
+              };
+            } catch (gmailErr) {
+              if (gmailErr instanceof GmailAuthError) {
+                clearGmailAccessToken();
+              }
+            }
+          }
+
+          newDrafts.push(draftObj);
+          outreachQueued = true;
+          actionsAppliedCount += 1;
+        }
+
+        executionLogs.push({
+          candidateId: cand.candidate_id,
+          candidateName: cand.name,
+          fromStage,
+          toStage: dir.targetStage,
+          action: dir.action,
+          rationale: dir.rationale,
+          codingAssigned: Boolean(dir.assignCodingChallenge && !cand.rounds?.coding?.challenge),
+          guestLinkUrl: mintedUrl,
+          outreachQueued,
+          gmailSent,
+        });
+      }
+
+      if (newDrafts.length > 0) {
+        setOutreachQueue((prev) => [...newDrafts, ...prev]);
+      }
+
+      setMasterOrchestraReport(report);
+      setExecutedOrchestraDirectives(executionLogs);
+      setAutopilotActionsCount((n) => n + Math.max(1, actionsAppliedCount));
+      appendAudit(
+        'Master Agent Orchestra',
+        `Completed 5-stage connected orchestra (${report.totalDurationMs}ms, ${executionLogs.length} candidates routed, ${report.enrichedCandidateCount} enriched, ${report.codeVerifiedCount} code verified)`,
+        activeBrief.job_title
+      );
+    } catch (err: unknown) {
+      setOrchestraError(
+        err instanceof Error ? err.message : 'Failed to conduct Master Agent Orchestra.'
+      );
+    } finally {
+      setIsRunningMasterOrchestra(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#f8fafc] text-slate-900">
       <Header
@@ -605,6 +951,7 @@ function AppContent() {
           isSystemAutopilot={isSystemAutopilot}
           onToggleSystemAutopilot={setIsSystemAutopilot}
           autopilotActionsCount={autopilotActionsCount}
+          agentMeshStatus={agentMeshHealth?.overallStatus ?? null}
         />
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto space-y-4">
@@ -663,6 +1010,16 @@ function AppContent() {
               guestInvites={guestInvites}
               onRegisterGuestInvite={handleRegisterGuestInvite}
               onIncrementAutopilotActions={(count = 1) => setAutopilotActionsCount((n) => n + count)}
+              agentMeshHealth={agentMeshHealth}
+              isTestingAgents={isTestingAgents}
+              onRunAgentsTest={handleRunAgentsTest}
+              masterOrchestraReportExternal={masterOrchestraReport}
+              isRunningOrchestraExternal={isRunningMasterOrchestra}
+              orchestraErrorExternal={orchestraError}
+              onDismissOrchestraErrorExternal={() => setOrchestraError(null)}
+              executedDirectivesExternal={executedOrchestraDirectives}
+              onRunMasterOrchestraExternal={handleRunMasterOrchestra}
+              onOpenOrchestraHub={() => setActiveTab('architecture')}
             />
           )}
 
@@ -681,11 +1038,33 @@ function AppContent() {
               isSystemAutopilot={isSystemAutopilot}
               sharedGuestInvites={guestInvites}
               onRegisterGuestInvite={handleRegisterGuestInvite}
+              requestedViewMode={interviewViewModeRequest}
             />
           )}
 
           {activeTab === 'architecture' && (
-            <ArchitectureTab />
+            <ArchitectureTab
+              healthReport={agentMeshHealth}
+              isTestingAgents={isTestingAgents}
+              onRunDiagnosticsTest={handleRunAgentsTest}
+              masterReport={masterOrchestraReport}
+              isRunningOrchestra={isRunningMasterOrchestra}
+              orchestraError={orchestraError}
+              onDismissOrchestraError={() => setOrchestraError(null)}
+              onRunMasterOrchestra={handleRunMasterOrchestra}
+              candidates={candidates}
+              brief={brief}
+              guestInvites={guestInvites}
+              isGmailConnected={Boolean(gmailAccessToken)}
+              onNavigateTab={(tab) => setActiveTab(tab)}
+              onOpenCompareCandidates={() => {
+                setInterviewViewModeRequest({
+                  mode: 'compare_candidates',
+                  nonce: Date.now(),
+                });
+                setActiveTab('interview');
+              }}
+            />
           )}
         </main>
       </div>

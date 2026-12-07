@@ -10,6 +10,11 @@ import type {
   OrchestratorCandidateInput,
 } from './geminiPipelineOrchestrator';
 import { getCandidateATSScore } from './atsScoringEngine';
+import {
+  buildAgentCacheKey,
+  getCachedAgentOutput,
+  setCachedAgentOutput,
+} from './agentResponseCache';
 
 export type {
   AutopilotDirectiveAction,
@@ -114,6 +119,12 @@ export async function runPipelineAutopilotOrchestrator(params: {
     overdueFollowUpCount,
   };
 
+  const cacheKey = buildAgentCacheKey('pipeline_autopilot', payload);
+  const cached = getCachedAgentOutput<PipelineAutopilotResult>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const res = await fetch('/api/ai/autopilot-orchestrator', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -128,5 +139,6 @@ export async function runPipelineAutopilotOrchestrator(params: {
     throw new Error(data.error || 'Failed to run Multi-Agent Pipeline Orchestrator.');
   }
 
+  setCachedAgentOutput(cacheKey, data);
   return data;
 }

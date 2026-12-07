@@ -27,6 +27,7 @@ interface SidebarProps {
   isSystemAutopilot?: boolean;
   onToggleSystemAutopilot?: (enabled: boolean) => void;
   autopilotActionsCount?: number;
+  agentMeshStatus?: 'all_operational' | 'fallback_active' | 'attention_required' | null;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -43,6 +44,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isSystemAutopilot = true,
   onToggleSystemAutopilot,
   autopilotActionsCount = 0,
+  agentMeshStatus = null,
 }) => {
   const [showModelSettings, setShowModelSettings] = useState<boolean>(false);
 
@@ -142,14 +144,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('architecture')}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors text-left whitespace-nowrap cursor-pointer ${
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors text-left whitespace-nowrap cursor-pointer ${
                 activeTab === 'architecture'
                   ? 'bg-indigo-50 text-indigo-700 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
               }`}
             >
-              <Layers className="w-4 h-4 shrink-0" />
-              <span>Workflow Overview</span>
+              <span className="flex items-center gap-2.5">
+                <Layers className="w-4 h-4 shrink-0" />
+                <span>Agent Orchestra</span>
+              </span>
+              {agentMeshStatus && (
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    agentMeshStatus === 'all_operational'
+                      ? 'bg-emerald-500'
+                      : agentMeshStatus === 'fallback_active'
+                        ? 'bg-amber-500'
+                        : 'bg-rose-500'
+                  }`}
+                  title={
+                    agentMeshStatus === 'all_operational'
+                      ? 'All agents verified healthy'
+                      : agentMeshStatus === 'fallback_active'
+                        ? 'Fallback engines active'
+                        : 'Attention required'
+                  }
+                />
+              )}
             </button>
           </nav>
         </div>

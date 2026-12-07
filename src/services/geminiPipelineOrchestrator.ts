@@ -325,7 +325,6 @@ Decision Policies:
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema,
-          temperature: 0.2,
         },
       })
     );

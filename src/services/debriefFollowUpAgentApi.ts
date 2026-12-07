@@ -4,6 +4,12 @@ import type {
   SideBySideComparisonReport,
 } from './geminiDebriefFollowUpAgent';
 
+import {
+  buildAgentCacheKey,
+  getCachedAgentOutput,
+  setCachedAgentOutput,
+} from './agentResponseCache';
+
 export type {
   CandidateComparisonSnapshot,
   DebriefFollowUpEmailResult,
@@ -24,6 +30,12 @@ export async function requestFollowUpEmailAgent(payload: {
   recommendedNextSteps: string[];
   recruiterName?: string;
 }): Promise<DebriefFollowUpEmailResult> {
+  const cacheKey = buildAgentCacheKey('followup_email', payload);
+  const cached = getCachedAgentOutput<DebriefFollowUpEmailResult>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const res = await fetch('/api/ai/debrief-followup-agent/email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -36,7 +48,9 @@ export async function requestFollowUpEmailAgent(payload: {
   if (!res.ok || !data.body || !data.subject) {
     throw new Error(data.error || 'Follow-Up Email Agent request failed.');
   }
-  return data as DebriefFollowUpEmailResult;
+  const result = data as DebriefFollowUpEmailResult;
+  setCachedAgentOutput(cacheKey, result);
+  return result;
 }
 
 export async function requestSideBySideComparisonAgent(payload: {
@@ -44,6 +58,12 @@ export async function requestSideBySideComparisonAgent(payload: {
   companyName: string;
   candidates: CandidateComparisonSnapshot[];
 }): Promise<SideBySideComparisonReport> {
+  const cacheKey = buildAgentCacheKey('cohort_comparison', payload);
+  const cached = getCachedAgentOutput<SideBySideComparisonReport>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const res = await fetch('/api/ai/debrief-followup-agent/compare', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -56,7 +76,9 @@ export async function requestSideBySideComparisonAgent(payload: {
   if (!res.ok || !data.executiveSummary) {
     throw new Error(data.error || 'Side-by-Side Comparison Agent request failed.');
   }
-  return data as SideBySideComparisonReport;
+  const result = data as SideBySideComparisonReport;
+  setCachedAgentOutput(cacheKey, result);
+  return result;
 }
 
 export function buildFallbackFollowUpEmail(params: {
