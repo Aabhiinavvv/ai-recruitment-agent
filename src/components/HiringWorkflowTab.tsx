@@ -106,7 +106,12 @@ import {
   GraduationCap,
   Shield,
   Trash2,
+  ListOrdered,
+  Globe,
 } from 'lucide-react';
+import { BulkResumeShortlistPanel } from './BulkResumeShortlistPanel';
+import { PublicApplyLinkPanel } from './PublicApplyLinkPanel';
+import type { PublicJobApplication, PublicJobPosting } from '../services/publicJobApplyService';
 
 interface HiringWorkflowTabProps {
   brief: HiringBrief | null;
@@ -153,6 +158,17 @@ interface HiringWorkflowTabProps {
     consentStatus: 'granted' | 'pending' | 'withdrawn',
     talentPoolRetention?: boolean
   ) => void;
+  companyId?: string | null;
+  publishedPublicJobs?: PublicJobPosting[];
+  inboundPublicApps?: PublicJobApplication[];
+  isPublishingPublicJob?: boolean;
+  isSyncingPublicApps?: boolean;
+  publicApplyError?: string | null;
+  onPublishPublicJobLink?: (existingSlug?: string) => Promise<PublicJobPosting | null>;
+  onTogglePublicJobActive?: (jobSlug: string, nextActive: boolean) => Promise<void>;
+  onDeletePublicJobLink?: (jobSlug: string) => Promise<void>;
+  onSyncPublicApplications?: () => Promise<number>;
+  onPreviewPublicJobLink?: (companyId: string, jobSlug: string) => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -215,6 +231,17 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   retentionDays = DEFAULT_RETENTION_DAYS,
   onDeleteCandidates,
   onUpdateCandidateConsent,
+  companyId = null,
+  publishedPublicJobs = [],
+  inboundPublicApps = [],
+  isPublishingPublicJob = false,
+  isSyncingPublicApps = false,
+  publicApplyError = null,
+  onPublishPublicJobLink,
+  onTogglePublicJobActive,
+  onDeletePublicJobLink,
+  onSyncPublicApplications,
+  onPreviewPublicJobLink,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
   const canManageCandidates = permissions ? permissions.canManageCandidates : true;
@@ -291,8 +318,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [selectedSkillTag, setSelectedSkillTag] = useState<string | null>(null);
   const [selectedCustomTag, setSelectedCustomTag] = useState<string | null>(null);
 
-  // Pipeline View Mode
-  const [pipelineViewMode, setPipelineViewMode] = useState<'list' | 'kanban' | 'heatmap' | 'compare'>('list');
+  // Pipeline View Mode & Intake Mode
+  const [pipelineViewMode, setPipelineViewMode] = useState<'list' | 'shortlist' | 'kanban' | 'heatmap' | 'compare'>('list');
+  const [intakeMode, setIntakeMode] = useState<'bulk' | 'single'>('bulk');
+  const [lastBulkBatchIds, setLastBulkBatchIds] = useState<string[]>([]);
 
   // Overflow menus & tag input
   const [openMoreMenuId, setOpenMoreMenuId] = useState<string | null>(null);
@@ -1225,6 +1254,59 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     } finally {
       setIsReadingResumeFile(false);
     }
+  };
+
+  // Handle batch-screened resumes from BulkResumeShortlistPanel (updates pipeline + runs throttled AI enrichment)
+  const handleBulkBatchProcessed = (
+    newCandidates: Candidate[],
+    meta: { fileCount: number; skippedCount: number }
+  ) => {
+    if (newCandidates.length === 0) return;
+
+    const sortedNew = [...newCandidates].sort(
+      (a, b) => (Number(b.overall_score) || 0) - (Number(a.overall_score) || 0)
+    );
+    const topCand = sortedNew[0];
+
+    setCandidates((prev) => [...sortedNew, ...prev]);
+    setLastBulkBatchIds(sortedNew.map((c) => c.candidate_id));
+    setStatusFilter('all');
+    setSearchQuery('');
+    setSelectedSkillTag(null);
+    setSelectedCustomTag(null);
+    setJustUploadedCandidateId(topCand.candidate_id);
+    selectCandidate(topCand.candidate_id);
+
+    const activeBrief: HiringBrief = brief || {
+      company_name: companyName,
+      job_title: jobTitle,
+      location,
+      headcount,
+      salary_budget: salaryBudget,
+      timeline,
+      requirements: requirementsText,
+      jd: '',
+      status: 'Approved by recruiter — publishing integration required',
+    };
+
+    if (brief && !brief.status.includes('Approved')) {
+      setBrief({
+        ...brief,
+        status: 'Approved by recruiter — publishing integration required',
+      });
+    }
+
+    appendAudit(
+      'AI Bulk Screener',
+      `Screened ${sortedNew.length} resumes (${meta.skippedCount} skipped) — Top candidate: ${topCand.name} (${topCand.overall_score}%)`,
+      `${activeBrief.job_title}: ${sortedNew.length} Candidates`
+    );
+
+    // Enrich top 5 shortlisted candidates with Gemini deep insights (avoids API burst limits)
+    sortedNew.slice(0, 5).forEach((cand) => {
+      void runResumeAIAnalysis(cand, true);
+    });
+    void runAutonomousIntakeChain(sortedNew.slice(0, 10), activeBrief);
   };
 
   // Handlers
@@ -2252,29 +2334,49 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          {/* Direct 1-Click Upload Resume */}
-          <label
-            className="px-3.5 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            title="Upload a PDF, DOCX, TXT, or Markdown resume to immediately evaluate and view candidate details"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{isReadingResumeFile ? 'Reading Resume...' : 'Upload Resume'}</span>
-            <input
-              type="file"
-              accept=".pdf,.txt,.md,.docx,.doc,.rtf"
-              onChange={handleQuickUploadResume}
-              className="sr-only"
-            />
-          </label>
+          {canManageCandidates && (
+            <>
+              {/* Direct 1-Click Upload Resume */}
+              <label
+                className="px-3.5 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                title="Upload a PDF, DOCX, TXT, or Markdown resume to immediately evaluate and view candidate details"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{isReadingResumeFile ? 'Reading Resume...' : 'Upload Resume'}</span>
+                <input
+                  type="file"
+                  accept=".pdf,.txt,.md,.docx,.doc,.rtf"
+                  onChange={handleQuickUploadResume}
+                  className="sr-only"
+                />
+              </label>
 
-          <button
-            type="button"
-            onClick={() => setWorkspaceSection('intake')}
-            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5 text-slate-500" />
-            Paste Resume
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIntakeMode('bulk');
+                  setWorkspaceSection('intake');
+                }}
+                className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                title="Upload multiple resumes or ZIP archives and rank a candidate shortlist"
+              >
+                <ListOrdered className="w-3.5 h-3.5 text-[#6743ee]" />
+                Bulk &amp; Shortlist
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIntakeMode('single');
+                  setWorkspaceSection('intake');
+                }}
+                className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5 text-slate-500" />
+                Paste Resume
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -2284,6 +2386,28 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           >
             <Calendar className="w-3.5 h-3.5 text-slate-500" />
             Schedule
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspaceSection('brief');
+              setTimeout(() => {
+                document
+                  .getElementById('public-job-apply-link-section')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }, 80);
+            }}
+            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            title="Publish, copy, or inspect external public job apply links and inbound applications"
+          >
+            <Globe className="w-3.5 h-3.5 text-[#6743ee]" />
+            <span>
+              Public Apply Link
+              {publishedPublicJobs.some((j) => j.isActive)
+                ? ` (${publishedPublicJobs.filter((j) => j.isActive).length})`
+                : ''}
+            </span>
           </button>
 
           <button
@@ -2471,6 +2595,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 >
                   {[
                     { id: 'list' as const, label: 'List', icon: ListFilter },
+                    { id: 'shortlist' as const, label: 'Shortlist', icon: ListOrdered },
                     { id: 'kanban' as const, label: 'Board', icon: Kanban },
                     { id: 'heatmap' as const, label: 'Heatmap', icon: Flame },
                     { id: 'compare' as const, label: 'Compare', icon: Scale },
@@ -2497,7 +2622,25 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               </div>
             </div>
 
-            {pipelineViewMode === 'kanban' ? (
+            {pipelineViewMode === 'shortlist' ? (
+              <div className="p-5">
+                <BulkResumeShortlistPanel
+                  mode="pipeline"
+                  brief={brief}
+                  candidates={visibleRoleCandidates}
+                  cutoffScore={cutoffScore}
+                  retentionDays={retentionDays}
+                  canManageCandidates={canManageCandidates}
+                  canScheduleInterviews={canScheduleInterviews}
+                  batchCandidateIds={lastBulkBatchIds}
+                  onBatchProcessed={handleBulkBatchProcessed}
+                  onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}
+                  onOpenScheduler={handleOpenScheduler}
+                  onAdvanceShortlisted={(ids) => handleBulkStageChange('Technical', ids)}
+                  onComparePair={(idA, idB) => handleLaunchCompare(idA, idB)}
+                />
+              </div>
+            ) : pipelineViewMode === 'kanban' ? (
               <div className="p-4">
                 <CandidateKanbanBoard
                   candidates={candidates}
@@ -4166,44 +4309,102 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 2: UPLOAD / PASTE RESUME                                      */}
+      {/* TAB 2: UPLOAD / PASTE RESUME (BULK + SINGLE)                      */}
       {/* ================================================================= */}
       {workspaceSection === 'intake' && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-slate-200">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Upload or Screen Candidate Resume
+                Upload &amp; Screen Candidate Resumes
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Upload a PDF, DOCX, TXT, or Markdown file, paste resume text, or load a sample profile to view full candidate details.
+                Batch-upload up to 30 resumes or a ZIP archive to rank a shortlist, or screen a single resume individually.
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              <label className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
-                <Upload className="w-3.5 h-3.5" />
-                <span>
-                  {isReadingResumeFile ? 'Extracting...' : 'Quick Upload & View Details'}
-                </span>
-                <input
-                  type="file"
-                  accept=".pdf,.txt,.md,.docx,.doc,.rtf"
-                  onChange={handleQuickUploadResume}
-                  className="sr-only"
-                />
-              </label>
-              {(resumeTextInput || candidateNameInput || candidateEmailInput) && (
+            <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+              <div
+                role="group"
+                aria-label="Resume upload mode"
+                className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200"
+              >
                 <button
                   type="button"
-                  onClick={handleClearScreeningForm}
-                  className="px-2.5 py-1.5 text-slate-500 hover:text-slate-800 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                  onClick={() => setIntakeMode('bulk')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    intakeMode === 'bulk'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Clear
+                  <ListOrdered className="w-3.5 h-3.5 text-[#6743ee]" />
+                  <span>Bulk Upload &amp; Shortlist</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setIntakeMode('single')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    intakeMode === 'single'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Single Resume / Paste</span>
+                </button>
+              </div>
+
+              {intakeMode === 'single' && (
+                <>
+                  <label className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {isReadingResumeFile ? 'Extracting...' : 'Quick Upload & View Details'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,.txt,.md,.docx,.doc,.rtf"
+                      onChange={handleQuickUploadResume}
+                      className="sr-only"
+                    />
+                  </label>
+                  {(resumeTextInput || candidateNameInput || candidateEmailInput) && (
+                    <button
+                      type="button"
+                      onClick={handleClearScreeningForm}
+                      className="px-2.5 py-1.5 text-slate-500 hover:text-slate-800 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Clear
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>
+
+          {intakeMode === 'bulk' ? (
+            <BulkResumeShortlistPanel
+              mode="intake"
+              brief={brief}
+              candidates={visibleRoleCandidates}
+              cutoffScore={cutoffScore}
+              retentionDays={retentionDays}
+              canManageCandidates={canManageCandidates}
+              canScheduleInterviews={canScheduleInterviews}
+              batchCandidateIds={lastBulkBatchIds}
+              onBatchProcessed={handleBulkBatchProcessed}
+              onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}
+              onOpenScheduler={handleOpenScheduler}
+              onAdvanceShortlisted={(ids) => handleBulkStageChange('Technical', ids)}
+              onComparePair={(idA, idB) => handleLaunchCompare(idA, idB)}
+              onOpenFullPipeline={() => {
+                setWorkspaceSection('pipeline');
+                setPipelineViewMode('list');
+              }}
+            />
+          ) : (
+            <div className="space-y-6">
 
           {/* Quick-Load Sample Profiles */}
           <div className="space-y-2">
@@ -4455,6 +4656,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               <span>Screen &amp; Schedule Zoom Interview</span>
             </button>
           </div>
+          </div>
+          )}
         </div>
       )}
 
@@ -4625,6 +4828,23 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               )}
             </section>
           )}
+
+          <PublicApplyLinkPanel
+            brief={brief}
+            companyId={companyId}
+            canManageLinks={canEditBrief}
+            publishedJobs={publishedPublicJobs}
+            inboundApplications={inboundPublicApps}
+            isPublishing={isPublishingPublicJob}
+            isSyncingApplications={isSyncingPublicApps}
+            syncError={publicApplyError}
+            onPublishJobLink={onPublishPublicJobLink || (async () => null)}
+            onToggleJobActive={onTogglePublicJobActive || (async () => {})}
+            onDeleteJobLink={onDeletePublicJobLink || (async () => {})}
+            onSyncApplications={onSyncPublicApplications || (async () => 0)}
+            onPreviewJobLink={onPreviewPublicJobLink || (() => {})}
+            onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}
+          />
         </div>
       )}
 

@@ -50,6 +50,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/companies/$(companyId)/invites/$(inviteId);
     }
 
+    function publicJobPath(companyId, jobSlug) {
+      return /databases/$(database)/documents/companies/$(companyId)/publicJobs/$(jobSlug);
+    }
+
     function isActiveCompanyMember(companyId) {
       return isVerifiedUser()
         && exists(memberPath(companyId, request.auth.uid))
@@ -256,6 +260,78 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidPublicJob(data, companyId, jobSlug) {
+      return data.keys().hasAll([
+          'jobSlug', 'companyId', 'companyName', 'jobTitle',
+          'isActive', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'jobSlug', 'companyId', 'companyName', 'jobTitle', 'location',
+          'headcount', 'salaryBudget', 'timeline', 'requirements', 'jd',
+          'isActive', 'retentionDays', 'cutoffScore', 'applicationCount',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.jobSlug)
+        && data.jobSlug == jobSlug
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.jobTitle is string && data.jobTitle.size() >= 2 && data.jobTitle.size() <= 140
+        && (!('location' in data) || (data.location is string && data.location.size() <= 120))
+        && (!('headcount' in data) || (data.headcount is number && data.headcount >= 1 && data.headcount <= 500))
+        && (!('salaryBudget' in data) || (data.salaryBudget is string && data.salaryBudget.size() <= 80))
+        && (!('timeline' in data) || (data.timeline is string && data.timeline.size() <= 80))
+        && (!('requirements' in data) || (data.requirements is string && data.requirements.size() <= 2000))
+        && (!('jd' in data) || (data.jd is string && data.jd.size() <= 15000))
+        && data.isActive is bool
+        && (!('retentionDays' in data) || (data.retentionDays is number && data.retentionDays >= 7 && data.retentionDays <= 365))
+        && (!('cutoffScore' in data) || (data.cutoffScore is number && data.cutoffScore >= 0 && data.cutoffScore <= 100))
+        && (!('applicationCount' in data) || (data.applicationCount is number && data.applicationCount >= 0 && data.applicationCount <= 100000))
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicApplication(data, companyId, applicationId) {
+      return data.keys().hasAll([
+          'applicationId', 'companyId', 'jobSlug', 'jobTitle',
+          'applicantName', 'applicantEmail', 'resumeText',
+          'consentAutomatedEvaluation', 'status', 'submittedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'applicationId', 'companyId', 'jobSlug', 'jobTitle',
+          'applicantName', 'applicantEmail', 'applicantPhone',
+          'linkedinUrl', 'githubUrl', 'portfolioUrl', 'workHighlights',
+          'resumeText', 'sourceFileName',
+          'consentAutomatedEvaluation', 'consentTalentPoolRetention',
+          'retentionDays', 'retentionExpiresAt',
+          'status', 'importedCandidateId', 'submittedAt', 'updatedAt'
+        ])
+        && isValidId(data.applicationId)
+        && data.applicationId == applicationId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && isValidId(data.jobSlug)
+        && data.jobTitle is string && data.jobTitle.size() >= 2 && data.jobTitle.size() <= 140
+        && data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 140
+        && data.applicantEmail is string && data.applicantEmail.size() >= 3 && data.applicantEmail.size() <= 160
+        && (!('applicantPhone' in data) || (data.applicantPhone is string && data.applicantPhone.size() <= 40))
+        && (!('linkedinUrl' in data) || (data.linkedinUrl is string && data.linkedinUrl.size() <= 300))
+        && (!('githubUrl' in data) || (data.githubUrl is string && data.githubUrl.size() <= 300))
+        && (!('portfolioUrl' in data) || (data.portfolioUrl is string && data.portfolioUrl.size() <= 300))
+        && (!('workHighlights' in data) || (data.workHighlights is string && data.workHighlights.size() <= 2000))
+        && data.resumeText is string && data.resumeText.size() >= 20 && data.resumeText.size() <= 35000
+        && (!('sourceFileName' in data) || (data.sourceFileName is string && data.sourceFileName.size() <= 200))
+        && data.consentAutomatedEvaluation is bool
+        && (!('consentTalentPoolRetention' in data) || data.consentTalentPoolRetention is bool)
+        && (!('retentionDays' in data) || (data.retentionDays is number && data.retentionDays >= 7 && data.retentionDays <= 365))
+        && (!('retentionExpiresAt' in data) || (data.retentionExpiresAt is string && data.retentionExpiresAt.size() <= 40))
+        && data.status in ['submitted', 'imported']
+        && (!('importedCandidateId' in data) || data.importedCandidateId == null || isValidId(data.importedCandidateId))
+        && data.submittedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Startup Connection Check Document (Authenticated single-doc read only)
     // -------------------------------------------------------------------------
@@ -448,7 +524,6 @@ service cloud.firestore {
         allow delete: if isValidId(companyId) && isValidId(inviteId) && isCompanyAdmin(companyId);
       }
 
-
       // Shared Company Candidates
       match /candidates/{candidateDocId} {
         allow get: if isValidId(companyId) && isValidId(candidateDocId) && isActiveCompanyMember(companyId);
@@ -550,6 +625,76 @@ service cloud.firestore {
           && incoming().actorRole == getMemberRole(companyId)
           && incoming().createdAt == request.time;
         allow update, delete: if false;
+      }
+
+      // Public Job Postings (Non-PII job descriptions viewable by direct share link)
+      match /publicJobs/{jobSlug} {
+        allow get: if isValidId(companyId) && isValidId(jobSlug);
+        allow list: if isActiveCompanyMember(companyId) || isBootstrappedAdmin();
+
+        allow create: if isValidId(companyId) && isValidId(jobSlug)
+          && isVerifiedUser()
+          && isValidPublicJob(incoming(), companyId, jobSlug)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId) && isValidId(jobSlug)
+          && isVerifiedUser()
+          && isValidPublicJob(incoming(), companyId, jobSlug)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && incoming().jobSlug == existing().jobSlug
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName', 'jobTitle', 'location', 'headcount', 'salaryBudget',
+            'timeline', 'requirements', 'jd', 'isActive', 'retentionDays',
+            'cutoffScore', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(companyId) && isValidId(jobSlug)
+          && isVerifiedUser()
+          && isCompanyRecruiterOrAdmin(companyId);
+      }
+
+      // Inbound Public Job Applications (Write-only for external applicants; readable only by Recruiters/Admins)
+      match /publicApplications/{applicationId} {
+        allow get: if isValidId(companyId) && isValidId(applicationId)
+          && isCompanyRecruiterOrAdmin(companyId);
+        allow list: if isCompanyRecruiterOrAdmin(companyId);
+
+        allow create: if isValidId(companyId) && isValidId(applicationId)
+          && isValidPublicApplication(incoming(), companyId, applicationId)
+          && incoming().status == 'submitted'
+          && incoming().consentAutomatedEvaluation == true
+          && incoming().submittedAt == request.time
+          && incoming().updatedAt == request.time
+          && (!('importedCandidateId' in incoming()) || incoming().importedCandidateId == null)
+          && exists(publicJobPath(companyId, incoming().jobSlug))
+          && get(publicJobPath(companyId, incoming().jobSlug)).data.isActive == true;
+
+        allow update: if isValidId(companyId) && isValidId(applicationId)
+          && isVerifiedUser()
+          && isCompanyRecruiterOrAdmin(companyId)
+          && isValidPublicApplication(incoming(), companyId, applicationId)
+          && existing().status == 'submitted'
+          && incoming().status == 'imported'
+          && incoming().applicationId == existing().applicationId
+          && incoming().companyId == existing().companyId
+          && incoming().jobSlug == existing().jobSlug
+          && incoming().submittedAt == existing().submittedAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'importedCandidateId', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(companyId) && isValidId(applicationId)
+          && isVerifiedUser()
+          && isCompanyRecruiterOrAdmin(companyId);
       }
     }
   }

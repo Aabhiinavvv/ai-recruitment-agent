@@ -9,6 +9,7 @@ import { ResumeToolsModal } from './components/ResumeToolsModal';
 import { GuestCandidatePortal } from './components/GuestCandidatePortal';
 import { CompanyAccountsTab } from './components/CompanyAccountsTab';
 import { InviteOnlySignInGate } from './components/InviteOnlySignInGate';
+import { PublicJobApplyPage } from './components/PublicJobApplyPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   Candidate,
@@ -66,6 +67,19 @@ import {
   syncCompanyCandidate,
   syncCompanyInterview,
 } from './services/companyFirestoreService';
+import {
+  deletePublicJobPosting,
+  loadCompanyPublicApplications,
+  loadCompanyPublicJobs,
+  LOCAL_PREVIEW_COMPANY_ID,
+  markPublicApplicationImported,
+  PublicJobApplication,
+  PublicJobPosting,
+  publishPublicJobPosting,
+  sanitizePublicApplyId,
+  togglePublicJobActiveStatus,
+} from './services/publicJobApplyService';
+import { buildLocalResumeInsights } from './services/localResumeInsights';
 
 function resolveCandidateStage(cand: Candidate): HiringStage {
   if (cand.stage) return cand.stage;
@@ -305,6 +319,17 @@ function AppContent() {
   const effectiveRetentionDays =
     activeCompany?.candidateRetentionDays ?? DEFAULT_RETENTION_DAYS;
 
+  // Public Job Apply Link state
+  const [publishedPublicJobs, setPublishedPublicJobs] = useState<PublicJobPosting[]>([]);
+  const [inboundPublicApps, setInboundPublicApps] = useState<PublicJobApplication[]>([]);
+  const [isPublishingPublicJob, setIsPublishingPublicJob] = useState<boolean>(false);
+  const [isSyncingPublicApps, setIsSyncingPublicApps] = useState<boolean>(false);
+  const [publicApplyError, setPublicApplyError] = useState<string | null>(null);
+  const [previewPublicApplyTarget, setPreviewPublicApplyTarget] = useState<{
+    companyId: string;
+    jobSlug: string;
+  } | null>(null);
+
   // Passive health check on load
   useEffect(() => {
     let cancelled = false;
@@ -448,7 +473,7 @@ function AppContent() {
       return;
     }
     const timer = setTimeout(() => {
-      const toSync = candidates.slice(0, 20);
+      const toSync = candidates.slice(0, 50);
       for (const cand of toSync) {
         void syncCompanyCandidate(
           activeCompany.companyId,
@@ -460,6 +485,244 @@ function AppContent() {
     }, 900);
     return () => clearTimeout(timer);
   }, [candidates, user?.uid, activeCompany?.companyId, actualRole]);
+
+  // Public Job Apply Link: Load published links & auto-screen new inbound applications
+  const handleSyncPublicApplications = async (): Promise<number> => {
+    if (!permissions.canManageCandidates) {
+      if (activeCompany?.companyId) {
+        const jobsOnly = await loadCompanyPublicJobs(activeCompany.companyId).catch(() => []);
+        setPublishedPublicJobs(jobsOnly);
+      }
+      return 0;
+    }
+
+    const targetCompanyId = activeCompany?.companyId || LOCAL_PREVIEW_COMPANY_ID;
+    setIsSyncingPublicApps(true);
+    setPublicApplyError(null);
+    try {
+      const [jobs, apps] = await Promise.all([
+        loadCompanyPublicJobs(targetCompanyId),
+        loadCompanyPublicApplications(targetCompanyId),
+      ]);
+      setPublishedPublicJobs(jobs);
+
+      const activeBriefForScreening: HiringBrief = brief || createInitialBrief();
+      const pendingApps = apps.filter((a) => a.status === 'submitted');
+      const newlyScreened: Candidate[] = [];
+      const updatedAppsMap = new Map(apps.map((a) => [a.applicationId, a]));
+
+      for (const app of pendingApps) {
+        const matchedJob = jobs.find((j) => j.jobSlug === app.jobSlug);
+        const roleTitle = app.jobTitle || matchedJob?.jobTitle || activeBriefForScreening.job_title;
+        const reqText = matchedJob?.requirements || activeBriefForScreening.requirements;
+        const reqSkills = reqText
+          .split(/[\n,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+        const digitalSources = [
+          app.linkedinUrl
+            ? {
+                source_type: 'LinkedIn',
+                source_ref: app.linkedinUrl,
+                source_location: app.linkedinUrl,
+                content: `Applicant LinkedIn: ${app.linkedinUrl}`,
+              }
+            : null,
+          app.githubUrl
+            ? {
+                source_type: 'GitHub',
+                source_ref: app.githubUrl,
+                source_location: app.githubUrl,
+                content: `Applicant GitHub: ${app.githubUrl}`,
+              }
+            : null,
+          app.portfolioUrl
+            ? {
+                source_type: 'Portfolio',
+                source_ref: app.portfolioUrl,
+                source_location: app.portfolioUrl,
+                content: `Applicant Portfolio: ${app.portfolioUrl}`,
+              }
+            : null,
+        ].filter(Boolean) as Candidate['digital_profile_sources'];
+
+        const briefSnapshot: HiringBrief = {
+          ...activeBriefForScreening,
+          company_name: matchedJob?.companyName || activeBriefForScreening.company_name,
+          job_title: roleTitle,
+          requirements: reqText,
+          jd: matchedJob?.jd || activeBriefForScreening.jd,
+        };
+
+        const rawScreened = recruitmentAgent.screenResume(
+          app.applicantName,
+          app.applicantEmail,
+          app.resumeText,
+          roleTitle,
+          reqSkills,
+          digitalSources,
+          true,
+          app.applicantPhone,
+          briefSnapshot,
+          app.sourceFileName || 'public-apply-submission'
+        );
+
+        const enrichedCandidate: Candidate = {
+          ...rawScreened,
+          work_highlights: app.workHighlights ? [app.workHighlights] : rawScreened.work_highlights,
+          custom_tags: Array.from(new Set([...(rawScreened.custom_tags || []), 'Public Apply Link'])),
+          consent_status: 'granted',
+          consent_granted_at: app.submittedAt || new Date().toISOString(),
+          consent_scope: {
+            automatedEvaluation: true,
+            recordingAndTranscript: false,
+            talentPoolRetention: Boolean(app.consentTalentPoolRetention),
+          },
+          retention_days: app.retentionDays || effectiveRetentionDays,
+          retention_expires_at:
+            app.retentionExpiresAt ||
+            computeRetentionExpiryIso(app.submittedAt || new Date().toISOString(), effectiveRetentionDays),
+          ai_insights: buildLocalResumeInsights(rawScreened, briefSnapshot),
+        };
+
+        newlyScreened.push(enrichedCandidate);
+        await markPublicApplicationImported(
+          targetCompanyId,
+          app.applicationId,
+          enrichedCandidate.candidate_id
+        );
+        updatedAppsMap.set(app.applicationId, {
+          ...app,
+          status: 'imported',
+          importedCandidateId: enrichedCandidate.candidate_id,
+        });
+      }
+
+      setInboundPublicApps(Array.from(updatedAppsMap.values()));
+
+      if (newlyScreened.length > 0) {
+        setCandidates((prev) => [...newlyScreened, ...prev]);
+        setSelectedCandidateId(newlyScreened[0].candidate_id);
+
+        if (activeCompany?.companyId && user?.uid) {
+          for (const cand of newlyScreened) {
+            await syncCompanyCandidate(
+              activeCompany.companyId,
+              user.uid,
+              cand,
+              actualRole
+            ).catch(() => {});
+          }
+        }
+
+        const evt: AuditEvent = {
+          timestamp: new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+          actor: 'Public Apply Link',
+          action: `Received & screened ${newlyScreened.length} public application${newlyScreened.length === 1 ? '' : 's'}`,
+          subject: newlyScreened.map((c) => `${c.name} (${c.overall_score}%)`).join(', '),
+        };
+        setEvents((prev) => [...prev, evt]);
+        void recordCompanyAudit(evt);
+      }
+
+      return newlyScreened.length;
+    } catch (err) {
+      setPublicApplyError(
+        err instanceof Error ? err.message : 'Failed to sync public job applications.'
+      );
+      return 0;
+    } finally {
+      setIsSyncingPublicApps(false);
+    }
+  };
+
+  const handlePublishPublicJobLink = async (
+    existingSlug?: string
+  ): Promise<PublicJobPosting | null> => {
+    const targetBrief = brief || createInitialBrief();
+    setIsPublishingPublicJob(true);
+    setPublicApplyError(null);
+    try {
+      const created = await publishPublicJobPosting({
+        companyId: activeCompany?.companyId || null,
+        userUid: user?.uid || null,
+        jobSlug: existingSlug,
+        brief: {
+          ...targetBrief,
+          company_name: activeCompany?.name || targetBrief.company_name,
+        },
+        cutoffScore,
+        retentionDays: effectiveRetentionDays,
+        isActive: true,
+      });
+
+      setPublishedPublicJobs((prev) => {
+        const rest = prev.filter((j) => j.jobSlug !== created.jobSlug);
+        return [created, ...rest];
+      });
+
+      const evt: AuditEvent = {
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        actor: 'Recruiter',
+        action: existingSlug
+          ? `Updated public job apply link (${created.jobSlug})`
+          : `Published public job apply link (${created.jobSlug})`,
+        subject: created.jobTitle,
+      };
+      setEvents((prev) => [...prev, evt]);
+      void recordCompanyAudit(evt);
+      return created;
+    } catch (err) {
+      setPublicApplyError(
+        err instanceof Error ? err.message : 'Could not publish public apply link.'
+      );
+      return null;
+    } finally {
+      setIsPublishingPublicJob(false);
+    }
+  };
+
+  const handleTogglePublicJobActive = async (jobSlug: string, nextActive: boolean) => {
+    const targetCompanyId = activeCompany?.companyId || null;
+    setPublicApplyError(null);
+    try {
+      await togglePublicJobActiveStatus(targetCompanyId, jobSlug, nextActive);
+      setPublishedPublicJobs((prev) =>
+        prev.map((j) => (j.jobSlug === jobSlug ? { ...j, isActive: nextActive } : j))
+      );
+    } catch (err) {
+      setPublicApplyError(
+        err instanceof Error ? err.message : 'Could not update public apply link status.'
+      );
+    }
+  };
+
+  const handleDeletePublicJobLink = async (jobSlug: string) => {
+    const targetCompanyId = activeCompany?.companyId || null;
+    setPublicApplyError(null);
+    try {
+      await deletePublicJobPosting(targetCompanyId, jobSlug);
+      setPublishedPublicJobs((prev) => prev.filter((j) => j.jobSlug !== jobSlug));
+    } catch (err) {
+      setPublicApplyError(
+        err instanceof Error ? err.message : 'Could not delete public apply link.'
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!authReady || !user || !isRealCompanyActive) return;
+    void handleSyncPublicApplications();
+  }, [authReady, user?.uid, activeCompany?.companyId, isRealCompanyActive]);
 
   // Auto-persist Hiring Brief changes when signed in
   useEffect(() => {
@@ -1263,6 +1526,23 @@ function AppContent() {
     return <InviteOnlySignInGate brief={brief} />;
   }
 
+  if (previewPublicApplyTarget) {
+    return (
+      <PublicJobApplyPage
+        companyId={previewPublicApplyTarget.companyId}
+        jobSlug={previewPublicApplyTarget.jobSlug}
+        previewMode
+        onExitPreview={() => {
+          setPreviewPublicApplyTarget(null);
+          void handleSyncPublicApplications();
+        }}
+        onApplicationSubmitted={() => {
+          void handleSyncPublicApplications();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#f8fafc] text-slate-900">
       <Header
@@ -1379,6 +1659,19 @@ function AppContent() {
                 void handleDeleteCandidates(ids);
               }}
               onUpdateCandidateConsent={handleUpdateCandidateConsent}
+              companyId={activeCompany?.companyId || null}
+              publishedPublicJobs={publishedPublicJobs}
+              inboundPublicApps={inboundPublicApps}
+              isPublishingPublicJob={isPublishingPublicJob}
+              isSyncingPublicApps={isSyncingPublicApps}
+              publicApplyError={publicApplyError}
+              onPublishPublicJobLink={handlePublishPublicJobLink}
+              onTogglePublicJobActive={handleTogglePublicJobActive}
+              onDeletePublicJobLink={handleDeletePublicJobLink}
+              onSyncPublicApplications={handleSyncPublicApplications}
+              onPreviewPublicJobLink={(cId, slug) =>
+                setPreviewPublicApplyTarget({ companyId: cId, jobSlug: slug })
+              }
             />
           )}
 
@@ -1469,13 +1762,55 @@ function getGuestTokenFromLocation(): string | null {
   return null;
 }
 
+function getPublicApplyFromLocation(): { companyId: string; jobSlug: string } | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(
+    /^\/apply\/([A-Za-z0-9_-]{1,80})\/([A-Za-z0-9_-]{1,128})\/?$/
+  );
+  if (pathMatch?.[1] && pathMatch?.[2]) {
+    return {
+      companyId: sanitizePublicApplyId(pathMatch[1]),
+      jobSlug: sanitizePublicApplyId(pathMatch[2]),
+    };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const applyCo = params.get('applyCompany');
+  const jobId = params.get('jobId');
+  if (
+    applyCo &&
+    jobId &&
+    /^[A-Za-z0-9_-]{1,80}$/.test(applyCo) &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(jobId)
+  ) {
+    return {
+      companyId: sanitizePublicApplyId(applyCo),
+      jobSlug: sanitizePublicApplyId(jobId),
+    };
+  }
+  return null;
+}
+
 export function App() {
   const [guestToken] = useState<string | null>(() => getGuestTokenFromLocation());
+  const [publicApplyParams] = useState<{ companyId: string; jobSlug: string } | null>(() =>
+    getPublicApplyFromLocation()
+  );
 
   if (guestToken) {
     return (
       <ErrorBoundary>
         <GuestCandidatePortal token={guestToken} />
+      </ErrorBoundary>
+    );
+  }
+
+  if (publicApplyParams) {
+    return (
+      <ErrorBoundary>
+        <PublicJobApplyPage
+          companyId={publicApplyParams.companyId}
+          jobSlug={publicApplyParams.jobSlug}
+        />
       </ErrorBoundary>
     );
   }

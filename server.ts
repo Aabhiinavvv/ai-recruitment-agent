@@ -1440,6 +1440,255 @@ async function startServer() {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Preview-Only Public Job Apply Link Store (used only when unauthenticated)
+  // ---------------------------------------------------------------------------
+  const localPreviewPublicJobs = new Map<
+    string,
+    {
+      jobSlug: string;
+      companyId: 'local-preview';
+      companyName: string;
+      jobTitle: string;
+      location: string;
+      headcount: number;
+      salaryBudget: string;
+      timeline: string;
+      requirements: string;
+      jd: string;
+      isActive: boolean;
+      retentionDays: number;
+      cutoffScore: number;
+      createdByUid: string;
+      createdAt: string;
+      updatedAt: string;
+    }
+  >();
+  const localPreviewApplications = new Map<
+    string,
+    {
+      applicationId: string;
+      companyId: 'local-preview';
+      jobSlug: string;
+      jobTitle: string;
+      applicantName: string;
+      applicantEmail: string;
+      applicantPhone: string;
+      linkedinUrl: string;
+      githubUrl: string;
+      portfolioUrl: string;
+      workHighlights: string;
+      resumeText: string;
+      sourceFileName: string;
+      consentAutomatedEvaluation: boolean;
+      consentTalentPoolRetention: boolean;
+      retentionDays: number;
+      retentionExpiresAt: string;
+      status: 'submitted' | 'imported';
+      importedCandidateId: string | null;
+      submittedAt: string;
+      updatedAt: string;
+    }
+  >();
+
+  const isSafeSlug = (val: unknown): val is string =>
+    typeof val === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(val);
+
+  const clampServerStr = (val: unknown, maxLen: number, fallback = '') =>
+    typeof val === 'string' ? val.trim().slice(0, maxLen) : fallback;
+
+  const cleanHttpUrl = (val: unknown) => {
+    const raw = clampServerStr(val, 300);
+    if (!raw) return '';
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+        ? parsed.toString().slice(0, 300)
+        : '';
+    } catch {
+      return '';
+    }
+  };
+
+  app.get('/api/public-jobs/local-preview', (_req, res) => {
+    const jobs = Array.from(localPreviewPublicJobs.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+    res.json({ jobs });
+  });
+
+  app.post('/api/public-jobs/local-preview', (req, res) => {
+    const body = req.body || {};
+    const jobSlug = isSafeSlug(body.jobSlug) ? body.jobSlug : `role-${Date.now()}`;
+    const jobTitle = clampServerStr(body.jobTitle, 140);
+    if (jobTitle.length < 2) {
+      res.status(400).json({ error: 'Job title must be at least 2 characters.' });
+      return;
+    }
+    if (!localPreviewPublicJobs.has(jobSlug) && localPreviewPublicJobs.size >= 25) {
+      const oldestKey = localPreviewPublicJobs.keys().next().value;
+      if (oldestKey) localPreviewPublicJobs.delete(oldestKey);
+    }
+    const existing = localPreviewPublicJobs.get(jobSlug);
+    const nowIso = new Date().toISOString();
+    const record = {
+      jobSlug,
+      companyId: 'local-preview' as const,
+      companyName: clampServerStr(body.companyName, 120, 'Hiring Company'),
+      jobTitle,
+      location: clampServerStr(body.location, 120, 'Remote / Hybrid'),
+      headcount: Math.max(1, Math.min(500, Math.round(Number(body.headcount) || 1))),
+      salaryBudget: clampServerStr(body.salaryBudget, 80, 'Competitive'),
+      timeline: clampServerStr(body.timeline, 80, 'Open until filled'),
+      requirements: clampServerStr(body.requirements, 2000),
+      jd: clampServerStr(body.jd, 15000),
+      isActive: body.isActive !== false,
+      retentionDays: Math.max(7, Math.min(365, Math.round(Number(body.retentionDays) || 90))),
+      cutoffScore: Math.max(0, Math.min(100, Math.round(Number(body.cutoffScore) || 75))),
+      createdByUid: 'local-preview-user',
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    localPreviewPublicJobs.set(jobSlug, record);
+    res.json({ job: record });
+  });
+
+  app.get('/api/public-jobs/local-preview/applications', (_req, res) => {
+    const applications = Array.from(localPreviewApplications.values()).sort((a, b) =>
+      b.submittedAt.localeCompare(a.submittedAt)
+    );
+    res.json({ applications });
+  });
+
+  app.post('/api/public-jobs/local-preview/applications/:applicationId/import', (req, res) => {
+    const { applicationId } = req.params;
+    if (!isSafeSlug(applicationId)) {
+      res.status(400).json({ error: 'Invalid application ID.' });
+      return;
+    }
+    const existing = localPreviewApplications.get(applicationId);
+    if (!existing) {
+      res.status(404).json({ error: 'Application not found.' });
+      return;
+    }
+    existing.status = 'imported';
+    existing.importedCandidateId = isSafeSlug(req.body?.candidateId)
+      ? req.body.candidateId
+      : existing.importedCandidateId;
+    existing.updatedAt = new Date().toISOString();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/public-jobs/local-preview/:jobSlug', (req, res) => {
+    const { jobSlug } = req.params;
+    if (!isSafeSlug(jobSlug)) {
+      res.status(400).json({ error: 'Invalid job slug.' });
+      return;
+    }
+    const job = localPreviewPublicJobs.get(jobSlug);
+    if (!job) {
+      res.status(404).json({ error: 'Public job posting not found.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.patch('/api/public-jobs/local-preview/:jobSlug', (req, res) => {
+    const { jobSlug } = req.params;
+    if (!isSafeSlug(jobSlug)) {
+      res.status(400).json({ error: 'Invalid job slug.' });
+      return;
+    }
+    const job = localPreviewPublicJobs.get(jobSlug);
+    if (!job) {
+      res.status(404).json({ error: 'Public job posting not found.' });
+      return;
+    }
+    job.isActive = Boolean(req.body?.isActive);
+    job.updatedAt = new Date().toISOString();
+    res.json({ job });
+  });
+
+  app.delete('/api/public-jobs/local-preview/:jobSlug', (req, res) => {
+    const { jobSlug } = req.params;
+    if (!isSafeSlug(jobSlug)) {
+      res.status(400).json({ error: 'Invalid job slug.' });
+      return;
+    }
+    localPreviewPublicJobs.delete(jobSlug);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/public-jobs/local-preview/:jobSlug/apply', (req, res) => {
+    const { jobSlug } = req.params;
+    if (!isSafeSlug(jobSlug)) {
+      res.status(400).json({ error: 'Invalid job slug.' });
+      return;
+    }
+    const job = localPreviewPublicJobs.get(jobSlug);
+    if (!job) {
+      res.status(404).json({ error: 'Job posting not found.' });
+      return;
+    }
+    if (!job.isActive) {
+      res.status(410).json({ error: 'This role is currently closed and no longer accepting applications.' });
+      return;
+    }
+    const body = req.body || {};
+    if (body.consentAutomatedEvaluation !== true) {
+      res.status(400).json({ error: 'Automated evaluation consent is required before submitting.' });
+      return;
+    }
+    const applicantName = clampServerStr(body.applicantName, 140);
+    const applicantEmail = clampServerStr(body.applicantEmail, 160).toLowerCase();
+    const resumeText = clampServerStr(body.resumeText, 35000);
+    if (applicantName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(applicantEmail) || resumeText.length < 20) {
+      res.status(400).json({ error: 'Valid full name, email, and resume text are required.' });
+      return;
+    }
+
+    const applicationId = isSafeSlug(body.applicationId)
+      ? body.applicationId
+      : `app-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    if (localPreviewApplications.size >= 100) {
+      const oldestKey = localPreviewApplications.keys().next().value;
+      if (oldestKey) localPreviewApplications.delete(oldestKey);
+    }
+    const nowIso = new Date().toISOString();
+    const retentionDays = job.retentionDays || 90;
+    const retentionExpiresAt = clampServerStr(
+      body.retentionExpiresAt,
+      40,
+      new Date(Date.now() + retentionDays * 24 * 60 * 60 * 1000).toISOString()
+    );
+
+    const record = {
+      applicationId,
+      companyId: 'local-preview' as const,
+      jobSlug,
+      jobTitle: job.jobTitle,
+      applicantName,
+      applicantEmail,
+      applicantPhone: clampServerStr(body.applicantPhone, 40),
+      linkedinUrl: cleanHttpUrl(body.linkedinUrl),
+      githubUrl: cleanHttpUrl(body.githubUrl),
+      portfolioUrl: cleanHttpUrl(body.portfolioUrl),
+      workHighlights: clampServerStr(body.workHighlights, 2000),
+      resumeText,
+      sourceFileName: clampServerStr(body.sourceFileName, 200),
+      consentAutomatedEvaluation: true,
+      consentTalentPoolRetention: Boolean(body.consentTalentPoolRetention),
+      retentionDays,
+      retentionExpiresAt,
+      status: 'submitted' as const,
+      importedCandidateId: null,
+      submittedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    localPreviewApplications.set(applicationId, record);
+    res.json({ applicationId, submittedAt: nowIso });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

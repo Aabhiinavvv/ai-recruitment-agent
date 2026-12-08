@@ -28,3 +28,7 @@
 10. **PII Scraping List Query**: Signed-in non-admin user runs `collectionGroup('invites')` or `collection(db, 'companies/c1/invites')` without matching `invitedEmail` -> MUST BE DENIED.
 11. **Backdated Timestamp Spoofing**: Client sends a custom past `Date` for `createdAt` or `updatedAt` instead of `serverTimestamp()` -> MUST BE DENIED (`== request.time`).
 12. **Orphaned Company Without Owner Member**: Creating `/companies/{c}` with `ownerUid` set to another user's UID -> MUST BE DENIED (`ownerUid == request.auth.uid`).
+13. **Public Application Enumeration / PII Scrape**: Unauthenticated user or interviewer calls `get` or `list` on `/companies/{c}/publicApplications` -> MUST BE DENIED (`isCompanyRecruiterOrAdmin(companyId)` required).
+14. **Paused/Closed Job Submission Abuse**: External applicant tries to `create` in `/companies/{c}/publicApplications` targeting an inactive (`isActive == false`) or non-existent `jobSlug`, or injects `status: 'imported'` or `consentAutomatedEvaluation: false` -> MUST BE DENIED.
+15. **Public Job Hijacking**: External applicant or interviewer tries to `list`, `create`, `update`, or `delete` `/companies/{c}/publicJobs/{jobSlug}` -> MUST BE DENIED (`isCompanyRecruiterOrAdmin(companyId)` required for writes and `isActiveCompanyMember(companyId)` for `list`).
+

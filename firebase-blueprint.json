@@ -459,6 +459,195 @@
         "timestampLabel",
         "createdAt"
       ]
+    },
+    "PublicJobPosting": {
+      "title": "PublicJobPosting",
+      "description": "Publicly accessible non-PII job posting published by a recruiter or admin with a shareable apply link.",
+      "type": "object",
+      "properties": {
+        "jobSlug": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "jobTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "headcount": {
+          "type": "number"
+        },
+        "salaryBudget": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "timeline": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "requirements": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "jd": {
+          "type": "string",
+          "maxLength": 15000
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "retentionDays": {
+          "type": "number"
+        },
+        "cutoffScore": {
+          "type": "number"
+        },
+        "applicationCount": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "jobSlug",
+        "companyId",
+        "companyName",
+        "jobTitle",
+        "isActive",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicJobApplication": {
+      "title": "PublicJobApplication",
+      "description": "Inbound candidate job application submitted through a public job apply link; strictly isolated from unauthenticated reads.",
+      "type": "object",
+      "properties": {
+        "applicationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobSlug": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "applicantName": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "applicantEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "applicantPhone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "linkedinUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "githubUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "portfolioUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "workHighlights": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "resumeText": {
+          "type": "string",
+          "maxLength": 35000
+        },
+        "sourceFileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "consentAutomatedEvaluation": {
+          "type": "boolean"
+        },
+        "consentTalentPoolRetention": {
+          "type": "boolean"
+        },
+        "retentionDays": {
+          "type": "number"
+        },
+        "retentionExpiresAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["submitted", "imported"]
+        },
+        "importedCandidateId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "applicationId",
+        "companyId",
+        "jobSlug",
+        "jobTitle",
+        "applicantName",
+        "applicantEmail",
+        "resumeText",
+        "consentAutomatedEvaluation",
+        "status",
+        "submittedAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -489,6 +678,14 @@
     "/companies/{companyId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/CompanyAuditEntry" },
       "description": "Append-only company audit log of pipeline and team actions."
+    },
+    "/companies/{companyId}/publicJobs/{jobSlug}": {
+      "schema": { "$ref": "#/entities/PublicJobPosting" },
+      "description": "Published non-PII job postings accessible by direct share link slug for external applicants."
+    },
+    "/companies/{companyId}/publicApplications/{applicationId}": {
+      "schema": { "$ref": "#/entities/PublicJobApplication" },
+      "description": "Write-only inbound applicant submissions strictly readable only by company recruiters and admins."
     }
   }
 }

@@ -333,3 +333,90 @@ export async function extractTextFromResumeFile(file: File): Promise<ExtractedRe
       normalized.length < 20 ? 'The uploaded text file contains too little text to parse.' : undefined,
   };
 }
+
+export const MAX_BULK_RESUMES = 30;
+const SUPPORTED_RESUME_EXTENSIONS = new Set(['pdf', 'docx', 'doc', 'txt', 'md', 'rtf']);
+
+export interface ExpandedResumeFilesResult {
+  files: File[];
+  skipped: Array<{ fileName: string; reason: string }>;
+  truncatedCount: number;
+}
+
+export async function expandResumeUploadFiles(
+  inputFiles: FileList | File[]
+): Promise<ExpandedResumeFilesResult> {
+  const list = Array.from(inputFiles);
+  const collected: File[] = [];
+  const skipped: Array<{ fileName: string; reason: string }> = [];
+
+  for (const file of list) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (ext === 'zip') {
+      try {
+        const buffer = await file.arrayBuffer();
+        const zip = await JSZip.loadAsync(buffer);
+        const entries = Object.values(zip.files).filter((entry) => {
+          if (entry.dir) return false;
+          const baseName = entry.name.split('/').pop() || '';
+          if (!baseName || baseName.startsWith('.') || entry.name.includes('__MACOSX/')) {
+            return false;
+          }
+          return true;
+        });
+
+        let unpackedFromZip = 0;
+        for (const entry of entries) {
+          const baseName = entry.name.split('/').pop() || entry.name;
+          const innerExt = baseName.split('.').pop()?.toLowerCase() || '';
+          if (!SUPPORTED_RESUME_EXTENSIONS.has(innerExt)) {
+            skipped.push({
+              fileName: baseName,
+              reason: `Unsupported file type inside ${file.name} (.${innerExt || 'unknown'})`,
+            });
+            continue;
+          }
+          const blob = await entry.async('blob');
+          collected.push(new File([blob], baseName, { type: blob.type || 'application/octet-stream' }));
+          unpackedFromZip += 1;
+        }
+        if (unpackedFromZip === 0) {
+          skipped.push({
+            fileName: file.name,
+            reason: 'No supported PDF, DOCX, TXT, MD, or RTF resumes found inside archive.',
+          });
+        }
+      } catch {
+        skipped.push({
+          fileName: file.name,
+          reason: 'Could not open ZIP archive. Please verify the archive is not corrupted or encrypted.',
+        });
+      }
+      continue;
+    }
+
+    if (!SUPPORTED_RESUME_EXTENSIONS.has(ext)) {
+      skipped.push({
+        fileName: file.name,
+        reason: `Unsupported format (.${ext || 'unknown'}). Use PDF, DOCX, TXT, MD, RTF, or ZIP.`,
+      });
+      continue;
+    }
+
+    collected.push(file);
+  }
+
+  if (collected.length > MAX_BULK_RESUMES) {
+    return {
+      files: collected.slice(0, MAX_BULK_RESUMES),
+      skipped,
+      truncatedCount: collected.length - MAX_BULK_RESUMES,
+    };
+  }
+
+  return {
+    files: collected,
+    skipped,
+    truncatedCount: 0,
+  };
+}
