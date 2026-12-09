@@ -22,13 +22,34 @@ import {
   getRolePermissions,
   isBootstrapAdminEmail,
   type CompanyAuditEntry,
+  type CompanyBillingCycle,
+  type CompanyBillingSubscription,
   type CompanyInvite,
+  type CompanyInvoice,
+  type CompanyInvoiceStatus,
   type CompanyMember,
   type CompanyMemberStatus,
+  type CompanyPlanTier,
   type CompanyRole,
+  type CompanyUsagePeriod,
   type CompanyWorkspace,
+  type QuotaCheckResult,
+  type QuotaResourceKey,
   type RolePermissions,
 } from '../types/company';
+import {
+  buildDefaultSubscription,
+  buildEmptyUsagePeriod,
+  evaluateCompanyQuota,
+  incrementCompanyUsage,
+  loadCompanyBillingSubscription,
+  loadCompanyInvoices,
+  loadCompanyUsageHistory,
+  loadCompanyUsagePeriod,
+  saveCompanyBillingSubscription,
+  updateCompanyInvoiceStatus,
+  type UsageIncrementDelta,
+} from '../services/companyBillingService';
 
 interface CompanyContextValue {
   isLoadingCompany: boolean;
@@ -49,6 +70,30 @@ interface CompanyContextValue {
   isRealCompanyActive: boolean;
   isBootstrapAdmin: boolean;
   hasSuspendedMembership: boolean;
+  billingSubscription: CompanyBillingSubscription;
+  usagePeriod: CompanyUsagePeriod;
+  usageHistory: CompanyUsagePeriod[];
+  invoices: CompanyInvoice[];
+  isSavingBilling: boolean;
+  billingError: string | null;
+  clearBillingError: () => void;
+  changeCompanyPlan: (params: {
+    planTier: CompanyPlanTier;
+    billingCycle?: CompanyBillingCycle;
+  }) => Promise<boolean>;
+  updateBillingDetails: (params: {
+    billingEmail: string;
+    paymentMethodLabel?: string;
+    taxIdOrPoNumber?: string;
+  }) => Promise<boolean>;
+  markInvoiceStatus: (invoiceId: string, status: CompanyInvoiceStatus) => Promise<void>;
+  recordUsageMetric: (delta: UsageIncrementDelta) => Promise<void>;
+  checkQuota: (params: {
+    resource: QuotaResourceKey;
+    currentCandidatesCount?: number;
+    currentPublicLinksCount?: number;
+    requestedAmount?: number;
+  }) => QuotaCheckResult;
   refreshCompanyContext: () => Promise<void>;
   switchCompany: (companyId: string) => Promise<void>;
   createCompany: (params: {
@@ -66,6 +111,8 @@ interface CompanyContextValue {
     inviteOnlySignIn?: boolean;
     candidateRetentionDays?: number;
     autoDeleteExpiredCandidates?: boolean;
+    autoBackupEnabled?: boolean;
+    backupRetentionCount?: number;
   }) => Promise<void>;
   inviteTeamMember: (params: {
     email: string;
@@ -105,8 +152,46 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [companyAuditLogs, setCompanyAuditLogs] = useState<CompanyAuditEntry[]>([]);
   const [previewRole, setPreviewRoleState] = useState<CompanyRole | null>(null);
 
+  const [billingSubscription, setBillingSubscription] = useState<CompanyBillingSubscription>(() =>
+    buildDefaultSubscription('local-preview', 'billing@anthropic-tech.demo')
+  );
+  const [usagePeriod, setUsagePeriod] = useState<CompanyUsagePeriod>(() =>
+    buildEmptyUsagePeriod('local-preview')
+  );
+  const [usageHistory, setUsageHistory] = useState<CompanyUsagePeriod[]>([]);
+  const [invoices, setInvoices] = useState<CompanyInvoice[]>([]);
+  const [isSavingBilling, setIsSavingBilling] = useState<boolean>(false);
+  const [billingError, setBillingError] = useState<string | null>(null);
+
+  const loadBillingAndUsage = useCallback(
+    async (companyId: string | null, myRole: CompanyRole, fallbackEmail: string) => {
+      try {
+        const [sub, currentUsage, history] = await Promise.all([
+          loadCompanyBillingSubscription(companyId, fallbackEmail),
+          loadCompanyUsagePeriod(companyId),
+          loadCompanyUsageHistory(companyId),
+        ]);
+        setBillingSubscription(sub);
+        setUsagePeriod(currentUsage);
+        setUsageHistory(history.length > 0 ? history : [currentUsage]);
+
+        if (myRole === 'admin' || !companyId) {
+          const loadedInvoices = await loadCompanyInvoices(companyId);
+          setInvoices(loadedInvoices);
+        } else {
+          setInvoices([]);
+        }
+      } catch (err) {
+        setBillingError(
+          extractFriendlyFirestoreError(err, 'Could not load company billing & usage limits.')
+        );
+      }
+    },
+    []
+  );
+
   const loadCompanyDetails = useCallback(
-    async (companyId: string, myRole: CompanyRole) => {
+    async (companyId: string, myRole: CompanyRole, fallbackEmail: string) => {
       try {
         const loadedMembers = await loadCompanyMembers(companyId);
         setMembers(loadedMembers);
@@ -124,13 +209,15 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         } else {
           setCompanyAuditLogs([]);
         }
+
+        await loadBillingAndUsage(companyId, myRole, fallbackEmail);
       } catch (err) {
         setCompanyError(
           extractFriendlyFirestoreError(err, 'Could not load company roster details.')
         );
       }
     },
-    []
+    [loadBillingAndUsage]
   );
 
   const refreshCompanyContext = useCallback(async () => {
@@ -142,11 +229,13 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setInvites([]);
       setPendingUserInvites([]);
       setCompanyAuditLogs([]);
+      await loadBillingAndUsage(null, 'admin', 'billing@anthropic-tech.demo');
       return;
     }
 
     setIsLoadingCompany(true);
     setCompanyError(null);
+    setBillingError(null);
     try {
       const ctx = await discoverUserCompanyContext(user);
       setMemberships(ctx.memberships);
@@ -155,16 +244,22 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setActiveCompanyId(ctx.activeCompanyId);
 
       if (ctx.activeCompanyId) {
+        const activeCo = ctx.companies.find((c) => c.companyId === ctx.activeCompanyId);
         const myMembership = ctx.memberships.find(
           (m) => m.companyId === ctx.activeCompanyId && m.status === 'active'
         );
         if (myMembership) {
-          await loadCompanyDetails(ctx.activeCompanyId, myMembership.role);
+          await loadCompanyDetails(
+            ctx.activeCompanyId,
+            myMembership.role,
+            activeCo?.ownerEmail || user.email || 'billing@company.com'
+          );
         }
       } else {
         setMembers([]);
         setInvites([]);
         setCompanyAuditLogs([]);
+        await loadBillingAndUsage(null, 'admin', user.email || 'billing@company.com');
       }
     } catch (err) {
       setCompanyError(
@@ -173,7 +268,7 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } finally {
       setIsLoadingCompany(false);
     }
-  }, [authReady, user, loadCompanyDetails]);
+  }, [authReady, user, loadCompanyDetails, loadBillingAndUsage]);
 
   useEffect(() => {
     void refreshCompanyContext();
@@ -235,11 +330,16 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await setUserActiveCompany(user.uid, companyId);
       setActiveCompanyId(companyId);
       setPreviewRoleState(null);
+      const activeCo = companies.find((c) => c.companyId === companyId);
       const myMembership = memberships.find(
         (m) => m.companyId === companyId && m.status === 'active'
       );
       if (myMembership) {
-        await loadCompanyDetails(companyId, myMembership.role);
+        await loadCompanyDetails(
+          companyId,
+          myMembership.role,
+          activeCo?.ownerEmail || user.email || 'billing@company.com'
+        );
       }
     } catch (err) {
       setCompanyError(extractFriendlyFirestoreError(err, 'Failed to switch company account.'));
@@ -280,6 +380,8 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     inviteOnlySignIn?: boolean;
     candidateRetentionDays?: number;
     autoDeleteExpiredCandidates?: boolean;
+    autoBackupEnabled?: boolean;
+    backupRetentionCount?: number;
   }) => {
     if (!activeCompany) return;
     try {
@@ -303,6 +405,25 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setCompanyError('Only Company Admins can invite teammates.');
       return null;
     }
+
+    const activeAndPendingSeats =
+      members.filter((m) => m.status === 'active').length +
+      invites.filter((i) => i.status === 'pending').length;
+    const seatQuota = evaluateCompanyQuota({
+      subscription: billingSubscription,
+      usage: usagePeriod,
+      resource: 'seats',
+      currentSeatsCount: activeAndPendingSeats,
+      requestedAmount: 1,
+    });
+    if (!seatQuota.allowed) {
+      setCompanyError(
+        seatQuota.reason ||
+          `Seat limit reached (${seatQuota.used}/${seatQuota.limit}). Upgrade your plan to invite more teammates.`
+      );
+      return null;
+    }
+
     setCompanyError(null);
     try {
       const created = await createCompanyInvite({
@@ -318,6 +439,148 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return null;
     }
   };
+
+  const changeCompanyPlan = async (params: {
+    planTier: CompanyPlanTier;
+    billingCycle?: CompanyBillingCycle;
+  }): Promise<boolean> => {
+    if (isRealCompanyActive && actualRole !== 'admin') {
+      setBillingError('Only Company Admins can change subscription plans or usage limits.');
+      return false;
+    }
+    setIsSavingBilling(true);
+    setBillingError(null);
+    try {
+      const result = await saveCompanyBillingSubscription({
+        companyId: isRealCompanyActive && activeCompany ? activeCompany.companyId : null,
+        actorUid: user?.uid || 'local-preview',
+        planTier: params.planTier,
+        billingCycle: params.billingCycle || billingSubscription.billingCycle,
+        billingEmail:
+          billingSubscription.billingEmail ||
+          activeCompany?.ownerEmail ||
+          user?.email ||
+          'billing@company.com',
+        paymentMethodLabel:
+          params.planTier === 'starter'
+            ? 'No card required on Starter'
+            : billingSubscription.paymentMethodLabel === 'No card required on Starter'
+            ? 'Corporate Visa •••• 4242'
+            : billingSubscription.paymentMethodLabel,
+        taxIdOrPoNumber: billingSubscription.taxIdOrPoNumber,
+        subscriptionStatus: 'active',
+        issueInvoiceOnPaidChange: true,
+      });
+      setBillingSubscription(result.subscription);
+      if (result.createdInvoice) {
+        setInvoices((prev) => [result.createdInvoice!, ...prev]);
+      }
+      return true;
+    } catch (err) {
+      setBillingError(
+        extractFriendlyFirestoreError(err, 'Could not update company subscription plan.')
+      );
+      return false;
+    } finally {
+      setIsSavingBilling(false);
+    }
+  };
+
+  const updateBillingDetails = async (params: {
+    billingEmail: string;
+    paymentMethodLabel?: string;
+    taxIdOrPoNumber?: string;
+  }): Promise<boolean> => {
+    if (isRealCompanyActive && actualRole !== 'admin') {
+      setBillingError('Only Company Admins can update billing preferences.');
+      return false;
+    }
+    setIsSavingBilling(true);
+    setBillingError(null);
+    try {
+      const result = await saveCompanyBillingSubscription({
+        companyId: isRealCompanyActive && activeCompany ? activeCompany.companyId : null,
+        actorUid: user?.uid || 'local-preview',
+        planTier: billingSubscription.planTier,
+        billingCycle: billingSubscription.billingCycle,
+        billingEmail: params.billingEmail,
+        paymentMethodLabel: params.paymentMethodLabel ?? billingSubscription.paymentMethodLabel,
+        taxIdOrPoNumber: params.taxIdOrPoNumber ?? billingSubscription.taxIdOrPoNumber,
+        subscriptionStatus: billingSubscription.subscriptionStatus,
+        issueInvoiceOnPaidChange: false,
+      });
+      setBillingSubscription(result.subscription);
+      return true;
+    } catch (err) {
+      setBillingError(
+        extractFriendlyFirestoreError(err, 'Could not save billing contact or payment settings.')
+      );
+      return false;
+    } finally {
+      setIsSavingBilling(false);
+    }
+  };
+
+  const markInvoiceStatus = async (invoiceId: string, status: CompanyInvoiceStatus) => {
+    if (isRealCompanyActive && actualRole !== 'admin') {
+      setBillingError('Only Company Admins can manage billing invoices.');
+      return;
+    }
+    try {
+      await updateCompanyInvoiceStatus(
+        isRealCompanyActive && activeCompany ? activeCompany.companyId : null,
+        invoiceId,
+        status
+      );
+      setInvoices((prev) =>
+        prev.map((inv) => (inv.invoiceId === invoiceId ? { ...inv, status } : inv))
+      );
+    } catch (err) {
+      setBillingError(extractFriendlyFirestoreError(err, 'Could not update invoice status.'));
+    }
+  };
+
+  const recordUsageMetric = useCallback(
+    async (delta: UsageIncrementDelta) => {
+      const targetCompanyId =
+        isRealCompanyActive && activeCompany ? activeCompany.companyId : null;
+      const actorUid = user?.uid || 'local-preview';
+      try {
+        const updated = await incrementCompanyUsage(targetCompanyId, actorUid, delta);
+        setUsagePeriod(updated);
+        setUsageHistory((prev) => {
+          const rest = prev.filter((p) => p.periodKey !== updated.periodKey);
+          return [updated, ...rest];
+        });
+      } catch {
+        // non-fatal usage sync
+      }
+    },
+    [isRealCompanyActive, activeCompany, user?.uid]
+  );
+
+  const checkQuota = useCallback(
+    (params: {
+      resource: QuotaResourceKey;
+      currentCandidatesCount?: number;
+      currentPublicLinksCount?: number;
+      requestedAmount?: number;
+    }): QuotaCheckResult => {
+      const activeAndPendingSeats =
+        members.filter((m) => m.status === 'active').length +
+        invites.filter((i) => i.status === 'pending').length;
+      return evaluateCompanyQuota({
+        subscription: billingSubscription,
+        usage: usagePeriod,
+        resource: params.resource,
+        currentSeatsCount: Math.max(1, activeAndPendingSeats),
+        currentCandidatesCount: params.currentCandidatesCount ?? 0,
+        currentPublicLinksCount: params.currentPublicLinksCount ?? 0,
+        requestedAmount: params.requestedAmount ?? 1,
+      });
+    },
+    [billingSubscription, usagePeriod, members, invites]
+  );
 
   const lookupInviteByReference = async (reference: string): Promise<CompanyInvite | null> => {
     if (!user) return null;
@@ -467,6 +730,18 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isRealCompanyActive,
         isBootstrapAdmin,
         hasSuspendedMembership,
+        billingSubscription,
+        usagePeriod,
+        usageHistory,
+        invoices,
+        isSavingBilling,
+        billingError,
+        clearBillingError: () => setBillingError(null),
+        changeCompanyPlan,
+        updateBillingDetails,
+        markInvoiceStatus,
+        recordUsageMetric,
+        checkQuota,
         refreshCompanyContext,
         switchCompany,
         createCompany,

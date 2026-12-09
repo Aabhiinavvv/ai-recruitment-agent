@@ -30,6 +30,7 @@ import { generateResumeAIInsights } from '../services/resumeInsightsApi';
 import { buildLocalResumeInsights } from '../services/localResumeInsights';
 import { computeResumeATSScore, getAtsBadgeColors, getCandidateATSScore } from '../services/atsScoringEngine';
 import { useAuth } from '../contexts/AuthContext';
+import { useCompany } from '../contexts/CompanyContext';
 import { createGuestInviteApi } from '../services/guestPortalApi';
 import {
   GmailAuthError,
@@ -244,10 +245,21 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   onPreviewPublicJobLink,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
+  const { checkQuota, recordUsageMetric } = useCompany();
   const canManageCandidates = permissions ? permissions.canManageCandidates : true;
   const canEditBrief = permissions ? permissions.canEditHiringBrief : true;
   const canSendOutreach = permissions ? permissions.canSendOutreach : true;
   const canScheduleInterviews = permissions ? permissions.canScheduleInterviews : true;
+
+  const candidatesQuota = checkQuota({
+    resource: 'candidates',
+    currentCandidatesCount: candidates.length,
+    requestedAmount: 1,
+  });
+  const screeningsQuota = checkQuota({
+    resource: 'screenings',
+    requestedAmount: 1,
+  });
 
   const visibleRoleCandidates = useMemo(() => {
     if (userRole === 'interviewer' && assignedCandidateIds.length > 0) {
@@ -458,6 +470,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           delivery_channel: 'gmail',
           gmail_message_id: res.id,
         };
+        void recordUsageMetric({ emailsDispatched: 1 });
       } catch (err) {
         if (err instanceof GmailAuthError) {
           clearGmailAccessToken();
@@ -1159,6 +1172,25 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     e.target.value = '';
     if (!file) return;
 
+    const candCheck = checkQuota({
+      resource: 'candidates',
+      currentCandidatesCount: candidates.length,
+      requestedAmount: 1,
+    });
+    const screenCheck = checkQuota({
+      resource: 'screenings',
+      requestedAmount: 1,
+    });
+    if (!candCheck.allowed || !screenCheck.allowed) {
+      setUploadErrorMessage(
+        (!candCheck.allowed ? candCheck.reason : screenCheck.reason) ||
+          'Company plan quota reached. Upgrade your subscription in Team & Billing to screen more resumes.'
+      );
+      setWorkspaceSection('intake');
+      setIntakeMode('single');
+      return;
+    }
+
     setIsReadingResumeFile(true);
     setUploadErrorMessage(null);
     try {
@@ -1251,6 +1283,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
       void runResumeAIAnalysis(screenedCandidate, true);
       void runAutonomousIntakeChain([screenedCandidate], activeBrief);
+      void recordUsageMetric({ resumesScreened: 1 });
     } finally {
       setIsReadingResumeFile(false);
     }
@@ -1262,6 +1295,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     meta: { fileCount: number; skippedCount: number }
   ) => {
     if (newCandidates.length === 0) return;
+    void recordUsageMetric({ resumesScreened: newCandidates.length, bulkBatchesRun: 1 });
 
     const sortedNew = [...newCandidates].sort(
       (a, b) => (Number(b.overall_score) || 0) - (Number(a.overall_score) || 0)
@@ -1919,6 +1953,23 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const handleScreenResume = (openSchedulerAfter: boolean = false) => {
     if (!resumeTextInput.trim()) return;
 
+    const candCheck = checkQuota({
+      resource: 'candidates',
+      currentCandidatesCount: candidates.length,
+      requestedAmount: 1,
+    });
+    const screenCheck = checkQuota({
+      resource: 'screenings',
+      requestedAmount: 1,
+    });
+    if (!candCheck.allowed || !screenCheck.allowed) {
+      setUploadErrorMessage(
+        (!candCheck.allowed ? candCheck.reason : screenCheck.reason) ||
+          'Company plan quota reached. Upgrade your subscription in Team & Billing to screen more resumes.'
+      );
+      return;
+    }
+
     const activeBrief: HiringBrief = brief || {
       company_name: companyName,
       job_title: jobTitle,
@@ -2019,6 +2070,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
     void runResumeAIAnalysis(screenedCandidate, true);
     void runAutonomousIntakeChain([screenedCandidate], activeBrief);
+    void recordUsageMetric({ resumesScreened: 1 });
 
     handleClearScreeningForm();
 
@@ -2467,6 +2519,42 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         </div>
       )}
 
+      {( !candidatesQuota.allowed ||
+        !screeningsQuota.allowed ||
+        candidatesQuota.used / Math.max(1, candidatesQuota.limit) >= 0.8 ||
+        screeningsQuota.used / Math.max(1, screeningsQuota.limit) >= 0.8 ) && (
+        <div
+          className={`rounded-xl px-4 py-2.5 border flex flex-wrap items-center justify-between gap-3 text-xs ${
+            !candidatesQuota.allowed || !screeningsQuota.allowed
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
+            <span className="font-semibold">
+              {!candidatesQuota.allowed || !screeningsQuota.allowed
+                ? 'Company Plan Quota Reached'
+                : 'Approaching Company Plan Quota'}
+            </span>
+            <span>
+              Candidates: <strong>{candidatesQuota.used}/{candidatesQuota.limit}</strong>
+            </span>
+            <span>
+              Monthly AI Screenings: <strong>{screeningsQuota.used}/{screeningsQuota.limit}</strong>
+            </span>
+          </div>
+          {onOpenCompanyAccounts && (
+            <button
+              type="button"
+              onClick={onOpenCompanyAccounts}
+              className="font-semibold underline cursor-pointer shrink-0"
+            >
+              Manage Plan &amp; Limits
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Workspace Section Tabs */}
       <nav
         aria-label="Hiring workspace sections"
@@ -2632,6 +2720,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   retentionDays={retentionDays}
                   canManageCandidates={canManageCandidates}
                   canScheduleInterviews={canScheduleInterviews}
+                  remainingScreeningsQuota={screeningsQuota.remaining}
+                  remainingCandidatesQuota={candidatesQuota.remaining}
+                  onOpenBilling={onOpenCompanyAccounts}
                   batchCandidateIds={lastBulkBatchIds}
                   onBatchProcessed={handleBulkBatchProcessed}
                   onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}
@@ -4392,6 +4483,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               retentionDays={retentionDays}
               canManageCandidates={canManageCandidates}
               canScheduleInterviews={canScheduleInterviews}
+              remainingScreeningsQuota={screeningsQuota.remaining}
+              remainingCandidatesQuota={candidatesQuota.remaining}
+              onOpenBilling={onOpenCompanyAccounts}
               batchCandidateIds={lastBulkBatchIds}
               onBatchProcessed={handleBulkBatchProcessed}
               onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}

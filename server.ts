@@ -17,6 +17,18 @@ import {
   upsertScheduledInterview,
 } from './src/db/records.ts';
 import {
+  appendServerAuditLog,
+  authorizeCompanyAuditAccess,
+  formatServerAuditLogsCsv,
+  isSafeAuditScopeId,
+  queryServerAuditLogs,
+  verifyServerAuditChain,
+} from './src/services/serverAuditLogService.ts';
+import type {
+  AuditCategory,
+  AuditSeverity,
+} from './src/types/audit.ts';
+import {
   completeGuestInviteSubmission,
   createGuestInviteRecord,
   getGuestInviteByToken,
@@ -121,6 +133,115 @@ function sendGeminiErrorResponse(
     console.error(`${routeLabel} failed:`, error);
   }
   res.status(status).json({ error: message });
+}
+
+function extractAuditReqContext(req: express.Request): {
+  ipAddress: string;
+  userAgent: string;
+} {
+  const fwd = req.headers['x-forwarded-for'];
+  const rawIp = Array.isArray(fwd)
+    ? fwd[0]
+    : typeof fwd === 'string'
+      ? fwd.split(',')[0]
+      : req.socket?.remoteAddress || 'unknown';
+  const rawUa = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'unknown';
+  return {
+    ipAddress: String(rawIp || 'unknown').trim().slice(0, 64),
+    userAgent: rawUa.trim().slice(0, 180),
+  };
+}
+
+function getBearerFromAuthHeader(req: express.Request): string {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice('Bearer '.length).trim();
+  }
+  return '';
+}
+
+async function recordServerRouteAudit(
+  req: express.Request,
+  params: {
+    category: AuditCategory;
+    severity?: AuditSeverity;
+    action: string;
+    subject: string;
+    fallbackRole?: 'system' | 'candidate';
+    metadata?: Record<string, unknown>;
+  }
+): Promise<void> {
+  try {
+    const ctx = extractAuditReqContext(req);
+    const idTokenHeader =
+      typeof req.headers['x-firebase-id-token'] === 'string'
+        ? req.headers['x-firebase-id-token'].trim()
+        : '';
+    const candidateToken = idTokenHeader || getBearerFromAuthHeader(req);
+    const requestedCompanyId =
+      typeof req.headers['x-company-id'] === 'string'
+        ? req.headers['x-company-id'].trim()
+        : '';
+
+    let targetScope = 'global-server';
+    let actorUid = 'server-system';
+    let actorEmail = 'server@talentflow.internal';
+    let actorName = 'Server Middleware';
+    let actorRole: 'admin' | 'recruiter' | 'interviewer' | 'system' | 'candidate' =
+      params.fallbackRole || 'system';
+
+    if (candidateToken && !req.path.startsWith('/api/gmail/')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(candidateToken);
+        actorUid = decoded.uid;
+        actorEmail = decoded.email || `${decoded.uid}@company.local`;
+        actorName =
+          (typeof decoded.name === 'string' && decoded.name.trim()) ||
+          actorEmail.split('@')[0] ||
+          'Team Member';
+
+        if (isSafeAuditScopeId(requestedCompanyId)) {
+          const authz = await authorizeCompanyAuditAccess({
+            companyId: requestedCompanyId,
+            uid: decoded.uid,
+            email: decoded.email,
+            bearerToken: candidateToken,
+          });
+          if (authz.allowed) {
+            targetScope = requestedCompanyId;
+            actorRole = authz.role;
+            if (authz.displayName) actorName = authz.displayName;
+          } else {
+            targetScope = `personal-${decoded.uid}`;
+          }
+        } else {
+          targetScope = `personal-${decoded.uid}`;
+        }
+      } catch {
+        // Unauthenticated or Gmail OAuth token; log cleanly under isolated global-server scope
+      }
+    }
+
+    await appendServerAuditLog({
+      companyId: targetScope,
+      actorUid,
+      actorEmail,
+      actorName,
+      actorRole,
+      category: params.category,
+      severity: params.severity || 'info',
+      source: 'server_route',
+      action: params.action,
+      subject: params.subject,
+      httpMethod: req.method,
+      endpoint: req.path,
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+      metadata: params.metadata,
+    });
+  } catch {
+    // Non-blocking audit hook
+  }
 }
 
 async function startServer() {
@@ -259,15 +380,309 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // TAMPER-EVIDENT SERVER-SIDE AUDIT LOG LEDGER (SHA-256 HASH-CHAINED)
+  // ============================================================================
+  app.post('/api/audit-logs', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized: Verified identity missing.' });
+        return;
+      }
+
+      const bearerToken = getBearerFromAuthHeader(req);
+      const { companyId, action, subject, category, severity, metadata } = req.body || {};
+
+      const targetCompanyId = isSafeAuditScopeId(companyId)
+        ? companyId.trim()
+        : `personal-${uid}`;
+
+      if (!action || typeof action !== 'string' || !action.trim()) {
+        res.status(400).json({ error: 'Audit event action is required.' });
+        return;
+      }
+
+      const authz = await authorizeCompanyAuditAccess({
+        companyId: targetCompanyId,
+        uid,
+        email: req.user?.email,
+        bearerToken,
+      });
+
+      if (!authz.allowed) {
+        res.status(403).json({ error: authz.reason || 'Forbidden: Not an active company member.' });
+        return;
+      }
+
+      const ctx = extractAuditReqContext(req);
+      const verifiedEmail = req.user?.email || `${uid}@company.local`;
+      const verifiedName =
+        authz.displayName ||
+        (typeof req.user?.name === 'string' && req.user.name.trim()) ||
+        verifiedEmail.split('@')[0] ||
+        'Team Member';
+
+      const entry = await appendServerAuditLog({
+        companyId: targetCompanyId,
+        actorUid: uid,
+        actorEmail: verifiedEmail,
+        actorName: verifiedName,
+        actorRole: authz.role,
+        category,
+        severity,
+        source: 'client_action',
+        action: action.trim(),
+        subject: typeof subject === 'string' && subject.trim() ? subject.trim() : 'Workspace',
+        httpMethod: req.method,
+        endpoint: req.path,
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+        metadata: metadata && typeof metadata === 'object' ? metadata : undefined,
+      });
+
+      if (process.env.SQL_HOST) {
+        void resolveDbUserId(req)
+          .then((dbUserId) =>
+            insertAuditEvent(dbUserId, {
+              timestamp: new Date(entry.serverTimestamp).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              }),
+              actor: entry.actorName,
+              action: entry.action,
+              subject: entry.subject,
+            })
+          )
+          .catch(() => {});
+      }
+
+      res.status(201).json({ entry });
+    } catch (error) {
+      console.error('POST /api/audit-logs failed:', error);
+      res.status(500).json({ error: 'Failed to append server-side audit log.' });
+    }
+  });
+
+  app.get('/api/audit-logs', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized: Verified identity missing.' });
+        return;
+      }
+
+      const bearerToken = getBearerFromAuthHeader(req);
+      const rawCompanyId = req.query.companyId;
+      const targetCompanyId = isSafeAuditScopeId(rawCompanyId)
+        ? rawCompanyId.trim()
+        : `personal-${uid}`;
+
+      const authz = await authorizeCompanyAuditAccess({
+        companyId: targetCompanyId,
+        uid,
+        email: req.user?.email,
+        bearerToken,
+      });
+
+      if (!authz.allowed) {
+        res.status(403).json({ error: authz.reason || 'Forbidden: Not an active company member.' });
+        return;
+      }
+
+      if (authz.role !== 'admin' && authz.role !== 'recruiter') {
+        res.status(403).json({
+          error: 'Forbidden: Full server-side audit logs are restricted to Recruiters and Admins.',
+        });
+        return;
+      }
+
+      const result = await queryServerAuditLogs(targetCompanyId, {
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
+        source: typeof req.query.source === 'string' ? req.query.source : undefined,
+        actorRole: typeof req.query.actorRole === 'string' ? req.query.actorRole : undefined,
+        limit: typeof req.query.limit === 'string' ? Number(req.query.limit) : 120,
+        offset: typeof req.query.offset === 'string' ? Number(req.query.offset) : 0,
+      });
+
+      res.json(result);
+    } catch (error) {
+      console.error('GET /api/audit-logs failed:', error);
+      res.status(500).json({ error: 'Failed to query server-side audit logs.' });
+    }
+  });
+
+  app.get('/api/audit-logs/verify', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized: Verified identity missing.' });
+        return;
+      }
+
+      const bearerToken = getBearerFromAuthHeader(req);
+      const rawCompanyId = req.query.companyId;
+      const targetCompanyId = isSafeAuditScopeId(rawCompanyId)
+        ? rawCompanyId.trim()
+        : `personal-${uid}`;
+
+      const authz = await authorizeCompanyAuditAccess({
+        companyId: targetCompanyId,
+        uid,
+        email: req.user?.email,
+        bearerToken,
+      });
+
+      if (!authz.allowed || (authz.role !== 'admin' && authz.role !== 'recruiter')) {
+        res.status(403).json({
+          error: 'Forbidden: Audit chain verification requires Recruiter or Admin access.',
+        });
+        return;
+      }
+
+      const integrity = await verifyServerAuditChain(targetCompanyId);
+      res.json({ integrity });
+    } catch (error) {
+      console.error('GET /api/audit-logs/verify failed:', error);
+      res.status(500).json({ error: 'Failed to verify server audit hash chain.' });
+    }
+  });
+
+  app.get('/api/audit-logs/export', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized: Verified identity missing.' });
+        return;
+      }
+
+      const bearerToken = getBearerFromAuthHeader(req);
+      const rawCompanyId = req.query.companyId;
+      const targetCompanyId = isSafeAuditScopeId(rawCompanyId)
+        ? rawCompanyId.trim()
+        : `personal-${uid}`;
+
+      const authz = await authorizeCompanyAuditAccess({
+        companyId: targetCompanyId,
+        uid,
+        email: req.user?.email,
+        bearerToken,
+      });
+
+      if (!authz.allowed || (authz.role !== 'admin' && authz.role !== 'recruiter')) {
+        res.status(403).json({
+          error: 'Forbidden: Audit log compliance export requires Recruiter or Admin access.',
+        });
+        return;
+      }
+
+      const format = req.query.format === 'csv' ? 'csv' : 'json';
+      const ctx = extractAuditReqContext(req);
+      const verifiedEmail = req.user?.email || `${uid}@company.local`;
+      const verifiedName =
+        authz.displayName ||
+        (typeof req.user?.name === 'string' && req.user.name.trim()) ||
+        verifiedEmail.split('@')[0] ||
+        'Team Member';
+
+      await appendServerAuditLog({
+        companyId: targetCompanyId,
+        actorUid: uid,
+        actorEmail: verifiedEmail,
+        actorName: verifiedName,
+        actorRole: authz.role,
+        category: 'privacy_retention',
+        severity: 'warning',
+        source: 'server_route',
+        action: `Exported tamper-evident server audit ledger (${format.toUpperCase()})`,
+        subject: targetCompanyId,
+        httpMethod: req.method,
+        endpoint: req.path,
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+
+      const snapshot = await queryServerAuditLogs(targetCompanyId, { limit: 250, offset: 0 });
+      const dateStamp = new Date().toISOString().slice(0, 10);
+
+      if (format === 'csv') {
+        const csv = formatServerAuditLogsCsv(snapshot.entries);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="server-audit-log-${targetCompanyId}-${dateStamp}.csv"`
+        );
+        res.send(csv);
+        return;
+      }
+
+      const bundle = {
+        exportFormat: 'talentflow-server-audit-ledger-v1',
+        exportedAt: new Date().toISOString(),
+        exportedBy: verifiedEmail,
+        companyId: targetCompanyId,
+        chainIntegrity: snapshot.integrity,
+        entries: snapshot.entries,
+      };
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="server-audit-log-${targetCompanyId}-${dateStamp}.json"`
+      );
+      res.send(JSON.stringify(bundle, null, 2));
+    } catch (error) {
+      console.error('GET /api/audit-logs/export failed:', error);
+      res.status(500).json({ error: 'Failed to export server audit log archive.' });
+    }
+  });
+
   app.post('/api/audit', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const userId = await resolveDbUserId(req);
-      const { event } = req.body || {};
-      if (!event || !event.action) {
+      const uid = req.user?.uid;
+      const { event, companyId } = req.body || {};
+      if (!uid || !event || !event.action) {
         res.status(400).json({ error: 'Missing audit event payload' });
         return;
       }
-      await insertAuditEvent(userId, event);
+      const bearerToken = getBearerFromAuthHeader(req);
+      const targetCompanyId = isSafeAuditScopeId(companyId)
+        ? companyId.trim()
+        : `personal-${uid}`;
+      const authz = await authorizeCompanyAuditAccess({
+        companyId: targetCompanyId,
+        uid,
+        email: req.user?.email,
+        bearerToken,
+      });
+      if (!authz.allowed) {
+        res.status(403).json({ error: authz.reason || 'Forbidden' });
+        return;
+      }
+      const ctx = extractAuditReqContext(req);
+      await appendServerAuditLog({
+        companyId: targetCompanyId,
+        actorUid: uid,
+        actorEmail: req.user?.email || `${uid}@company.local`,
+        actorName:
+          authz.displayName ||
+          (typeof event.actor === 'string' ? event.actor : 'Team Member'),
+        actorRole: authz.role,
+        source: 'client_action',
+        action: String(event.action),
+        subject: String(event.subject || 'Workspace'),
+        httpMethod: req.method,
+        endpoint: req.path,
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+
+      if (process.env.SQL_HOST) {
+        const userId = await resolveDbUserId(req);
+        await insertAuditEvent(userId, event);
+      }
       res.json({ ok: true });
     } catch (error) {
       console.error('POST /api/audit failed:', error);
@@ -302,6 +717,12 @@ async function startServer() {
         experienceYears: typeof experienceYears === 'string' ? experienceYears : undefined,
         educationSummary: typeof educationSummary === 'string' ? educationSummary : undefined,
         overallScore: typeof overallScore === 'number' ? overallScore : undefined,
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `Server analyzed candidate resume via Gemini (${typeof targetRole === 'string' ? targetRole : 'Software Engineer'})`,
+        subject: typeof candidateName === 'string' ? candidateName : 'Candidate',
       });
 
       res.json({ insights });
@@ -349,6 +770,12 @@ async function startServer() {
           typeof recruiterScratchpad === 'string' ? recruiterScratchpad : undefined,
         rawNotes: typeof rawNotes === 'string' ? rawNotes : undefined,
         turns: Array.isArray(turns) ? turns : undefined,
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Server generated AI interview conclusion (${typeof roundLabel === 'string' ? roundLabel : 'Technical Interview'})`,
+        subject: typeof candidateName === 'string' ? candidateName : 'Candidate',
       });
 
       res.json(result);
@@ -513,6 +940,12 @@ async function startServer() {
         overdueFollowUpCount: typeof overdueFollowUpCount === 'number' ? overdueFollowUpCount : 0,
       });
 
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `Executed server-side Multi-Agent Pipeline Orchestra (${candidates.length} candidates)`,
+        subject: typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim().slice(0, 120) : 'Hiring Pipeline',
+      });
+
       res.json(result);
     } catch (error: unknown) {
       sendGeminiErrorResponse(
@@ -629,6 +1062,12 @@ async function startServer() {
               : 'Code Verifier Agent unavailable right now.';
         }
       }
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Executed server code sandbox evaluation (${execution.language}: ${execution.passedCount ?? 0}/${execution.totalCount ?? 0} tests passed)`,
+        subject: typeof candidateName === 'string' && candidateName.trim() ? candidateName : 'Candidate',
+      });
 
       res.json({
         execution,
@@ -853,6 +1292,12 @@ async function startServer() {
         return;
       }
 
+      void recordServerRouteAudit(req, {
+        category: 'outreach_comms',
+        action: `Dispatched real email via server Gmail relay (${cleanSubject.slice(0, 80)})`,
+        subject: cleanTo,
+      });
+
       res.json({
         ok: true,
         id: gmailData.id || `msg-${Date.now()}`,
@@ -941,6 +1386,12 @@ async function startServer() {
         agentOpeningBrief: sessionPacket.agentOpeningBrief,
         questions: sessionPacket.questions,
         expiresAt,
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Minted 48h locked AI guest portal link (${safeRound})`,
+        subject: `${candidateName.trim().slice(0, 120)} (${candidateId.trim().slice(0, 64)})`,
       });
 
       res.json({
@@ -1422,6 +1873,19 @@ async function startServer() {
         submissionPayload,
         candidateFeedback: feedbackReport,
         auditEvent,
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        severity: trustIndex < 70 ? 'warning' : 'info',
+        fallbackRole: 'candidate',
+        action: `Candidate submitted locked guest portal assessment (${aiEval.conclusion.recommendedOutcome}, ${aiEval.conclusion.compositeScore}/100, Trust: ${trustIndex}%)`,
+        subject: `${invite.candidateName} (${invite.candidateId})`,
+        metadata: {
+          trustIndex,
+          compositeScore: aiEval.conclusion.compositeScore,
+          roundType: invite.roundType,
+        },
       });
 
       const receiptCode = `GUEST-${invite.candidateId}-${token.slice(0, 6).toUpperCase()}`;

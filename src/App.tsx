@@ -22,10 +22,14 @@ import {
   GuestInviteSummary,
 } from './types';
 import {
+  DEFAULT_BACKUP_RETENTION_COUNT,
   DEFAULT_RETENTION_DAYS,
   ROLE_DISPLAY_META,
   computeRetentionExpiryIso,
   getDaysUntilRetentionExpiry,
+  type BackupTriggerType,
+  type CompanyBackupSnapshotPayload,
+  type CompanyDatabaseBackupRecord,
 } from './types/company';
 import { ROLE_REQUIREMENTS, SAMPLE_CANDIDATES } from './data/roles';
 import { recruitmentAgent } from './services/recruitmentAgent';
@@ -64,9 +68,24 @@ import {
 import {
   deleteCompanyCandidateData,
   loadCompanyCandidates,
+  loadCompanyInterviews,
   syncCompanyCandidate,
   syncCompanyInterview,
 } from './services/companyFirestoreService';
+import {
+  computeFastStateHash,
+  createCompanyBackup,
+  deleteCompanyBackup,
+  loadCompanyBackups,
+  loadCompanyWorkspaceState,
+  loadWorkspaceStateLocal,
+  restoreWorkspaceSnapshotToFirestore,
+  saveCompanyWorkspaceState,
+  saveWorkspaceStateLocal,
+  verifyFirestoreStorageHealth,
+  type StorageIntegrityReport,
+} from './services/databaseBackupService';
+import { appendServerAuditLogApi } from './services/auditLogApi';
 import {
   deletePublicJobPosting,
   loadCompanyPublicApplications,
@@ -260,6 +279,8 @@ function AppContent() {
     isRealCompanyActive,
     updateCompanyDetails,
     recordCompanyAudit,
+    checkQuota,
+    recordUsageMetric,
   } = useCompany();
 
   const [activeTab, setActiveTab] = useState<
@@ -314,10 +335,39 @@ function AppContent() {
   const hydratedUidRef = useRef<string | null>(null);
   const companyHydratedIdRef = useRef<string | null>(null);
   const retentionCheckedCompanyRef = useRef<string | null>(null);
+  const autoBackupCheckedCompanyRef = useRef<string | null>(null);
   const suppressNextSyncRef = useRef<boolean>(false);
   const persistedEventCountRef = useRef<number>(0);
+  const storageRevisionRef = useRef<number>(1);
+  const lastSyncedCandidateHashesRef = useRef<Map<string, string>>(new Map());
+  const lastSyncedInterviewHashesRef = useRef<Map<string, string>>(new Map());
+  const lastWorkspaceStateHashRef = useRef<string>('');
+  const serverSessionAuditedRef = useRef<string | null>(null);
   const effectiveRetentionDays =
     activeCompany?.candidateRetentionDays ?? DEFAULT_RETENTION_DAYS;
+  const [serverAuditRefreshNonce, setServerAuditRefreshNonce] = useState<number>(0);
+
+  const [storageSyncStatus, setStorageSyncStatus] = useState<{
+    syncState: 'synced' | 'syncing' | 'error' | 'local';
+    storageBackend: 'firestore' | 'local_preview';
+    lastSyncedAt: string | null;
+    storageRevision: number;
+    error: string | null;
+    lastBackupAt: string | null;
+  }>({
+    syncState: 'local',
+    storageBackend: 'local_preview',
+    lastSyncedAt: null,
+    storageRevision: 1,
+    error: null,
+    lastBackupAt: null,
+  });
+  const [companyBackups, setCompanyBackups] = useState<CompanyDatabaseBackupRecord[]>([]);
+  const [isLoadingBackups, setIsLoadingBackups] = useState<boolean>(false);
+  const [isCreatingBackup, setIsCreatingBackup] = useState<boolean>(false);
+  const [isRestoringBackup, setIsRestoringBackup] = useState<boolean>(false);
+  const [latestIntegrityReport, setLatestIntegrityReport] =
+    useState<StorageIntegrityReport | null>(null);
 
   // Public Job Apply Link state
   const [publishedPublicJobs, setPublishedPublicJobs] = useState<PublicJobPosting[]>([]);
@@ -350,14 +400,42 @@ function AppContent() {
     recruitmentAgent.configure(undefined, provider, model, cutoffScore);
   }, [provider, model, cutoffScore]);
 
-  // Hydrate or seed authenticated user's persisted workspace
+  // Hydrate reliable local fallback if legacy SQL workspace is not active
   useEffect(() => {
     if (!authReady) return;
     if (!user || !idToken) {
       hydratedUidRef.current = null;
+      const localSnapshot = loadWorkspaceStateLocal(null);
+      if (localSnapshot && !isRealCompanyActive) {
+        suppressNextSyncRef.current = true;
+        if (localSnapshot.brief) setBrief(localSnapshot.brief);
+        if (typeof localSnapshot.cutoffScore === 'number') {
+          setCutoffScore(localSnapshot.cutoffScore);
+        }
+        if (Array.isArray(localSnapshot.candidates) && localSnapshot.candidates.length > 0) {
+          setCandidates(localSnapshot.candidates);
+        }
+        if (Array.isArray(localSnapshot.scheduledInterviews)) {
+          setScheduledInterviews(localSnapshot.scheduledInterviews);
+        }
+        if (Array.isArray(localSnapshot.outreachQueue)) {
+          setOutreachQueue(localSnapshot.outreachQueue);
+        }
+        storageRevisionRef.current = Math.max(1, localSnapshot.storageRevision || 1);
+        setStorageSyncStatus((prev) => ({
+          ...prev,
+          syncState: 'local',
+          storageBackend: 'local_preview',
+          lastSyncedAt: localSnapshot.lastSyncedAt || null,
+          storageRevision: storageRevisionRef.current,
+        }));
+        setTimeout(() => {
+          suppressNextSyncRef.current = false;
+        }, 250);
+      }
       return;
     }
-    if (hydratedUidRef.current === user.uid) return;
+    if (hydratedUidRef.current === user.uid || isRealCompanyActive) return;
 
     let cancelled = false;
     (async () => {
@@ -398,19 +476,17 @@ function AppContent() {
             suppressNextSyncRef.current = false;
           }, 300);
         }
-      } catch (err) {
-        if (!cancelled) {
-          console.warn('Legacy SQL workspace sync unavailable, continuing with Firestore/session state:', err);
-        }
+      } catch {
+        // Firestore workspaceState/current handles authoritative durable sync when a company is active
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [authReady, user?.uid, idToken]);
+  }, [authReady, user?.uid, idToken, isRealCompanyActive]);
 
-  // Hydrate shared Company Candidates from Firestore when activeCompany changes
+  // Hydrate full Company Workspace (workspaceState, candidates, interviews, backups) from Firestore
   useEffect(() => {
     if (!user || !activeCompany) {
       companyHydratedIdRef.current = null;
@@ -418,30 +494,69 @@ function AppContent() {
     }
     let cancelled = false;
     companyHydratedIdRef.current = null;
+    lastSyncedCandidateHashesRef.current = new Map();
+    lastSyncedInterviewHashesRef.current = new Map();
+    lastWorkspaceStateHashRef.current = '';
+    setIsLoadingBackups(true);
+    setStorageSyncStatus((prev) => ({
+      ...prev,
+      syncState: 'syncing',
+      storageBackend: 'firestore',
+      error: null,
+    }));
+
     (async () => {
       try {
-        const companyCands = await loadCompanyCandidates(activeCompany.companyId);
+        const [wsState, companyCands, companyInterviews, backupsList] = await Promise.all([
+          loadCompanyWorkspaceState(activeCompany.companyId).catch(() => null),
+          loadCompanyCandidates(activeCompany.companyId),
+          loadCompanyInterviews(activeCompany.companyId).catch(() => []),
+          permissions.canManageBackups
+            ? loadCompanyBackups(activeCompany.companyId).catch(() => [])
+            : Promise.resolve([]),
+        ]);
         if (cancelled) return;
+
+        suppressNextSyncRef.current = true;
+        const sampleById = new Map(SAMPLE_CANDIDATES.map((c) => [c.candidate_id, c]));
+
+        let resolvedBrief = brief;
+        let resolvedCutoff = cutoffScore;
+        let resolvedOutreach = outreachQueue;
+        let resolvedCandidates = candidates;
+        let resolvedInterviews = scheduledInterviews;
+
+        if (wsState) {
+          if (wsState.brief) {
+            resolvedBrief = wsState.brief as unknown as HiringBrief;
+            setBrief(resolvedBrief);
+          }
+          if (typeof wsState.cutoffScore === 'number') {
+            resolvedCutoff = wsState.cutoffScore;
+            setCutoffScore(resolvedCutoff);
+          }
+          if (Array.isArray(wsState.outreachQueue)) {
+            resolvedOutreach = wsState.outreachQueue as unknown as OutreachDraft[];
+            setOutreachQueue(resolvedOutreach);
+          }
+          storageRevisionRef.current = Math.max(1, wsState.storageRevision || 1);
+        }
+
         if (companyCands.length > 0) {
-          suppressNextSyncRef.current = true;
-          setCandidates((prev) => {
-            const byId = new Map(prev.map((c) => [c.candidate_id, c]));
-            companyCands.forEach((cc) => {
-              const existing = byId.get(cc.candidateId);
-              if (existing) {
-                byId.set(cc.candidateId, { ...existing, ...cc.payload } as Candidate);
-              } else if (cc.payload && cc.payload.name) {
-                byId.set(cc.candidateId, cc.payload as Candidate);
-              }
-            });
-            return Array.from(byId.values());
-          });
-          setTimeout(() => {
-            suppressNextSyncRef.current = false;
-          }, 300);
+          resolvedCandidates = companyCands
+            .map((cc) => {
+              const fallbackSample = sampleById.get(cc.candidateId);
+              return {
+                ...(fallbackSample || {}),
+                ...(cc.payload || {}),
+                candidate_id: cc.candidateId,
+              } as Candidate;
+            })
+            .filter((c) => Boolean(c.name));
+          setCandidates(resolvedCandidates);
+          setSelectedCandidateId(resolvedCandidates[0]?.candidate_id || null);
         } else if (actualRole === 'admin' || actualRole === 'recruiter') {
-          // Seed current starter candidates into the newly created company workspace once
-          for (const cand of candidates.slice(0, 6)) {
+          for (const cand of candidates.slice(0, 12)) {
             await syncCompanyCandidate(
               activeCompany.companyId,
               user.uid,
@@ -450,19 +565,120 @@ function AppContent() {
             ).catch(() => {});
           }
         }
+
+        if (companyInterviews.length > 0) {
+          resolvedInterviews = companyInterviews;
+          setScheduledInterviews(resolvedInterviews);
+        } else if (wsState) {
+          resolvedInterviews = [];
+          setScheduledInterviews([]);
+        } else if (actualRole === 'admin' || actualRole === 'recruiter') {
+          for (const iv of scheduledInterviews.slice(0, 12)) {
+            await syncCompanyInterview(activeCompany.companyId, user.uid, iv).catch(() => {});
+          }
+        }
+
+        if (!wsState && (actualRole === 'admin' || actualRole === 'recruiter')) {
+          const seededState = await saveCompanyWorkspaceState({
+            companyId: activeCompany.companyId,
+            userUid: user.uid,
+            brief: resolvedBrief,
+            cutoffScore: resolvedCutoff,
+            outreachQueue: resolvedOutreach,
+            candidateCount: resolvedCandidates.length,
+            interviewCount: resolvedInterviews.length,
+            storageRevision: 1,
+          }).catch(() => ({
+            storageRevision: 1,
+            lastSyncedAt: new Date().toISOString(),
+          }));
+          storageRevisionRef.current = seededState.storageRevision;
+        }
+
+        // Prime hash caches to eliminate redundant initial writes
+        const candHashMap = new Map<string, string>();
+        resolvedCandidates.forEach((c) => candHashMap.set(c.candidate_id, computeFastStateHash(c)));
+        lastSyncedCandidateHashesRef.current = candHashMap;
+
+        const ivHashMap = new Map<string, string>();
+        resolvedInterviews.forEach((iv) => ivHashMap.set(iv.id, computeFastStateHash(iv)));
+        lastSyncedInterviewHashesRef.current = ivHashMap;
+
+        lastWorkspaceStateHashRef.current = computeFastStateHash({
+          brief: resolvedBrief,
+          cutoffScore: resolvedCutoff,
+          outreachQueue: resolvedOutreach,
+          cLen: resolvedCandidates.length,
+          iLen: resolvedInterviews.length,
+        });
+
+        setCompanyBackups(backupsList);
+        setStorageSyncStatus({
+          syncState: 'synced',
+          storageBackend: 'firestore',
+          lastSyncedAt: wsState?.lastSyncedAt || new Date().toISOString(),
+          storageRevision: storageRevisionRef.current,
+          error: null,
+          lastBackupAt: backupsList[0]?.createdAt || null,
+        });
+
+        saveWorkspaceStateLocal(activeCompany.companyId, {
+          brief: resolvedBrief,
+          cutoffScore: resolvedCutoff,
+          candidates: resolvedCandidates,
+          scheduledInterviews: resolvedInterviews,
+          outreachQueue: resolvedOutreach,
+          storageRevision: storageRevisionRef.current,
+          lastSyncedAt: wsState?.lastSyncedAt || new Date().toISOString(),
+        });
+
         if (!cancelled) {
           companyHydratedIdRef.current = activeCompany.companyId;
+          const sessionKey = `${user.uid}:${activeCompany.companyId}`;
+          if (serverSessionAuditedRef.current !== sessionKey) {
+            serverSessionAuditedRef.current = sessionKey;
+            void user
+              .getIdToken()
+              .then((freshTok) =>
+                appendServerAuditLogApi({
+                  token: freshTok,
+                  companyId: activeCompany.companyId,
+                  category: 'auth_access',
+                  severity: 'info',
+                  action: `Verified workspace session started (${ROLE_DISPLAY_META[actualRole].label})`,
+                  subject: activeCompany.name,
+                })
+              )
+              .then(() => {
+                setServerAuditRefreshNonce((n) => n + 1);
+              })
+              .catch(() => {});
+          }
+          setTimeout(() => {
+            suppressNextSyncRef.current = false;
+          }, 350);
         }
       } catch (err) {
-        console.warn('Company candidate hydration notice:', err);
+        if (!cancelled) {
+          setStorageSyncStatus((prev) => ({
+            ...prev,
+            syncState: 'error',
+            error: err instanceof Error ? err.message : 'Unable to sync company workspace.',
+          }));
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingBackups(false);
+        }
       }
     })();
+
     return () => {
       cancelled = true;
     };
   }, [user?.uid, activeCompany?.companyId]);
 
-  // Auto-sync candidate evaluations & feedback updates into Firestore Company Workspace
+  // Dirty-checked auto-sync for Candidate evaluations & feedback updates into Firestore
   useEffect(() => {
     if (
       !user ||
@@ -472,19 +688,168 @@ function AppContent() {
     ) {
       return;
     }
+
+    const changedCandidates = candidates.slice(0, 100).filter((cand) => {
+      const nextHash = computeFastStateHash(cand);
+      return lastSyncedCandidateHashesRef.current.get(cand.candidate_id) !== nextHash;
+    });
+
+    if (changedCandidates.length === 0) return;
+
     const timer = setTimeout(() => {
-      const toSync = candidates.slice(0, 50);
-      for (const cand of toSync) {
-        void syncCompanyCandidate(
-          activeCompany.companyId,
-          user.uid,
-          cand,
-          actualRole
-        ).catch(() => {});
-      }
-    }, 900);
+      setStorageSyncStatus((prev) => ({ ...prev, syncState: 'syncing', error: null }));
+      void (async () => {
+        try {
+          for (const cand of changedCandidates) {
+            await syncCompanyCandidate(
+              activeCompany.companyId,
+              user.uid,
+              cand,
+              actualRole
+            );
+            lastSyncedCandidateHashesRef.current.set(
+              cand.candidate_id,
+              computeFastStateHash(cand)
+            );
+          }
+          setStorageSyncStatus((prev) => ({
+            ...prev,
+            syncState: 'synced',
+            lastSyncedAt: new Date().toISOString(),
+            error: null,
+          }));
+        } catch (err) {
+          setStorageSyncStatus((prev) => ({
+            ...prev,
+            syncState: 'error',
+            error: err instanceof Error ? err.message : 'Candidate sync failed.',
+          }));
+        }
+      })();
+    }, 850);
+
     return () => clearTimeout(timer);
   }, [candidates, user?.uid, activeCompany?.companyId, actualRole]);
+
+  // Dirty-checked auto-sync for Scheduled Interviews into Firestore
+  useEffect(() => {
+    if (
+      !user ||
+      !activeCompany ||
+      companyHydratedIdRef.current !== activeCompany.companyId ||
+      suppressNextSyncRef.current
+    ) {
+      return;
+    }
+    if (actualRole !== 'admin' && actualRole !== 'recruiter') return;
+
+    const changedInterviews = scheduledInterviews.slice(0, 80).filter((iv) => {
+      const nextHash = computeFastStateHash(iv);
+      return lastSyncedInterviewHashesRef.current.get(iv.id) !== nextHash;
+    });
+
+    if (changedInterviews.length === 0) return;
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          for (const iv of changedInterviews) {
+            await syncCompanyInterview(activeCompany.companyId, user.uid, iv);
+            lastSyncedInterviewHashesRef.current.set(iv.id, computeFastStateHash(iv));
+          }
+        } catch {
+          // non-fatal background sync notice handled by workspaceState
+        }
+      })();
+    }, 850);
+
+    return () => clearTimeout(timer);
+  }, [scheduledInterviews, user?.uid, activeCompany?.companyId, actualRole]);
+
+  // Dirty-checked durable sync for Workspace State (brief, cutoffScore, outreachQueue, counts)
+  useEffect(() => {
+    if (suppressNextSyncRef.current) return;
+
+    const nextStateHash = computeFastStateHash({
+      brief,
+      cutoffScore,
+      outreachQueue,
+      cLen: candidates.length,
+      iLen: scheduledInterviews.length,
+    });
+
+    if (nextStateHash === lastWorkspaceStateHashRef.current) return;
+
+    const timer = setTimeout(() => {
+      const targetCompanyId = activeCompany?.companyId || null;
+      const nowIso = new Date().toISOString();
+
+      saveWorkspaceStateLocal(targetCompanyId, {
+        brief,
+        cutoffScore,
+        candidates,
+        scheduledInterviews,
+        outreachQueue,
+        storageRevision: storageRevisionRef.current,
+        lastSyncedAt: nowIso,
+      });
+
+      if (
+        !user ||
+        !activeCompany ||
+        companyHydratedIdRef.current !== activeCompany.companyId ||
+        (actualRole !== 'admin' && actualRole !== 'recruiter')
+      ) {
+        lastWorkspaceStateHashRef.current = nextStateHash;
+        return;
+      }
+
+      const nextRev = storageRevisionRef.current + 1;
+      setStorageSyncStatus((prev) => ({ ...prev, syncState: 'syncing', error: null }));
+
+      void saveCompanyWorkspaceState({
+        companyId: activeCompany.companyId,
+        userUid: user.uid,
+        brief,
+        cutoffScore,
+        outreachQueue,
+        candidateCount: candidates.length,
+        interviewCount: scheduledInterviews.length,
+        storageRevision: nextRev,
+      })
+        .then((res) => {
+          storageRevisionRef.current = res.storageRevision;
+          lastWorkspaceStateHashRef.current = nextStateHash;
+          setStorageSyncStatus((prev) => ({
+            ...prev,
+            syncState: 'synced',
+            storageBackend: 'firestore',
+            lastSyncedAt: res.lastSyncedAt,
+            storageRevision: res.storageRevision,
+            error: null,
+          }));
+        })
+        .catch((err) => {
+          setStorageSyncStatus((prev) => ({
+            ...prev,
+            syncState: 'error',
+            error:
+              err instanceof Error ? err.message : 'Workspace state backup sync failed.',
+          }));
+        });
+    }, 1000);
+
+    return () => clearTimeout(timer);
+  }, [
+    brief,
+    cutoffScore,
+    outreachQueue,
+    candidates.length,
+    scheduledInterviews.length,
+    user?.uid,
+    activeCompany?.companyId,
+    actualRole,
+  ]);
 
   // Public Job Apply Link: Load published links & auto-screen new inbound applications
   const handleSyncPublicApplications = async (): Promise<number> => {
@@ -508,10 +873,33 @@ function AppContent() {
 
       const activeBriefForScreening: HiringBrief = brief || createInitialBrief();
       const pendingApps = apps.filter((a) => a.status === 'submitted');
+      const candQuota = checkQuota({
+        resource: 'candidates',
+        currentCandidatesCount: candidates.length,
+        requestedAmount: 1,
+      });
+      const screenQuota = checkQuota({
+        resource: 'screenings',
+        requestedAmount: 1,
+      });
+      const maxImportable = Math.min(candQuota.remaining, screenQuota.remaining);
+      const appsToImport = pendingApps.slice(0, maxImportable);
+      if (pendingApps.length > 0 && appsToImport.length === 0) {
+        setPublicApplyError(
+          candQuota.remaining <= 0
+            ? candQuota.reason || 'Company candidate profile limit reached.'
+            : screenQuota.reason || 'Company monthly AI screening limit reached.'
+        );
+      } else if (pendingApps.length > appsToImport.length) {
+        setPublicApplyError(
+          `Imported ${appsToImport.length} of ${pendingApps.length} pending public application(s). Remaining submissions were paused because your plan quota was reached.`
+        );
+      }
+
       const newlyScreened: Candidate[] = [];
       const updatedAppsMap = new Map(apps.map((a) => [a.applicationId, a]));
 
-      for (const app of pendingApps) {
+      for (const app of appsToImport) {
         const matchedJob = jobs.find((j) => j.jobSlug === app.jobSlug);
         const roleTitle = app.jobTitle || matchedJob?.jobTitle || activeBriefForScreening.job_title;
         const reqText = matchedJob?.requirements || activeBriefForScreening.requirements;
@@ -628,6 +1016,10 @@ function AppContent() {
         };
         setEvents((prev) => [...prev, evt]);
         void recordCompanyAudit(evt);
+        void recordUsageMetric({
+          resumesScreened: newlyScreened.length,
+          publicApplicationsReceived: newlyScreened.length,
+        });
       }
 
       return newlyScreened.length;
@@ -644,6 +1036,24 @@ function AppContent() {
   const handlePublishPublicJobLink = async (
     existingSlug?: string
   ): Promise<PublicJobPosting | null> => {
+    const isAlreadyActiveExisting = Boolean(
+      existingSlug && publishedPublicJobs.some((j) => j.jobSlug === existingSlug && j.isActive)
+    );
+    if (!isAlreadyActiveExisting) {
+      const linkQuota = checkQuota({
+        resource: 'publicLinks',
+        currentPublicLinksCount: publishedPublicJobs.filter((j) => j.isActive).length,
+        requestedAmount: 1,
+      });
+      if (!linkQuota.allowed) {
+        setPublicApplyError(
+          linkQuota.reason ||
+            `Public job apply link limit reached (${linkQuota.used}/${linkQuota.limit}). Upgrade your plan in Company Accounts.`
+        );
+        return null;
+      }
+    }
+
     const targetBrief = brief || createInitialBrief();
     setIsPublishingPublicJob(true);
     setPublicApplyError(null);
@@ -694,6 +1104,23 @@ function AppContent() {
   const handleTogglePublicJobActive = async (jobSlug: string, nextActive: boolean) => {
     const targetCompanyId = activeCompany?.companyId || null;
     setPublicApplyError(null);
+    if (nextActive) {
+      const existingJob = publishedPublicJobs.find((j) => j.jobSlug === jobSlug);
+      if (!existingJob?.isActive) {
+        const linkQuota = checkQuota({
+          resource: 'publicLinks',
+          currentPublicLinksCount: publishedPublicJobs.filter((j) => j.isActive).length,
+          requestedAmount: 1,
+        });
+        if (!linkQuota.allowed) {
+          setPublicApplyError(
+            linkQuota.reason ||
+              `Public job apply link limit reached (${linkQuota.used}/${linkQuota.limit}). Upgrade your plan in Company Accounts.`
+          );
+          return;
+        }
+      }
+    }
     try {
       await togglePublicJobActiveStatus(targetCompanyId, jobSlug, nextActive);
       setPublishedPublicJobs((prev) =>
@@ -844,6 +1271,22 @@ function AppContent() {
     setEvents((prev) => [...prev, newEvent]);
     if (isRealCompanyActive) {
       void recordCompanyAudit(newEvent);
+    }
+    if (user) {
+      void user
+        .getIdToken()
+        .then((freshTok) =>
+          appendServerAuditLogApi({
+            token: freshTok,
+            companyId: activeCompany?.companyId || null,
+            action,
+            subject,
+          })
+        )
+        .then(() => {
+          setServerAuditRefreshNonce((n) => n + 1);
+        })
+        .catch(() => {});
     }
   };
 
@@ -1002,6 +1445,9 @@ function AppContent() {
     setScheduledInterviews((prev) =>
       prev.map((item) => (item.id === updated.id ? updated : item))
     );
+    if (user && activeCompany && (actualRole === 'admin' || actualRole === 'recruiter')) {
+      void syncCompanyInterview(activeCompany.companyId, user.uid, updated).catch(() => {});
+    }
     if (user && idToken && hydratedUidRef.current === user.uid) {
       saveScheduledInterviewApi(idToken, updated).catch((err) => {
         console.error('Failed to update scheduled interview:', err);
@@ -1024,6 +1470,9 @@ function AppContent() {
     setScheduledInterviews((prev) =>
       prev.map((item) => (item.id === interviewId ? cancelled : item))
     );
+    if (user && activeCompany && (actualRole === 'admin' || actualRole === 'recruiter')) {
+      void syncCompanyInterview(activeCompany.companyId, user.uid, cancelled).catch(() => {});
+    }
     if (user && idToken && hydratedUidRef.current === user.uid) {
       saveScheduledInterviewApi(idToken, cancelled).catch((err) => {
         console.error('Failed to persist cancelled interview:', err);
@@ -1048,6 +1497,10 @@ function AppContent() {
   };
 
   const handleRegisterGuestInvite = (invite: GuestInviteSummary) => {
+    const isBrandNewInvite = !guestInvites.some((i) => i.token === invite.token);
+    if (isBrandNewInvite) {
+      void recordUsageMetric({ aiInterviewsConducted: 1 });
+    }
     setGuestInvites((prev) => [invite, ...prev.filter((i) => i.token !== invite.token)]);
     if (!idToken && typeof window !== 'undefined') {
       try {
@@ -1522,6 +1975,244 @@ function AppContent() {
     candidates.length,
   ]);
 
+  const handleCreateDatabaseBackup = async (
+    label?: string,
+    triggerType: BackupTriggerType = 'manual'
+  ): Promise<CompanyDatabaseBackupRecord | null> => {
+    if (!permissions.canManageBackups) return null;
+    setIsCreatingBackup(true);
+    try {
+      const actorName =
+        activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter';
+      const created = await createCompanyBackup({
+        companyId: activeCompany?.companyId || null,
+        companyName: activeCompany?.name || brief?.company_name || 'Company Workspace',
+        userUid: user?.uid || 'local-user',
+        userName: actorName,
+        userRole: actualRole,
+        label:
+          label?.trim() ||
+          (triggerType === 'scheduled'
+            ? `Automated Checkpoint (${new Date().toLocaleDateString()})`
+            : `Manual Snapshot (${new Date().toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })})`),
+        triggerType,
+        brief,
+        cutoffScore,
+        candidates,
+        scheduledInterviews,
+        outreachQueue,
+        retentionDays: effectiveRetentionDays,
+        autoDeleteExpiredCandidates: activeCompany?.autoDeleteExpiredCandidates ?? true,
+        retentionCount:
+          activeCompany?.backupRetentionCount ?? DEFAULT_BACKUP_RETENTION_COUNT,
+        canDeleteBackups: permissions.canDeleteBackups,
+      });
+
+      const refreshed = await loadCompanyBackups(activeCompany?.companyId || null).catch(
+        () => null
+      );
+      setCompanyBackups(
+        refreshed && refreshed.length > 0 ? refreshed : [created, ...companyBackups]
+      );
+      setStorageSyncStatus((prev) => ({
+        ...prev,
+        lastBackupAt: created.createdAt || new Date().toISOString(),
+      }));
+      appendAudit(
+        actorName,
+        `Created ${triggerType} database backup (${created.counts.candidates} candidates, SHA-256 verified)`,
+        created.label
+      );
+      return created;
+    } finally {
+      setIsCreatingBackup(false);
+    }
+  };
+
+  const handleRestoreDatabaseBackup = async (
+    snapshot: CompanyBackupSnapshotPayload,
+    sourceLabel: string
+  ): Promise<{ restoredCandidates: number; restoredInterviews: number }> => {
+    if (!permissions.canRestoreBackups) {
+      throw new Error('Only Company Admins can execute point-in-time database restores.');
+    }
+    setIsRestoringBackup(true);
+    try {
+      const actorName =
+        activeMembership?.displayName || user?.displayName || user?.email || 'Admin';
+
+      // 1. Capture pre-restore safety checkpoint automatically
+      await createCompanyBackup({
+        companyId: activeCompany?.companyId || null,
+        companyName: activeCompany?.name || brief?.company_name || 'Company Workspace',
+        userUid: user?.uid || 'local-user',
+        userName: actorName,
+        userRole: actualRole,
+        label: `Pre-restore Safety Backup (before "${sourceLabel.slice(0, 60)}")`,
+        triggerType: 'pre_restore',
+        brief,
+        cutoffScore,
+        candidates,
+        scheduledInterviews,
+        outreachQueue,
+        retentionDays: effectiveRetentionDays,
+        autoDeleteExpiredCandidates: activeCompany?.autoDeleteExpiredCandidates ?? true,
+        retentionCount:
+          activeCompany?.backupRetentionCount ?? DEFAULT_BACKUP_RETENTION_COUNT,
+        canDeleteBackups: permissions.canDeleteBackups,
+      });
+
+      // 2. Apply snapshot to React state cleanly
+      const nextBrief = (snapshot.brief as unknown as HiringBrief | null) || null;
+      const nextCutoff = Math.max(
+        0,
+        Math.min(100, Math.round(Number(snapshot.cutoffScore) || 75))
+      );
+      const nextCandidates = (snapshot.candidates || []) as unknown as Candidate[];
+      const nextInterviews = (snapshot.scheduledInterviews || []) as unknown as ScheduledInterview[];
+      const nextOutreach = (snapshot.outreachQueue || []) as unknown as OutreachDraft[];
+
+      suppressNextSyncRef.current = true;
+      if (nextBrief) setBrief(nextBrief);
+      setCutoffScore(nextCutoff);
+      setCandidates(nextCandidates);
+      setSelectedCandidateId(nextCandidates[0]?.candidate_id || null);
+      setScheduledInterviews(nextInterviews);
+      setOutreachQueue(nextOutreach);
+
+      // 3. Commit restored state to Firestore + update hash caches
+      const nextRev = storageRevisionRef.current + 1;
+      let restoredCandidates = nextCandidates.length;
+      let restoredInterviews = nextInterviews.length;
+      let syncedAt = new Date().toISOString();
+
+      if (activeCompany && user) {
+        const res = await restoreWorkspaceSnapshotToFirestore({
+          companyId: activeCompany.companyId,
+          userUid: user.uid,
+          snapshot,
+          nextRevision: nextRev,
+        });
+        restoredCandidates = res.restoredCandidates;
+        restoredInterviews = res.restoredInterviews;
+        syncedAt = res.lastSyncedAt;
+      }
+
+      storageRevisionRef.current = nextRev;
+      const candHashes = new Map<string, string>();
+      nextCandidates.forEach((c) => candHashes.set(c.candidate_id, computeFastStateHash(c)));
+      lastSyncedCandidateHashesRef.current = candHashes;
+
+      const ivHashes = new Map<string, string>();
+      nextInterviews.forEach((iv) => ivHashes.set(iv.id, computeFastStateHash(iv)));
+      lastSyncedInterviewHashesRef.current = ivHashes;
+
+      lastWorkspaceStateHashRef.current = computeFastStateHash({
+        brief: nextBrief,
+        cutoffScore: nextCutoff,
+        outreachQueue: nextOutreach,
+        cLen: nextCandidates.length,
+        iLen: nextInterviews.length,
+      });
+
+      saveWorkspaceStateLocal(activeCompany?.companyId || null, {
+        brief: nextBrief,
+        cutoffScore: nextCutoff,
+        candidates: nextCandidates,
+        scheduledInterviews: nextInterviews,
+        outreachQueue: nextOutreach,
+        storageRevision: nextRev,
+        lastSyncedAt: syncedAt,
+      });
+
+      const refreshedBackups = await loadCompanyBackups(activeCompany?.companyId || null).catch(
+        () => companyBackups
+      );
+      setCompanyBackups(refreshedBackups);
+      setStorageSyncStatus({
+        syncState: activeCompany ? 'synced' : 'local',
+        storageBackend: activeCompany ? 'firestore' : 'local_preview',
+        lastSyncedAt: syncedAt,
+        storageRevision: nextRev,
+        error: null,
+        lastBackupAt: refreshedBackups[0]?.createdAt || syncedAt,
+      });
+
+      appendAudit(
+        actorName,
+        `Restored company database to "${sourceLabel}" (${restoredCandidates} candidates, ${restoredInterviews} interviews)`,
+        activeCompany?.name || 'Workspace Restore'
+      );
+
+      setTimeout(() => {
+        suppressNextSyncRef.current = false;
+      }, 350);
+
+      return { restoredCandidates, restoredInterviews };
+    } finally {
+      setIsRestoringBackup(false);
+    }
+  };
+
+  const handleDeleteDatabaseBackup = async (backupId: string) => {
+    if (!permissions.canDeleteBackups) return;
+    await deleteCompanyBackup(activeCompany?.companyId || null, backupId);
+    setCompanyBackups((prev) => prev.filter((b) => b.backupId !== backupId));
+    appendAudit(
+      activeMembership?.displayName || user?.displayName || 'Admin',
+      'Deleted archived database backup snapshot',
+      backupId
+    );
+  };
+
+  const handleVerifyStorageIntegrity = async (): Promise<StorageIntegrityReport> => {
+    const report = await verifyFirestoreStorageHealth(
+      activeCompany?.companyId || null,
+      companyBackups
+    );
+    setLatestIntegrityReport(report);
+    return report;
+  };
+
+  // Automatic 24-hour checkpoint backup once per hydrated company workspace
+  useEffect(() => {
+    if (
+      !user ||
+      !activeCompany ||
+      !isRealCompanyActive ||
+      !permissions.canManageBackups ||
+      isLoadingBackups ||
+      companyHydratedIdRef.current !== activeCompany.companyId ||
+      activeCompany.autoBackupEnabled === false
+    ) {
+      return;
+    }
+    if (autoBackupCheckedCompanyRef.current === activeCompany.companyId) return;
+    autoBackupCheckedCompanyRef.current = activeCompany.companyId;
+
+    const latestMs = companyBackups[0]?.createdAt
+      ? new Date(companyBackups[0].createdAt).getTime()
+      : 0;
+    const ageHours = latestMs > 0 ? (Date.now() - latestMs) / (60 * 60 * 1000) : Infinity;
+    if (ageHours >= 24) {
+      void handleCreateDatabaseBackup(
+        `Automated Daily Checkpoint (${new Date().toLocaleDateString()})`,
+        'scheduled'
+      ).catch(() => {});
+    }
+  }, [
+    user?.uid,
+    activeCompany?.companyId,
+    activeCompany?.autoBackupEnabled,
+    isRealCompanyActive,
+    permissions.canManageBackups,
+    isLoadingBackups,
+    companyBackups.length,
+  ]);
+
   if (!authReady || !user || isLoadingCompany || !isRealCompanyActive) {
     return <InviteOnlySignInGate brief={brief} />;
   }
@@ -1694,6 +2385,7 @@ function AppContent() {
               canScheduleInterviews={permissions.canScheduleInterviews}
               canSendOutreach={permissions.canSendOutreach}
               userRole={effectiveRole}
+              onOpenBilling={() => setActiveTab('company')}
             />
           )}
 
@@ -1726,8 +2418,22 @@ function AppContent() {
             <CompanyAccountsTab
               brief={brief}
               candidates={candidates}
+              scheduledInterviewsCount={scheduledInterviews.length}
+              outreachDraftsCount={outreachQueue.length}
+              activePublicLinksCount={publishedPublicJobs.filter((j) => j.isActive).length}
               onAppendAudit={appendAudit}
               onPurgeExpiredCandidates={handlePurgeExpiredCandidates}
+              storageSyncStatus={storageSyncStatus}
+              backups={companyBackups}
+              isLoadingBackups={isLoadingBackups}
+              isCreatingBackup={isCreatingBackup}
+              isRestoringBackup={isRestoringBackup}
+              latestIntegrityReport={latestIntegrityReport}
+              onCreateBackup={handleCreateDatabaseBackup}
+              onRestoreBackup={handleRestoreDatabaseBackup}
+              onDeleteBackup={handleDeleteDatabaseBackup}
+              onVerifyStorageIntegrity={handleVerifyStorageIntegrity}
+              serverAuditRefreshNonce={serverAuditRefreshNonce}
             />
           )}
         </main>

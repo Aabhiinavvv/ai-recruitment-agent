@@ -14,6 +14,14 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidPeriodKey(periodKey) {
+      return periodKey is string && periodKey.size() == 7 && periodKey.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function isValidSha256Hex(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -95,6 +103,7 @@ service cloud.firestore {
           'companyId', 'name', 'domain', 'ownerUid', 'ownerEmail',
           'activeJobTitle', 'briefStatus', 'briefSummary', 'inviteOnlySignIn',
           'candidateRetentionDays', 'autoDeleteExpiredCandidates',
+          'autoBackupEnabled', 'backupRetentionCount',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.companyId)
@@ -116,6 +125,12 @@ service cloud.firestore {
           && data.candidateRetentionDays <= 365
         ))
         && (!('autoDeleteExpiredCandidates' in data) || data.autoDeleteExpiredCandidates is bool)
+        && (!('autoBackupEnabled' in data) || data.autoBackupEnabled is bool)
+        && (!('backupRetentionCount' in data) || (
+          data.backupRetentionCount is number
+          && data.backupRetentionCount >= 3
+          && data.backupRetentionCount <= 50
+        ))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -332,6 +347,180 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function matchesPlanTierBounds(data) {
+      return (
+        data.planTier == 'starter'
+        && data.monthlyPriceUsd == 0
+        && data.seatLimit <= 3
+        && data.candidateLimit <= 25
+        && data.monthlyScreeningsLimit <= 50
+        && data.monthlyInterviewsLimit <= 15
+        && data.publicLinksLimit <= 2
+      ) || (
+        data.planTier == 'growth'
+        && data.monthlyPriceUsd >= 100 && data.monthlyPriceUsd <= 300
+        && data.seatLimit <= 15
+        && data.candidateLimit <= 250
+        && data.monthlyScreeningsLimit <= 500
+        && data.monthlyInterviewsLimit <= 150
+        && data.publicLinksLimit <= 15
+      ) || (
+        data.planTier == 'enterprise'
+        && data.monthlyPriceUsd >= 350 && data.monthlyPriceUsd <= 2500
+        && data.seatLimit <= 100
+        && data.candidateLimit <= 2500
+        && data.monthlyScreeningsLimit <= 5000
+        && data.monthlyInterviewsLimit <= 1500
+        && data.publicLinksLimit <= 100
+      );
+    }
+
+    function isValidCompanyBillingSubscription(data, companyId) {
+      return data.keys().hasAll([
+          'companyId', 'planTier', 'billingCycle', 'subscriptionStatus', 'billingEmail',
+          'seatLimit', 'candidateLimit', 'monthlyScreeningsLimit',
+          'monthlyInterviewsLimit', 'publicLinksLimit', 'monthlyPriceUsd',
+          'currentPeriodStart', 'currentPeriodEnd', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'companyId', 'planTier', 'billingCycle', 'subscriptionStatus', 'billingEmail',
+          'paymentMethodLabel', 'taxIdOrPoNumber',
+          'seatLimit', 'candidateLimit', 'monthlyScreeningsLimit',
+          'monthlyInterviewsLimit', 'publicLinksLimit', 'monthlyPriceUsd',
+          'currentPeriodStart', 'currentPeriodEnd', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.planTier in ['starter', 'growth', 'enterprise']
+        && data.billingCycle in ['monthly', 'annual']
+        && data.subscriptionStatus in ['active', 'trialing', 'past_due', 'canceled']
+        && data.billingEmail is string && data.billingEmail.size() >= 3 && data.billingEmail.size() <= 160
+        && (!('paymentMethodLabel' in data) || (data.paymentMethodLabel is string && data.paymentMethodLabel.size() <= 80))
+        && (!('taxIdOrPoNumber' in data) || (data.taxIdOrPoNumber is string && data.taxIdOrPoNumber.size() <= 80))
+        && data.seatLimit is number && data.seatLimit >= 1
+        && data.candidateLimit is number && data.candidateLimit >= 5
+        && data.monthlyScreeningsLimit is number && data.monthlyScreeningsLimit >= 5
+        && data.monthlyInterviewsLimit is number && data.monthlyInterviewsLimit >= 1
+        && data.publicLinksLimit is number && data.publicLinksLimit >= 1
+        && data.monthlyPriceUsd is number && data.monthlyPriceUsd >= 0
+        && matchesPlanTierBounds(data)
+        && data.currentPeriodStart is string && data.currentPeriodStart.size() >= 4 && data.currentPeriodStart.size() <= 40
+        && data.currentPeriodEnd is string && data.currentPeriodEnd.size() >= 4 && data.currentPeriodEnd.size() <= 40
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyUsagePeriod(data, companyId, periodKey) {
+      return data.keys().hasAll([
+          'periodKey', 'companyId', 'resumesScreened', 'bulkBatchesRun',
+          'aiInterviewsConducted', 'publicApplicationsReceived', 'emailsDispatched',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'periodKey', 'companyId', 'resumesScreened', 'bulkBatchesRun',
+          'aiInterviewsConducted', 'publicApplicationsReceived', 'emailsDispatched',
+          'lastActivityAt', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidPeriodKey(data.periodKey)
+        && data.periodKey == periodKey
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.resumesScreened is number && data.resumesScreened >= 0 && data.resumesScreened <= 100000
+        && data.bulkBatchesRun is number && data.bulkBatchesRun >= 0 && data.bulkBatchesRun <= 10000
+        && data.aiInterviewsConducted is number && data.aiInterviewsConducted >= 0 && data.aiInterviewsConducted <= 100000
+        && data.publicApplicationsReceived is number && data.publicApplicationsReceived >= 0 && data.publicApplicationsReceived <= 100000
+        && data.emailsDispatched is number && data.emailsDispatched >= 0 && data.emailsDispatched <= 100000
+        && (!('lastActivityAt' in data) || (data.lastActivityAt is string && data.lastActivityAt.size() <= 40))
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyInvoice(data, companyId, invoiceId) {
+      return data.keys().hasAll([
+          'invoiceId', 'companyId', 'invoiceNumber', 'periodLabel', 'planTier',
+          'billingCycle', 'amountUsd', 'status', 'description', 'issuedAt',
+          'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'invoiceId', 'companyId', 'invoiceNumber', 'periodLabel', 'planTier',
+          'billingCycle', 'amountUsd', 'status', 'description', 'issuedAt',
+          'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.invoiceId)
+        && data.invoiceId == invoiceId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 3 && data.invoiceNumber.size() <= 40
+        && data.periodLabel is string && data.periodLabel.size() >= 3 && data.periodLabel.size() <= 60
+        && data.planTier in ['starter', 'growth', 'enterprise']
+        && data.billingCycle in ['monthly', 'annual']
+        && data.amountUsd is number && data.amountUsd >= 0 && data.amountUsd <= 50000
+        && data.status in ['paid', 'open', 'void']
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 240
+        && data.issuedAt is string && data.issuedAt.size() >= 4 && data.issuedAt.size() <= 40
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCompanyWorkspaceState(data, companyId) {
+      return data.keys().hasAll([
+          'companyId', 'cutoffScore', 'candidateCount', 'interviewCount',
+          'outreachCount', 'storageRevision', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'companyId', 'brief', 'cutoffScore', 'outreachQueue',
+          'candidateCount', 'interviewCount', 'outreachCount',
+          'storageRevision', 'lastSyncedAt', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && (!('brief' in data) || data.brief == null || data.brief is map)
+        && data.cutoffScore is number && data.cutoffScore >= 0 && data.cutoffScore <= 100
+        && (!('outreachQueue' in data) || (
+          data.outreachQueue is list
+          && data.outreachQueue.size() <= 100
+          && (data.outreachQueue.size() == 0 || data.outreachQueue[0] is map)
+        ))
+        && data.candidateCount is number && data.candidateCount >= 0 && data.candidateCount <= 10000
+        && data.interviewCount is number && data.interviewCount >= 0 && data.interviewCount <= 10000
+        && data.outreachCount is number && data.outreachCount >= 0 && data.outreachCount <= 10000
+        && data.storageRevision is number && data.storageRevision >= 1 && data.storageRevision <= 10000000
+        && (!('lastSyncedAt' in data) || (data.lastSyncedAt is string && data.lastSyncedAt.size() <= 40))
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyBackup(data, companyId, backupId) {
+      return data.keys().hasAll([
+          'backupId', 'companyId', 'label', 'triggerType', 'storageEngine',
+          'checksumSha256', 'approxBytes', 'counts', 'createdByUid',
+          'createdByName', 'createdByRole', 'snapshot', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'backupId', 'companyId', 'label', 'triggerType', 'storageEngine',
+          'checksumSha256', 'approxBytes', 'counts', 'createdByUid',
+          'createdByName', 'createdByRole', 'snapshot', 'createdAt'
+        ])
+        && isValidId(data.backupId)
+        && data.backupId == backupId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 140
+        && data.triggerType in ['manual', 'scheduled', 'pre_restore']
+        && data.storageEngine in ['firestore', 'local_archive']
+        && isValidSha256Hex(data.checksumSha256)
+        && data.approxBytes is number && data.approxBytes >= 10 && data.approxBytes <= 950000
+        && data.counts is map
+        && isValidId(data.createdByUid)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+        && data.createdByRole in ['admin', 'recruiter', 'interviewer']
+        && data.snapshot is map
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Startup Connection Check Document (Authenticated single-doc read only)
     // -------------------------------------------------------------------------
@@ -398,6 +587,7 @@ service cloud.firestore {
         && (
           (isCompanyAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'domain', 'inviteOnlySignIn', 'candidateRetentionDays', 'autoDeleteExpiredCandidates',
+            'autoBackupEnabled', 'backupRetentionCount',
             'activeJobTitle', 'briefStatus', 'briefSummary', 'updatedAt'
           ]))
           || (isCompanyRecruiterOrAdmin(companyId) && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -695,6 +885,183 @@ service cloud.firestore {
         allow delete: if isValidId(companyId) && isValidId(applicationId)
           && isVerifiedUser()
           && isCompanyRecruiterOrAdmin(companyId);
+      }
+
+      // Company Billing Subscription & Plan Limits (Readable by active members; writable strictly by Admin)
+      match /billing/{billingDocId} {
+        allow get: if isValidId(companyId)
+          && billingDocId == 'subscription'
+          && (isActiveCompanyMember(companyId) || isBootstrappedAdmin());
+
+        allow create: if isValidId(companyId)
+          && billingDocId == 'subscription'
+          && isVerifiedUser()
+          && isValidCompanyBillingSubscription(incoming(), companyId)
+          && isCompanyAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId)
+          && billingDocId == 'subscription'
+          && isVerifiedUser()
+          && isValidCompanyBillingSubscription(incoming(), companyId)
+          && isCompanyAdmin(companyId)
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'planTier', 'billingCycle', 'subscriptionStatus', 'billingEmail',
+            'paymentMethodLabel', 'taxIdOrPoNumber',
+            'seatLimit', 'candidateLimit', 'monthlyScreeningsLimit',
+            'monthlyInterviewsLimit', 'publicLinksLimit', 'monthlyPriceUsd',
+            'currentPeriodStart', 'currentPeriodEnd', 'updatedByUid', 'updatedAt'
+          ]);
+
+        allow delete: if false;
+      }
+
+      // Monthly Usage Metering Periods (Monotonic non-decreasing increments for members; Admin can manage)
+      match /usagePeriods/{periodKey} {
+        allow get: if isValidId(companyId)
+          && isValidPeriodKey(periodKey)
+          && (isActiveCompanyMember(companyId) || isBootstrappedAdmin());
+        allow list: if isActiveCompanyMember(companyId) || isBootstrappedAdmin();
+
+        allow create: if isValidId(companyId)
+          && isValidPeriodKey(periodKey)
+          && isVerifiedUser()
+          && isValidCompanyUsagePeriod(incoming(), companyId, periodKey)
+          && (isActiveCompanyMember(companyId) || isBootstrappedAdmin())
+          && exists(companyPath(companyId))
+          && incoming().resumesScreened <= 100
+          && incoming().bulkBatchesRun <= 20
+          && incoming().aiInterviewsConducted <= 50
+          && incoming().publicApplicationsReceived <= 100
+          && incoming().emailsDispatched <= 50
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId)
+          && isValidPeriodKey(periodKey)
+          && isVerifiedUser()
+          && isValidCompanyUsagePeriod(incoming(), companyId, periodKey)
+          && incoming().periodKey == existing().periodKey
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'resumesScreened', 'bulkBatchesRun', 'aiInterviewsConducted',
+            'publicApplicationsReceived', 'emailsDispatched', 'lastActivityAt',
+            'updatedByUid', 'updatedAt'
+          ])
+          && (
+            isCompanyAdmin(companyId)
+            || (
+              isActiveCompanyMember(companyId)
+              && incoming().resumesScreened >= existing().resumesScreened
+              && incoming().resumesScreened <= existing().resumesScreened + 100
+              && incoming().bulkBatchesRun >= existing().bulkBatchesRun
+              && incoming().bulkBatchesRun <= existing().bulkBatchesRun + 10
+              && incoming().aiInterviewsConducted >= existing().aiInterviewsConducted
+              && incoming().aiInterviewsConducted <= existing().aiInterviewsConducted + 20
+              && incoming().publicApplicationsReceived >= existing().publicApplicationsReceived
+              && incoming().publicApplicationsReceived <= existing().publicApplicationsReceived + 100
+              && incoming().emailsDispatched >= existing().emailsDispatched
+              && incoming().emailsDispatched <= existing().emailsDispatched + 50
+            )
+          );
+
+        allow delete: if false;
+      }
+
+      // Company Billing Invoices (Admin-only financial records)
+      match /invoices/{invoiceId} {
+        allow get: if isValidId(companyId) && isValidId(invoiceId) && isCompanyAdmin(companyId);
+        allow list: if isCompanyAdmin(companyId);
+
+        allow create: if isValidId(companyId) && isValidId(invoiceId)
+          && isVerifiedUser()
+          && isValidCompanyInvoice(incoming(), companyId, invoiceId)
+          && isCompanyAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time;
+
+        allow update: if isValidId(companyId) && isValidId(invoiceId)
+          && isVerifiedUser()
+          && isValidCompanyInvoice(incoming(), companyId, invoiceId)
+          && isCompanyAdmin(companyId)
+          && incoming().invoiceId == existing().invoiceId
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+
+        allow delete: if false;
+      }
+
+      // Synchronized Shared Company Workspace State (Durable Firestore backup of brief & outreach queue)
+      match /workspaceState/{stateDocId} {
+        allow get: if isValidId(companyId)
+          && stateDocId == 'current'
+          && (isActiveCompanyMember(companyId) || isBootstrappedAdmin());
+        allow list: if false;
+
+        allow create: if isValidId(companyId)
+          && stateDocId == 'current'
+          && isVerifiedUser()
+          && isValidCompanyWorkspaceState(incoming(), companyId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId)
+          && stateDocId == 'current'
+          && isVerifiedUser()
+          && isValidCompanyWorkspaceState(incoming(), companyId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'brief', 'cutoffScore', 'outreachQueue',
+            'candidateCount', 'interviewCount', 'outreachCount',
+            'storageRevision', 'lastSyncedAt', 'updatedByUid', 'updatedAt'
+          ]);
+
+        allow delete: if false;
+      }
+
+      // Immutable Point-in-Time Database Backups (Readable/Creatable by Recruiter/Admin; Deletable strictly by Admin)
+      match /backups/{backupId} {
+        allow get: if isValidId(companyId)
+          && isValidId(backupId)
+          && isCompanyRecruiterOrAdmin(companyId);
+        allow list: if isCompanyRecruiterOrAdmin(companyId);
+
+        allow create: if isValidId(companyId)
+          && isValidId(backupId)
+          && isVerifiedUser()
+          && isValidCompanyBackup(incoming(), companyId, backupId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(companyId)
+          && isValidId(backupId)
+          && isVerifiedUser()
+          && isCompanyAdmin(companyId);
       }
     }
   }

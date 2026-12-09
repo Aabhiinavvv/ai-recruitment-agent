@@ -25,6 +25,7 @@ import type {
   ScheduledInterview,
 } from '../types';
 import {
+  DEFAULT_BACKUP_RETENTION_COUNT,
   DEFAULT_RETENTION_DAYS,
   computeRetentionExpiryIso,
   type CompanyAuditEntry,
@@ -58,8 +59,23 @@ function timestampToIso(val: unknown): string | undefined {
   return undefined;
 }
 
+function cleanUndefined<T>(val: T): T {
+  if (val === null || val === undefined) return null as unknown as T;
+  if (typeof val === 'number') return (Number.isFinite(val) ? val : 0) as unknown as T;
+  if (typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.filter((x) => x !== undefined).map((x) => cleanUndefined(x)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    out[k] = cleanUndefined(v);
+  }
+  return out as T;
+}
+
 function compactCandidatePayload(cand: Candidate): Record<string, unknown> {
-  return {
+  return cleanUndefined({
     candidate_id: cand.candidate_id,
     name: cand.name,
     email: cand.email,
@@ -79,6 +95,7 @@ function compactCandidatePayload(cand: Candidate): Record<string, unknown> {
     education_summary: cand.education_summary || null,
     experience_years: cand.experience_years || null,
     summary_excerpt: clampStr(cand.summary_excerpt, 800) || null,
+    resume_text: clampStr(cand.resume_text, 6000) || '',
     private_notes: clampStr(cand.private_notes, 4000) || null,
     ats_score: cand.ats_score ?? null,
     processed_at: cand.processed_at || null,
@@ -88,7 +105,7 @@ function compactCandidatePayload(cand: Candidate): Record<string, unknown> {
     retention_days: cand.retention_days ?? null,
     retention_expires_at: cand.retention_expires_at || null,
     interview_feedback_reports: (cand.interview_feedback_reports || []).slice(-5),
-  };
+  });
 }
 
 export async function ensureUserPrivateProfile(user: User): Promise<{
@@ -215,6 +232,11 @@ export async function discoverUserCompanyContext(
             ? d.candidateRetentionDays
             : DEFAULT_RETENTION_DAYS,
         autoDeleteExpiredCandidates: d.autoDeleteExpiredCandidates ?? true,
+        autoBackupEnabled: d.autoBackupEnabled ?? true,
+        backupRetentionCount:
+          typeof d.backupRetentionCount === 'number'
+            ? d.backupRetentionCount
+            : DEFAULT_BACKUP_RETENTION_COUNT,
         createdAt: timestampToIso(d.createdAt),
         updatedAt: timestampToIso(d.updatedAt),
       });
@@ -349,6 +371,11 @@ export async function discoverUserCompanyContext(
               ? d.candidateRetentionDays
               : DEFAULT_RETENTION_DAYS,
           autoDeleteExpiredCandidates: d.autoDeleteExpiredCandidates ?? true,
+          autoBackupEnabled: d.autoBackupEnabled ?? true,
+          backupRetentionCount:
+            typeof d.backupRetentionCount === 'number'
+              ? d.backupRetentionCount
+              : DEFAULT_BACKUP_RETENTION_COUNT,
           createdAt: timestampToIso(d.createdAt),
           updatedAt: timestampToIso(d.updatedAt),
         });
@@ -420,6 +447,8 @@ export async function createCompanyWorkspace(params: {
     inviteOnlySignIn: true,
     candidateRetentionDays: DEFAULT_RETENTION_DAYS,
     autoDeleteExpiredCandidates: true,
+    autoBackupEnabled: true,
+    backupRetentionCount: DEFAULT_BACKUP_RETENTION_COUNT,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -457,6 +486,8 @@ export async function createCompanyWorkspace(params: {
         inviteOnlySignIn: true,
         candidateRetentionDays: DEFAULT_RETENTION_DAYS,
         autoDeleteExpiredCandidates: true,
+        autoBackupEnabled: true,
+        backupRetentionCount: DEFAULT_BACKUP_RETENTION_COUNT,
       },
       member: {
         uid: user.uid,
@@ -485,6 +516,8 @@ export async function updateCompanyWorkspaceDetails(
     inviteOnlySignIn?: boolean;
     candidateRetentionDays?: number;
     autoDeleteExpiredCandidates?: boolean;
+    autoBackupEnabled?: boolean;
+    backupRetentionCount?: number;
   }
 ): Promise<void> {
   const path = `companies/${companyId}`;
@@ -507,6 +540,13 @@ export async function updateCompanyWorkspaceDetails(
   }
   if (updates.autoDeleteExpiredCandidates !== undefined) {
     payload.autoDeleteExpiredCandidates = Boolean(updates.autoDeleteExpiredCandidates);
+  }
+  if (updates.autoBackupEnabled !== undefined) {
+    payload.autoBackupEnabled = Boolean(updates.autoBackupEnabled);
+  }
+  if (updates.backupRetentionCount !== undefined) {
+    const clampedCount = Math.max(3, Math.min(50, Math.round(updates.backupRetentionCount)));
+    payload.backupRetentionCount = clampedCount;
   }
 
   try {
@@ -937,6 +977,16 @@ export async function syncCompanyInterview(
   const interviewId = sanitizeId(interview.id, 'interview');
   const path = `companies/${companyId}/interviews/${interviewId}`;
   const ref = doc(db, 'companies', companyId, 'interviews', interviewId);
+  const rawStatus = String(interview.status || 'Confirmed');
+  const normalizedStatus =
+    rawStatus === 'Completed' || rawStatus === 'Cancelled' || rawStatus === 'Rescheduled'
+      ? rawStatus
+      : 'Confirmed';
+  const normalizedRound =
+    interview.roundType === 'coding' || interview.roundType === 'hr'
+      ? interview.roundType
+      : 'technical';
+  const cleanPayload = cleanUndefined(interview) as unknown as Record<string, unknown>;
 
   try {
     const existingSnap = await getDoc(ref);
@@ -946,26 +996,53 @@ export async function syncCompanyInterview(
         companyId,
         candidateId: sanitizeId(interview.candidateId, 'candidate'),
         candidateName: clampStr(interview.candidateName, 140),
-        roundType: interview.roundType,
-        status: interview.status,
+        roundType: normalizedRound,
+        status: normalizedStatus,
         assignedInterviewerUids: assignedInterviewerUids.slice(0, 10),
         createdByUid: userUid,
-        payload: interview as unknown as Record<string, unknown>,
+        payload: cleanPayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
         candidateName: clampStr(interview.candidateName, 140),
-        roundType: interview.roundType,
-        status: interview.status,
+        roundType: normalizedRound,
+        status: normalizedStatus,
         assignedInterviewerUids: assignedInterviewerUids.slice(0, 10),
-        payload: interview as unknown as Record<string, unknown>,
+        payload: cleanPayload,
         updatedAt: serverTimestamp(),
       });
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function loadCompanyInterviews(
+  companyId: string
+): Promise<ScheduledInterview[]> {
+  const path = `companies/${companyId}/interviews`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'companies', companyId, 'interviews'), limit(100))
+    );
+    return snap.docs
+      .map((docSnap) => {
+        const d = docSnap.data();
+        const payload = (d.payload || {}) as Partial<ScheduledInterview>;
+        return {
+          ...payload,
+          id: payload.id || d.interviewId,
+          candidateId: payload.candidateId || d.candidateId,
+          candidateName: payload.candidateName || d.candidateName,
+          roundType: (payload.roundType || d.roundType || 'technical') as ScheduledInterview['roundType'],
+          status: (payload.status || d.status || 'Confirmed') as ScheduledInterview['status'],
+        } as ScheduledInterview;
+      })
+      .filter((item) => Boolean(item.id && item.candidateId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
   }
 }
 

@@ -24,14 +24,44 @@ import {
   ROLE_DISPLAY_META,
   computeRetentionExpiryIso,
   getDaysUntilRetentionExpiry,
+  type BackupTriggerType,
+  type CompanyBackupSnapshotPayload,
+  type CompanyDatabaseBackupRecord,
   type CompanyRole,
 } from '../types/company';
+import type { StorageIntegrityReport } from '../services/databaseBackupService';
+import { CompanyBillingPanel } from './CompanyBillingPanel';
+import {
+  DatabaseStorageBackupPanel,
+  type WorkspaceStorageSyncStatusProps,
+} from './DatabaseStorageBackupPanel';
+import { ServerAuditLogPanel } from './ServerAuditLogPanel';
 
 interface CompanyAccountsTabProps {
   brief?: HiringBrief | null;
   candidates?: Candidate[];
+  scheduledInterviewsCount?: number;
+  outreachDraftsCount?: number;
+  activePublicLinksCount?: number;
   onAppendAudit?: (actor: string, action: string, subject: string) => void;
   onPurgeExpiredCandidates?: () => Promise<number>;
+  storageSyncStatus?: WorkspaceStorageSyncStatusProps;
+  backups?: CompanyDatabaseBackupRecord[];
+  isLoadingBackups?: boolean;
+  isCreatingBackup?: boolean;
+  isRestoringBackup?: boolean;
+  latestIntegrityReport?: StorageIntegrityReport | null;
+  onCreateBackup?: (
+    label?: string,
+    triggerType?: BackupTriggerType
+  ) => Promise<CompanyDatabaseBackupRecord | null>;
+  onRestoreBackup?: (
+    snapshot: CompanyBackupSnapshotPayload,
+    sourceLabel: string
+  ) => Promise<{ restoredCandidates: number; restoredInterviews: number }>;
+  onDeleteBackup?: (backupId: string) => Promise<void>;
+  onVerifyStorageIntegrity?: () => Promise<StorageIntegrityReport>;
+  serverAuditRefreshNonce?: number;
 }
 
 const ROLE_OPTIONS: CompanyRole[] = ['admin', 'recruiter', 'interviewer'];
@@ -89,8 +119,29 @@ const PERMISSION_MATRIX: Array<{
 export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
   brief,
   candidates = [],
+  scheduledInterviewsCount = 0,
+  outreachDraftsCount = 0,
+  activePublicLinksCount = 0,
   onAppendAudit,
   onPurgeExpiredCandidates,
+  storageSyncStatus = {
+    syncState: 'local',
+    storageBackend: 'local_preview',
+    lastSyncedAt: null,
+    storageRevision: 1,
+    error: null,
+    lastBackupAt: null,
+  },
+  backups = [],
+  isLoadingBackups = false,
+  isCreatingBackup = false,
+  isRestoringBackup = false,
+  latestIntegrityReport = null,
+  onCreateBackup,
+  onRestoreBackup,
+  onDeleteBackup,
+  onVerifyStorageIntegrity,
+  serverAuditRefreshNonce = 0,
 }) => {
   const { user, isSigningIn, signInWithGoogle } = useAuth();
   const {
@@ -1138,6 +1189,35 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
           )}
         </div>
       )}
+
+      {/* Usage Limits & Company Billing */}
+      <CompanyBillingPanel
+        candidatesCount={candidates.length}
+        activePublicLinksCount={activePublicLinksCount}
+        onAppendAudit={onAppendAudit}
+      />
+
+      {/* Reliable Database Storage & Backups */}
+      {onCreateBackup && onRestoreBackup && onDeleteBackup && onVerifyStorageIntegrity && (
+        <DatabaseStorageBackupPanel
+          candidatesCount={candidates.length}
+          scheduledInterviewsCount={scheduledInterviewsCount}
+          outreachDraftsCount={outreachDraftsCount}
+          storageSyncStatus={storageSyncStatus}
+          backups={backups}
+          isLoadingBackups={isLoadingBackups}
+          isCreatingBackup={isCreatingBackup}
+          isRestoringBackup={isRestoringBackup}
+          latestIntegrityReport={latestIntegrityReport}
+          onCreateBackup={onCreateBackup}
+          onRestoreBackup={onRestoreBackup}
+          onDeleteBackup={onDeleteBackup}
+          onVerifyStorageIntegrity={onVerifyStorageIntegrity}
+        />
+      )}
+
+      {/* Server-Side Audit Log */}
+      <ServerAuditLogPanel refreshNonce={serverAuditRefreshNonce} />
 
       {/* Clear 3-Role Permission Guide */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">

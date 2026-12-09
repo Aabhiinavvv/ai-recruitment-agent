@@ -95,6 +95,14 @@
           "type": "boolean",
           "description": "When true, expired candidate records past the retention limit are purged automatically"
         },
+        "autoBackupEnabled": {
+          "type": "boolean",
+          "description": "When true, creates automatic periodic Firestore backup checkpoints per company"
+        },
+        "backupRetentionCount": {
+          "type": "number",
+          "description": "Maximum retained automatic backup checkpoints per company (3-50)"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -648,6 +656,374 @@
         "submittedAt",
         "updatedAt"
       ]
+    },
+    "CompanyBillingSubscription": {
+      "title": "CompanyBillingSubscription",
+      "description": "Per-company subscription plan, billing preferences, and enforced resource usage limits.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planTier": {
+          "type": "string",
+          "enum": ["starter", "growth", "enterprise"]
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "annual"]
+        },
+        "subscriptionStatus": {
+          "type": "string",
+          "enum": ["active", "trialing", "past_due", "canceled"]
+        },
+        "billingEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "paymentMethodLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "taxIdOrPoNumber": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "seatLimit": {
+          "type": "number"
+        },
+        "candidateLimit": {
+          "type": "number"
+        },
+        "monthlyScreeningsLimit": {
+          "type": "number"
+        },
+        "monthlyInterviewsLimit": {
+          "type": "number"
+        },
+        "publicLinksLimit": {
+          "type": "number"
+        },
+        "monthlyPriceUsd": {
+          "type": "number"
+        },
+        "currentPeriodStart": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "currentPeriodEnd": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "companyId",
+        "planTier",
+        "billingCycle",
+        "subscriptionStatus",
+        "billingEmail",
+        "seatLimit",
+        "candidateLimit",
+        "monthlyScreeningsLimit",
+        "monthlyInterviewsLimit",
+        "publicLinksLimit",
+        "monthlyPriceUsd",
+        "currentPeriodStart",
+        "currentPeriodEnd",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyUsagePeriod": {
+      "title": "CompanyUsagePeriod",
+      "description": "Monthly metered usage counters per company workspace (resumes screened, bulk batches, AI interviews, public applies, emails).",
+      "type": "object",
+      "properties": {
+        "periodKey": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}-[0-9]{2}$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "resumesScreened": {
+          "type": "number"
+        },
+        "bulkBatchesRun": {
+          "type": "number"
+        },
+        "aiInterviewsConducted": {
+          "type": "number"
+        },
+        "publicApplicationsReceived": {
+          "type": "number"
+        },
+        "emailsDispatched": {
+          "type": "number"
+        },
+        "lastActivityAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "periodKey",
+        "companyId",
+        "resumesScreened",
+        "bulkBatchesRun",
+        "aiInterviewsConducted",
+        "publicApplicationsReceived",
+        "emailsDispatched",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyInvoice": {
+      "title": "CompanyInvoice",
+      "description": "Company subscription billing invoice record accessible only to Company Admins.",
+      "type": "object",
+      "properties": {
+        "invoiceId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "periodLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "planTier": {
+          "type": "string",
+          "enum": ["starter", "growth", "enterprise"]
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "annual"]
+        },
+        "amountUsd": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["paid", "open", "void"]
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "issuedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "invoiceId",
+        "companyId",
+        "invoiceNumber",
+        "periodLabel",
+        "planTier",
+        "billingCycle",
+        "amountUsd",
+        "status",
+        "description",
+        "issuedAt",
+        "createdByUid",
+        "createdAt"
+      ]
+    },
+    "CompanyWorkspaceState": {
+      "title": "CompanyWorkspaceState",
+      "description": "Full durable Firestore state document holding shared hiring brief, evaluation threshold, outreach queue, and sync metadata for a company.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "brief": {
+          "type": "object",
+          "description": "Complete hiring brief and rubric payload"
+        },
+        "cutoffScore": {
+          "type": "number",
+          "description": "Shortlisting cutoff percentage (0-100)"
+        },
+        "outreachQueue": {
+          "type": "array",
+          "description": "Up to 100 latest structured outreach email drafts"
+        },
+        "candidateCount": {
+          "type": "number"
+        },
+        "interviewCount": {
+          "type": "number"
+        },
+        "outreachCount": {
+          "type": "number"
+        },
+        "storageRevision": {
+          "type": "number"
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "companyId",
+        "cutoffScore",
+        "candidateCount",
+        "interviewCount",
+        "outreachCount",
+        "storageRevision",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyDatabaseBackup": {
+      "title": "CompanyDatabaseBackup",
+      "description": "Immutable point-in-time company database backup snapshot with SHA-256 integrity checksum for verified recovery.",
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "triggerType": {
+          "type": "string",
+          "enum": ["manual", "scheduled", "pre_restore"]
+        },
+        "storageEngine": {
+          "type": "string",
+          "enum": ["firestore", "local_archive"]
+        },
+        "checksumSha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "approxBytes": {
+          "type": "number"
+        },
+        "counts": {
+          "type": "object",
+          "description": "Record count summary across entities in this snapshot"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdByRole": {
+          "type": "string",
+          "enum": ["admin", "recruiter", "interviewer"]
+        },
+        "snapshot": {
+          "type": "object",
+          "description": "Structured point-in-time snapshot map containing brief, candidates, scheduledInterviews, outreachQueue, and settings"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "backupId",
+        "companyId",
+        "label",
+        "triggerType",
+        "storageEngine",
+        "checksumSha256",
+        "approxBytes",
+        "counts",
+        "createdByUid",
+        "createdByName",
+        "createdByRole",
+        "snapshot",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -686,6 +1062,26 @@
     "/companies/{companyId}/publicApplications/{applicationId}": {
       "schema": { "$ref": "#/entities/PublicJobApplication" },
       "description": "Write-only inbound applicant submissions strictly readable only by company recruiters and admins."
+    },
+    "/companies/{companyId}/billing/subscription": {
+      "schema": { "$ref": "#/entities/CompanyBillingSubscription" },
+      "description": "Company subscription plan tier, billing details, and active usage limits (Admin writable only)."
+    },
+    "/companies/{companyId}/usagePeriods/{periodKey}": {
+      "schema": { "$ref": "#/entities/CompanyUsagePeriod" },
+      "description": "Monthly metered usage counters scoped per company workspace."
+    },
+    "/companies/{companyId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/CompanyInvoice" },
+      "description": "Company subscription invoices readable and manageable strictly by Company Admins."
+    },
+    "/companies/{companyId}/workspaceState/{stateDocId}": {
+      "schema": { "$ref": "#/entities/CompanyWorkspaceState" },
+      "description": "Synchronized shared hiring workspace state (brief, outreach queue, cutoff threshold) stored durably in Firestore."
+    },
+    "/companies/{companyId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CompanyDatabaseBackup" },
+      "description": "Immutable company database backup snapshots with SHA-256 verification checksums; readable/creatable by Recruiters/Admins and deletable strictly by Admins."
     }
   }
 }

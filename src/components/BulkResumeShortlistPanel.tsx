@@ -39,6 +39,9 @@ interface BulkResumeShortlistPanelProps {
   retentionDays?: number;
   canManageCandidates?: boolean;
   canScheduleInterviews?: boolean;
+  remainingScreeningsQuota?: number;
+  remainingCandidatesQuota?: number;
+  onOpenBilling?: () => void;
   mode?: 'intake' | 'pipeline';
   batchCandidateIds: string[];
   onBatchProcessed: (
@@ -79,6 +82,9 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
   retentionDays = DEFAULT_RETENTION_DAYS,
   canManageCandidates = true,
   canScheduleInterviews = true,
+  remainingScreeningsQuota,
+  remainingCandidatesQuota,
+  onOpenBilling,
   mode = 'intake',
   batchCandidateIds,
   onBatchProcessed,
@@ -172,8 +178,20 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
     };
   }, [sourcePool, rankedEntries, cutoffScore]);
 
+  const remainingAllowedCount = Math.min(
+    remainingScreeningsQuota ?? MAX_BULK_RESUMES,
+    remainingCandidatesQuota ?? MAX_BULK_RESUMES
+  );
+
   const processBatchFiles = async (inputFiles: FileList | File[]) => {
     if (!processingConsent || isProcessing) return;
+
+    if (remainingAllowedCount <= 0) {
+      setTruncationNotice(
+        'Monthly AI screening or active candidate profile limit reached for your company plan. Upgrade your plan in Company Accounts to process more resumes.'
+      );
+      return;
+    }
 
     setIsProcessing(true);
     setSkippedFiles([]);
@@ -184,13 +202,20 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
       const expanded = await expandResumeUploadFiles(inputFiles);
       const nextSkipped: BulkUploadSkipItem[] = [...expanded.skipped];
 
-      if (expanded.truncatedCount > 0) {
+      const quotaCappedFiles = expanded.files.slice(0, remainingAllowedCount);
+      const quotaOmittedCount = expanded.files.length - quotaCappedFiles.length;
+
+      if (quotaOmittedCount > 0) {
+        setTruncationNotice(
+          `Processed ${quotaCappedFiles.length} resume(s) matching remaining company plan quota (${quotaOmittedCount} additional file(s) paused).`
+        );
+      } else if (expanded.truncatedCount > 0) {
         setTruncationNotice(
           `Batch capped at ${MAX_BULK_RESUMES} resumes (${expanded.truncatedCount} additional file(s) omitted).`
         );
       }
 
-      if (expanded.files.length === 0) {
+      if (quotaCappedFiles.length === 0) {
         setSkippedFiles(
           nextSkipped.length > 0
             ? nextSkipped
@@ -205,10 +230,10 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
         .filter(Boolean);
 
       const screenedList: Candidate[] = [];
-      setProgressTotal(expanded.files.length);
+      setProgressTotal(quotaCappedFiles.length);
 
-      for (let i = 0; i < expanded.files.length; i++) {
-        const file = expanded.files[i];
+      for (let i = 0; i < quotaCappedFiles.length; i++) {
+        const file = quotaCappedFiles[i];
         setProgressCurrent(i + 1);
         setCurrentFileName(file.name);
 
@@ -292,13 +317,20 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
 
   const handleLoadDemoSampleBatch = () => {
     if (!processingConsent || isProcessing) return;
+    if (remainingAllowedCount <= 0) {
+      setTruncationNotice(
+        'Monthly AI screening or active candidate profile limit reached for your company plan. Upgrade your plan in Company Accounts to add more candidates.'
+      );
+      return;
+    }
+    const presetsToProcess = SAMPLE_RESUME_PRESETS.slice(0, remainingAllowedCount);
     const requiredSkills = (brief?.requirements || '')
       .split(/[\n,;]+/)
       .map((s) => s.trim())
       .filter(Boolean);
     const nowIso = new Date().toISOString();
 
-    const sampleCandidates: Candidate[] = SAMPLE_RESUME_PRESETS.map((preset) => {
+    const sampleCandidates: Candidate[] = presetsToProcess.map((preset) => {
       const digitalSources = [
         preset.githubUrl
           ? {
@@ -551,9 +583,35 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
             </label>
           </div>
 
+          {remainingAllowedCount <= 0 && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Company screening or candidate profile quota reached. Upgrade your subscription tier to run additional batches.
+              </span>
+              {onOpenBilling && (
+                <button
+                  type="button"
+                  onClick={onOpenBilling}
+                  className="font-semibold text-rose-800 underline cursor-pointer shrink-0"
+                >
+                  Manage Plan &amp; Limits
+                </button>
+              )}
+            </div>
+          )}
+
           {truncationNotice && (
-            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
-              {truncationNotice}
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+              <span>{truncationNotice}</span>
+              {onOpenBilling && (
+                <button
+                  type="button"
+                  onClick={onOpenBilling}
+                  className="font-semibold text-amber-900 underline cursor-pointer shrink-0"
+                >
+                  View Plans
+                </button>
+              )}
             </div>
           )}
 

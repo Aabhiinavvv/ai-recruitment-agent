@@ -100,6 +100,7 @@ import {
   fetchRecruiterGuestInvitesApi,
 } from '../services/guestPortalApi';
 import { useAuth } from '../contexts/AuthContext';
+import { useCompany } from '../contexts/CompanyContext';
 import {
   buildDeterministicFallbackProbe,
   buildFallbackVoiceNotesSafetyResult,
@@ -158,6 +159,7 @@ interface AIInterviewTabProps {
   canScheduleInterviews?: boolean;
   canSendOutreach?: boolean;
   userRole?: 'admin' | 'recruiter' | 'interviewer';
+  onOpenBilling?: () => void;
 }
 
 type InterviewPhase = 'lobby' | 'in_progress' | 'completed';
@@ -187,8 +189,12 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   canScheduleInterviews = true,
   canSendOutreach = true,
   userRole = 'admin',
+  onOpenBilling,
 }) => {
   const { user, idToken, gmailAccessToken, connectGmail, clearGmailAccessToken } = useAuth();
+  const { checkQuota, recordUsageMetric } = useCompany();
+  const interviewQuota = checkQuota({ resource: 'interviews', requestedAmount: 1 });
+  const [interviewQuotaError, setInterviewQuotaError] = useState<string | null>(null);
 
   // Top-level View Mode: Recruiter Console vs Asynchronous Candidate Self-Serve Portal
   const [viewMode, setViewMode] = useState<ViewMode>('recruiter_console');
@@ -1502,6 +1508,16 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
   // Start the Live Interview
   const handleStartInterview = async () => {
+    const quota = checkQuota({ resource: 'interviews', requestedAmount: 1 });
+    if (!quota.allowed) {
+      setInterviewQuotaError(
+        quota.reason ||
+          `Monthly AI interview limit reached (${quota.used}/${quota.limit}). Upgrade your plan to start new interviews.`
+      );
+      return;
+    }
+    setInterviewQuotaError(null);
+    void recordUsageMetric({ aiInterviewsConducted: 1 });
     await startCameraStream();
     startSessionMediaRecording(streamRef.current);
     setPhase('in_progress');
@@ -2602,6 +2618,14 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   // Generate real working Candidate Guest Portal Link with Guest Invite Architect Agent
   const handleGenerateGuestInviteLink = async () => {
     if (!activeCandidate || isGeneratingGuestLink) return;
+    const quota = checkQuota({ resource: 'interviews', requestedAmount: 1 });
+    if (!quota.allowed) {
+      setGuestLinkError(
+        quota.reason ||
+          `Monthly AI interview limit reached (${quota.used}/${quota.limit}). Upgrade your plan in Team & Billing.`
+      );
+      return;
+    }
     setIsGeneratingGuestLink(true);
     setGuestLinkError(null);
 
@@ -4154,10 +4178,30 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     })}
                   </div>
 
+                  {(!interviewQuota.allowed || interviewQuotaError) && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2 mt-2">
+                      <span>
+                        {interviewQuotaError ||
+                          interviewQuota.reason ||
+                          `Monthly AI interview quota reached (${interviewQuota.used}/${interviewQuota.limit}).`}
+                      </span>
+                      {onOpenBilling && (
+                        <button
+                          type="button"
+                          onClick={onOpenBilling}
+                          className="font-semibold text-rose-800 underline cursor-pointer shrink-0"
+                        >
+                          Manage Plan &amp; Limits
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleStartInterview}
-                    className="w-full py-3 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer mt-2"
+                    disabled={!interviewQuota.allowed}
+                    className="w-full py-3 bg-[#6743ee] hover:bg-[#5637d2] disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer mt-2"
                   >
                     <Play className="w-4 h-4 fill-white" />
                     <span>Launch Live Interactive Room</span>
