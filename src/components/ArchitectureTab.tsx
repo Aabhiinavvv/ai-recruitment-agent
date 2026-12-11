@@ -221,23 +221,26 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
             <div className="flex items-center justify-between text-[11px] text-slate-300">
               <span className="flex items-center gap-1.5 font-semibold">
                 <Database className="w-3.5 h-3.5 text-emerald-300" />
-                PostgreSQL Persistence
+                {healthReport?.infrastructure.databaseConnected
+                  ? 'PostgreSQL Persistence'
+                  : 'Firestore & Session Store'}
               </span>
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                   healthReport?.infrastructure.databaseConnected
                     ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'bg-amber-500/20 text-amber-200'
+                    : 'bg-cyan-500/20 text-cyan-200'
                 }`}
               >
-                {healthReport?.infrastructure.databaseConnected ? 'Connected' : 'Check DB'}
+                {healthReport?.infrastructure.databaseConnected ? 'Connected' : 'Firestore Active'}
               </span>
             </div>
             <div className="text-sm font-bold font-mono text-white tabular-nums">
-              {healthReport?.infrastructure.databaseLatencyMs !== null &&
+              {healthReport?.infrastructure.databaseConnected &&
+              healthReport?.infrastructure.databaseLatencyMs !== null &&
               healthReport?.infrastructure.databaseLatencyMs !== undefined
                 ? `${healthReport.infrastructure.databaseLatencyMs} ms`
-                : 'Probing...'}
+                : 'Cloud + Local Mirror'}
             </div>
             <div className="text-[11px] text-slate-400">
               Candidates: {candidates.length} · Guest Links: {activeGuestCount} active / {completedGuestCount} done

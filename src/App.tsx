@@ -13,6 +13,8 @@ import { PublicJobApplyPage } from './components/PublicJobApplyPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   Candidate,
+  CodingArenaSummary,
+  CompanyCustomProblem,
   HiringBrief,
   HiringStage,
   OutreachDraft,
@@ -20,6 +22,7 @@ import {
   InterviewRoundFeedback,
   ScheduledInterview,
   GuestInviteSummary,
+  SystemDesignWhiteboardSummary,
 } from './types';
 import {
   DEFAULT_BACKUP_RETENTION_COUNT,
@@ -98,6 +101,12 @@ import {
   sanitizePublicApplyId,
   togglePublicJobActiveStatus,
 } from './services/publicJobApplyService';
+import {
+  deleteCompanyCustomProblem,
+  loadCompanyProblemBank,
+  saveCompanyCustomProblem,
+  syncProblemBankToServerApi,
+} from './services/companyProblemBankService';
 import { buildLocalResumeInsights } from './services/localResumeInsights';
 
 function resolveCandidateStage(cand: Candidate): HiringStage {
@@ -287,7 +296,14 @@ function AppContent() {
     'workflow' | 'interview' | 'architecture' | 'company'
   >('workflow');
   const [interviewViewModeRequest, setInterviewViewModeRequest] = useState<{
-    mode: 'recruiter_console' | 'async_candidate_portal' | 'practice_interview' | 'compare_candidates';
+    mode:
+      | 'recruiter_console'
+      | 'coding_arena'
+      | 'problem_bank'
+      | 'system_design_board'
+      | 'async_candidate_portal'
+      | 'practice_interview'
+      | 'compare_candidates';
     nonce: number;
   } | null>(null);
 
@@ -379,6 +395,10 @@ function AppContent() {
     companyId: string;
     jobSlug: string;
   } | null>(null);
+
+  // Custom Company Problem Bank state
+  const [companyProblemBank, setCompanyProblemBank] = useState<CompanyCustomProblem[]>([]);
+  const [isLoadingProblemBank, setIsLoadingProblemBank] = useState<boolean>(false);
 
   // Passive health check on load
   useEffect(() => {
@@ -1151,6 +1171,83 @@ function AppContent() {
     void handleSyncPublicApplications();
   }, [authReady, user?.uid, activeCompany?.companyId, isRealCompanyActive]);
 
+  // Hydrate Custom Company Problem Bank (Firestore + Server VM sync)
+  useEffect(() => {
+    if (!authReady) return;
+    let cancelled = false;
+    setIsLoadingProblemBank(true);
+    const targetCompanyId = activeCompany?.companyId || null;
+
+    loadCompanyProblemBank({ companyId: targetCompanyId, idToken })
+      .then((list) => {
+        if (!cancelled) {
+          setCompanyProblemBank(list);
+          if (targetCompanyId && list.length > 0) {
+            void syncProblemBankToServerApi({
+              companyId: targetCompanyId,
+              idToken,
+              problems: list,
+            }).catch(() => {});
+          }
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load company problem bank:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingProblemBank(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid, activeCompany?.companyId, idToken]);
+
+  const handleSaveProblemBankItem = async (
+    draft: Omit<
+      CompanyCustomProblem,
+      'problemId' | 'companyId' | 'createdByUid' | 'createdAt' | 'updatedAt'
+    > & {
+      problemId?: string;
+      createdByUid?: string;
+      createdAt?: string;
+    }
+  ): Promise<CompanyCustomProblem> => {
+    const saved = await saveCompanyCustomProblem({
+      companyId: activeCompany?.companyId || null,
+      userUid: user?.uid || null,
+      idToken,
+      draft,
+    });
+    setCompanyProblemBank((prev) => {
+      const rest = prev.filter((p) => p.problemId !== saved.problemId);
+      return [saved, ...rest];
+    });
+    const actorName = activeMembership?.displayName || user?.displayName || 'Recruiter';
+    appendAudit(
+      actorName,
+      `${draft.problemId ? 'Updated' : 'Created'} custom coding problem "${saved.title}" (${saved.hiddenTests.length} hidden tests)`,
+      `${saved.jobTitle} · L${saved.difficultyLevel} ${saved.difficulty}`
+    );
+    return saved;
+  };
+
+  const handleDeleteProblemBankItem = async (problemId: string): Promise<void> => {
+    const existing = companyProblemBank.find((p) => p.problemId === problemId);
+    await deleteCompanyCustomProblem({
+      companyId: activeCompany?.companyId || null,
+      problemId,
+      idToken,
+    });
+    setCompanyProblemBank((prev) => prev.filter((p) => p.problemId !== problemId));
+    const actorName = activeMembership?.displayName || user?.displayName || 'Recruiter';
+    appendAudit(
+      actorName,
+      `Deleted custom coding problem "${existing?.title || problemId}"`,
+      existing?.jobTitle || 'Problem Bank'
+    );
+  };
+
   // Auto-persist Hiring Brief changes when signed in
   useEffect(() => {
     if (!user || !idToken || hydratedUidRef.current !== user.uid || suppressNextSyncRef.current || !brief) {
@@ -1550,6 +1647,189 @@ function AppContent() {
           interview_feedback_reports: updatedReports,
           stage: nextStage,
           decision_status: nextDecisionStatus,
+        };
+      })
+    );
+  };
+
+  const handleSaveCodingArenaResult = (
+    candidateId: string,
+    arenaSummary: CodingArenaSummary
+  ) => {
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        const isCancelled = arenaSummary.sessionStatus === 'cancelled_cheating';
+        const lastAttempt = arenaSummary.attempts[arenaSummary.attempts.length - 1];
+
+        const codingReportId = `fb-coding-arena-${candidateId}`;
+        const existingReports = c.interview_feedback_reports || [];
+        const ratingOutOf10 = isCancelled
+          ? 1
+          : Math.max(1, Math.min(10, Number((arenaSummary.totalScore / 10).toFixed(1))));
+
+        const feedbackEntry: InterviewRoundFeedback = {
+          id: codingReportId,
+          candidateId: c.candidate_id,
+          candidateName: c.name,
+          interviewerName: 'AI Coding Arena & Vision Proctor',
+          interviewerRole: 'Automated Coding Interview Agent',
+          roundName: `Live Coding Arena (${arenaSummary.domainLabel})`,
+          roundType: 'coding',
+          interviewDate: arenaSummary.completedAt.slice(0, 10),
+          durationMinutes: Math.max(1, Math.round(arenaSummary.totalDurationSec / 60)),
+          rawNotes: isCancelled
+            ? `TEST CANCELLED (Cheating/Integrity Policy Violation): ${arenaSummary.cancellationReason || 'Proctor violation'}`
+            : `Solved ${arenaSummary.solvedCount}/${arenaSummary.attemptedCount} problems (Peak: ${arenaSummary.highestDifficultyCleared}, ${arenaSummary.arenaPoints} pts, Score: ${arenaSummary.totalScore}/100).`,
+          ratings: {
+            technicalDepth: ratingOutOf10,
+            problemSolvingSpeed: isCancelled
+              ? 1
+              : Math.max(
+                  1,
+                  Math.min(10, Number((arenaSummary.solvedCount >= 2 ? 9.0 : ratingOutOf10).toFixed(1)))
+                ),
+            systemArchitecture: ratingOutOf10,
+            communicationClarity: isCancelled ? 1 : 8.0,
+            cultureAndLeadership: isCancelled ? 1 : 8.0,
+          },
+          overallRecommendation: isCancelled
+            ? 'No Hire'
+            : arenaSummary.totalScore >= 82
+              ? 'Strong Hire'
+              : arenaSummary.totalScore >= 68
+                ? 'Hire'
+                : arenaSummary.totalScore >= 52
+                  ? 'Lean Hire'
+                  : 'No Hire',
+          createdAt: arenaSummary.completedAt,
+          updatedAt: arenaSummary.completedAt,
+        };
+
+        const hasExistingCoding = existingReports.some((r) => r.id === codingReportId);
+        const updatedReports = hasExistingCoding
+          ? existingReports.map((r) => (r.id === codingReportId ? feedbackEntry : r))
+          : [feedbackEntry, ...existingReports];
+
+        let nextStage = c.stage;
+        let nextDecisionStatus = c.decision_status;
+        if (permissions.canManageCandidates && isSystemAutopilot) {
+          if (isCancelled) {
+            nextStage = 'Rejected';
+            nextDecisionStatus = 'Not proceeding (recruiter decision)';
+          } else if (arenaSummary.totalScore >= 72 && (!nextStage || nextStage === 'Screening' || nextStage === 'Technical')) {
+            nextStage = 'Interview';
+            nextDecisionStatus = 'Advanced by recruiter';
+          }
+        }
+
+        const nextSafetyWarnings = isCancelled
+          ? Array.from(
+              new Set([
+                ...(c.safety_warnings || []),
+                `Coding test cancelled: ${arenaSummary.cancellationReason || 'Proctoring violation'}`,
+              ])
+            )
+          : c.safety_warnings;
+
+        return {
+          ...c,
+          stage: nextStage,
+          decision_status: nextDecisionStatus,
+          safety_warnings: nextSafetyWarnings,
+          interview_feedback_reports: updatedReports,
+          rounds: {
+            ...c.rounds,
+            coding: {
+              ...c.rounds.coding,
+              candidate_submission:
+                lastAttempt?.codeSnapshot || c.rounds.coding?.candidate_submission,
+              decision: isCancelled || arenaSummary.totalScore < 50 ? 'not_proceeding' : 'pass',
+              evaluation: {
+                score: isCancelled ? 0 : arenaSummary.totalScore,
+                correctness: isCancelled
+                  ? `Cancelled: ${arenaSummary.cancellationReason || 'Integrity violation'}`
+                  : `${arenaSummary.testsPassedTotal}/${arenaSummary.testsTotal} unit tests passed across ${arenaSummary.attemptedCount} runtime challenge(s).`,
+                approach: `${arenaSummary.domainLabel} — Peak difficulty cleared: ${arenaSummary.highestDifficultyCleared}`,
+                complexity: lastAttempt?.estimatedTimeComplexity || 'Verified in Node V8 VM',
+                strengths: isCancelled
+                  ? []
+                  : [
+                      `Solved ${arenaSummary.solvedCount} runtime challenge(s) (${arenaSummary.arenaPoints} arena points)`,
+                    ],
+                improvement_areas: isCancelled
+                  ? [arenaSummary.cancellationReason || 'Proctoring violation caused automatic termination']
+                  : [],
+              },
+              arenaSummary,
+            },
+          },
+        };
+      })
+    );
+  };
+
+  const handleSaveSystemDesignResult = (
+    candidateId: string,
+    summary: SystemDesignWhiteboardSummary
+  ) => {
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        const evalReport = summary.evaluation;
+        const reportId = `fb-sysdesign-${candidateId}`;
+        const existingReports = c.interview_feedback_reports || [];
+        const ratingOutOf10 = Math.max(
+          1,
+          Math.min(10, Number((evalReport.totalScore / 10).toFixed(1)))
+        );
+
+        const feedbackEntry: InterviewRoundFeedback = {
+          id: reportId,
+          candidateId: c.candidate_id,
+          candidateName: c.name,
+          interviewerName: 'AI System Design Architect Agent',
+          interviewerRole: 'Distributed Systems & Architecture Evaluator',
+          roundName: `System Design Whiteboard (${summary.promptTitle})`,
+          roundType: 'system_design',
+          interviewDate: summary.completedAt.slice(0, 10),
+          durationMinutes: Math.max(1, Math.round(summary.durationSec / 60)),
+          rawNotes: `${evalReport.calibratedLevel} — ${evalReport.summaryVerdict} (${summary.nodes.length} nodes, ${summary.edges.length} links).`,
+          ratings: {
+            technicalDepth: Math.max(1, Math.min(10, Number((evalReport.dataModelingScore / 10).toFixed(1)))),
+            problemSolvingSpeed: Math.max(1, Math.min(10, Number((evalReport.tradeoffScore / 10).toFixed(1)))),
+            systemArchitecture: ratingOutOf10,
+            communicationClarity: Math.max(1, Math.min(10, Number((evalReport.tradeoffScore / 10).toFixed(1)))),
+            cultureAndLeadership: 8.0,
+          },
+          overallRecommendation:
+            evalReport.totalScore >= 82
+              ? 'Strong Hire'
+              : evalReport.totalScore >= 68
+                ? 'Hire'
+                : evalReport.totalScore >= 52
+                  ? 'Lean Hire'
+                  : 'No Hire',
+          createdAt: summary.completedAt,
+          updatedAt: summary.completedAt,
+        };
+
+        const hasExisting = existingReports.some((r) => r.id === reportId);
+        const updatedReports = hasExisting
+          ? existingReports.map((r) => (r.id === reportId ? feedbackEntry : r))
+          : [feedbackEntry, ...existingReports];
+
+        return {
+          ...c,
+          interview_feedback_reports: updatedReports,
+          rounds: {
+            ...c.rounds,
+            system_design: {
+              whiteboardSummary: summary,
+              decision: evalReport.totalScore >= 55 ? 'pass' : 'not_proceeding',
+              notes: evalReport.summaryVerdict,
+            },
+          },
         };
       })
     );
@@ -2363,6 +2643,14 @@ function AppContent() {
               onPreviewPublicJobLink={(cId, slug) =>
                 setPreviewPublicApplyTarget({ companyId: cId, jobSlug: slug })
               }
+              problemBankCount={companyProblemBank.filter((p) => p.isActive).length}
+              onOpenProblemBank={() => {
+                setInterviewViewModeRequest({
+                  mode: 'problem_bank',
+                  nonce: Date.now(),
+                });
+                setActiveTab('interview');
+              }}
             />
           )}
 
@@ -2373,6 +2661,8 @@ function AppContent() {
               selectedCandidateId={selectedCandidateId}
               onSelectCandidateId={setSelectedCandidateId}
               onSaveFeedback={handleSaveInterviewFeedback}
+              onSaveCodingArenaResult={handleSaveCodingArenaResult}
+              onSaveSystemDesignResult={handleSaveSystemDesignResult}
               onAppendAudit={appendAudit}
               resumeReadinessScore={selectedCandidate?.overall_score || 85}
               scheduledInterviews={scheduledInterviews}
@@ -2386,6 +2676,11 @@ function AppContent() {
               canSendOutreach={permissions.canSendOutreach}
               userRole={effectiveRole}
               onOpenBilling={() => setActiveTab('company')}
+              companyId={activeCompany?.companyId || null}
+              companyProblemBank={companyProblemBank}
+              isLoadingProblemBank={isLoadingProblemBank}
+              onSaveProblemBankItem={handleSaveProblemBankItem}
+              onDeleteProblemBankItem={handleDeleteProblemBankItem}
             />
           )}
 

@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { createPool } from '../db/index.ts';
+import { createPool, isDbConnectivityError, isSqlAvailable, markSqlUnavailable } from '../db/index.ts';
 import { executeRealJsTsSandbox } from './codeSandboxRunner.ts';
 
 export type AgentHealthState = 'healthy' | 'fallback_ready' | 'degraded';
@@ -52,11 +52,21 @@ function getModelName(): string {
 
 async function probeDatabase(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
   const started = Date.now();
+  if (!isSqlAvailable()) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: 'Cloud SQL socket unavailable; Firestore + resilient server store active.',
+    };
+  }
   try {
     const pool = createPool();
     await pool.query('SELECT 1 AS ok');
     return { ok: true, latencyMs: Date.now() - started };
   } catch (err: unknown) {
+    if (isDbConnectivityError(err)) {
+      markSqlUnavailable(err instanceof Error ? err.message : 'PostgreSQL probe failed');
+    }
     return {
       ok: false,
       latencyMs: Date.now() - started,
@@ -275,14 +285,14 @@ export async function runAgentMeshDiagnostics(options: {
       mode: 'gemini_plus_fallback',
       endpoint: '/api/guest-invites + /api/guest-portal/:token/*',
       feedsInto: ['interview_summarizer', 'debrief_comparison_gmail'],
-      status: !dbProbe.ok ? 'degraded' : aiAgentStatus,
+      status: aiAgentStatus,
       latencyMs: Math.max(dbProbe.latencyMs, geminiProbe.latencyMs ?? 0),
       engineLabel: dbProbe.ok
         ? `PostgreSQL + ${geminiProbe.verified || geminiProbe.configured ? model : 'Fallback Conductor'}`
-        : 'DB Disconnected',
-      detail: !dbProbe.ok
-        ? dbProbe.error || 'PostgreSQL unavailable for guest invites'
-        : `PostgreSQL persisted (${dbProbe.latencyMs}ms) · ${aiDetail}`,
+        : `Firestore & Session Store + ${geminiProbe.verified || geminiProbe.configured ? model : 'Fallback Conductor'}`,
+      detail: dbProbe.ok
+        ? `PostgreSQL persisted (${dbProbe.latencyMs}ms) · ${aiDetail}`
+        : `Firestore & server invite store active · ${aiDetail}`,
     },
     {
       id: 'adaptive_prober',
@@ -331,6 +341,36 @@ export async function runAgentMeshDiagnostics(options: {
       latencyMs: sandboxProbe.latencyMs,
       engineLabel: geminiProbe.verified || geminiProbe.configured ? `Node VM + ${model}` : 'Node VM + Deterministic Auditor',
       detail: sandboxProbe.detail,
+    },
+    {
+      id: 'adaptive_coding_proctor',
+      name: 'Runtime Coding Arena, Difficulty Escalator & Vision Proctor',
+      stage: 'Candidate Portal & Room',
+      mode: 'gemini_and_vm',
+      endpoint: '/api/ai/coding-portal/* + /api/ai/proctor/analyze-frame',
+      feedsInto: ['code_verifier', 'interview_summarizer', 'debrief_comparison_gmail'],
+      status: sandboxProbe.ok ? aiAgentStatus : 'degraded',
+      latencyMs: Math.max(sandboxProbe.latencyMs, geminiProbe.latencyMs ?? 1),
+      engineLabel:
+        geminiProbe.verified || geminiProbe.configured
+          ? `${model} Vision + Adaptive V8 Arena`
+          : 'Domain Problem Bank + Motion/Tab Guard',
+      detail: `${sandboxProbe.detail} · Domain-tailored escalation & phone/motion/tab cancellation active.`,
+    },
+    {
+      id: 'system_design_whiteboard',
+      name: 'Interactive System Design Whiteboard Architect',
+      stage: 'Candidate Portal & Room',
+      mode: 'gemini_plus_fallback',
+      endpoint: '/api/ai/system-design/*',
+      feedsInto: ['interview_summarizer', 'debrief_comparison_gmail'],
+      status: aiAgentStatus,
+      latencyMs: geminiProbe.latencyMs ?? 2,
+      engineLabel:
+        geminiProbe.verified || geminiProbe.configured
+          ? `${model} Graph Critic`
+          : 'Deterministic Topology & Scale Analyzer',
+      detail: `${aiDetail} · Drag-and-drop APIs, queues, caches & DBs topology scorer ready.`,
     },
     {
       id: 'interview_summarizer',

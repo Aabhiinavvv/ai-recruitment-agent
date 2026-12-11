@@ -109,6 +109,7 @@ import {
   Trash2,
   ListOrdered,
   Globe,
+  Code2,
 } from 'lucide-react';
 import { BulkResumeShortlistPanel } from './BulkResumeShortlistPanel';
 import { PublicApplyLinkPanel } from './PublicApplyLinkPanel';
@@ -170,6 +171,8 @@ interface HiringWorkflowTabProps {
   onDeletePublicJobLink?: (jobSlug: string) => Promise<void>;
   onSyncPublicApplications?: () => Promise<number>;
   onPreviewPublicJobLink?: (companyId: string, jobSlug: string) => void;
+  problemBankCount?: number;
+  onOpenProblemBank?: () => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -243,6 +246,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   onDeletePublicJobLink,
   onSyncPublicApplications,
   onPreviewPublicJobLink,
+  problemBankCount = 0,
+  onOpenProblemBank,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
   const { checkQuota, recordUsageMetric } = useCompany();
@@ -4866,12 +4871,36 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               )}
 
               {canEditBrief && (
-                <button
-                  type="submit"
-                  className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg cursor-pointer"
-                >
-                  Update Brief & Regenerate JD
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    Update Brief &amp; Regenerate JD
+                  </button>
+                  {onOpenProblemBank && (
+                    <button
+                      type="button"
+                      onClick={onOpenProblemBank}
+                      className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5 text-indigo-300" />
+                      <span>Problem Bank ({problemBankCount})</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {!canEditBrief && onOpenProblemBank && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={onOpenProblemBank}
+                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Code2 className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>View Problem Bank ({problemBankCount})</span>
+                  </button>
+                </div>
               )}
             </form>
           </section>

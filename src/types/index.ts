@@ -41,6 +41,164 @@ export interface CodingChallenge {
   starter_code: string;
 }
 
+export type CodingDifficulty = 'Easy' | 'Medium' | 'Hard' | 'Expert';
+
+export type CodingProblemDomain =
+  | 'data_science'
+  | 'ml_ai'
+  | 'backend_systems'
+  | 'frontend_ui'
+  | 'algorithms';
+
+export type ProctorViolationType =
+  | 'phone_detected'
+  | 'heavy_movement'
+  | 'tab_switch'
+  | 'clipboard_paste'
+  | 'fullscreen_exit'
+  | 'devtools_open'
+  | 'window_resize'
+  | 'multiple_persons'
+  | 'camera_off';
+
+export interface CodingChallengeExample {
+  input: string;
+  output: string;
+  explanation?: string;
+}
+
+export interface CodingChallengeTestCase {
+  id: string;
+  description: string;
+  input: string;
+  expected: string;
+  runnerCode: string;
+  isHidden?: boolean;
+  isEdgeCase?: boolean;
+}
+
+export interface CodingChallengeProblem {
+  id: string;
+  title: string;
+  domain: CodingProblemDomain;
+  domainLabel: string;
+  difficulty: CodingDifficulty;
+  difficultyLevel: 1 | 2 | 3 | 4;
+  timeLimitSec: number;
+  pointsWeight: number;
+  problemStatement: string;
+  examples: CodingChallengeExample[];
+  constraints: string[];
+  functionSignature: string;
+  starterTemplates: {
+    typescript: string;
+    javascript: string;
+  };
+  testCases: CodingChallengeTestCase[];
+  interviewerHint?: string;
+  source?: 'company_bank' | 'runtime_ai';
+  companyProblemId?: string;
+  hiddenTestsCount?: number;
+  engine: string;
+  generatedAt: string;
+}
+
+export interface CompanyCustomProblem {
+  problemId: string;
+  companyId: string;
+  jobTitle: string;
+  title: string;
+  domain: CodingProblemDomain;
+  difficulty: CodingDifficulty;
+  difficultyLevel: 1 | 2 | 3 | 4;
+  timeLimitSec: number;
+  pointsWeight: number;
+  problemStatement: string;
+  functionSignature: string;
+  constraints: string[];
+  examples: CodingChallengeExample[];
+  starterTemplates: {
+    typescript: string;
+    javascript: string;
+  };
+  referenceSolution?: string;
+  visibleTests: CodingChallengeTestCase[];
+  hiddenTests: CodingChallengeTestCase[];
+  interviewerHint?: string;
+  isActive: boolean;
+  createdByUid: string;
+  createdByName?: string;
+  updatedByUid?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodingProblemAttemptRecord {
+  problemId: string;
+  title: string;
+  domain: CodingProblemDomain;
+  difficulty: CodingDifficulty;
+  difficultyLevel: 1 | 2 | 3 | 4;
+  solved: boolean;
+  passedTests: number;
+  totalTests: number;
+  executionTimeMs: number;
+  estimatedTimeComplexity: string;
+  estimatedSpaceComplexity: string;
+  elapsedSec: number;
+  pointsAwarded: number;
+  aiVerdictScore: number;
+  codeSnapshot: string;
+  submittedAt: string;
+}
+
+export interface CodingProctorViolationEvent {
+  id: string;
+  timestamp: string;
+  type: ProctorViolationType;
+  severity: 'warning' | 'critical';
+  reason: string;
+  evidence: string;
+}
+
+export interface ProctorFrameAnalysisResult {
+  phoneDetected: boolean;
+  phoneConfidence: number;
+  heavyNeckOrBodyMovement: boolean;
+  movementSeverity: 'none' | 'mild' | 'heavy';
+  multipleFacesOrAbsent: boolean;
+  gazeAwaySustained: boolean;
+  severity: 'clear' | 'warning' | 'critical_violation';
+  violationType: 'phone_detected' | 'heavy_movement' | 'absent_or_multiple_persons' | 'clear';
+  reason: string;
+  evidence: string;
+  engine: string;
+  analyzedAt: string;
+}
+
+export interface CodingArenaSummary {
+  sessionStatus: 'completed' | 'cancelled_cheating';
+  cancellationReason?: string;
+  violationType?: ProctorViolationType;
+  violatingEvidence?: string;
+  domain: CodingProblemDomain;
+  domainLabel: string;
+  totalScore: number;
+  arenaPoints: number;
+  highestDifficultyCleared: CodingDifficulty | 'None';
+  solvedCount: number;
+  attemptedCount: number;
+  testsPassedTotal: number;
+  testsTotal: number;
+  averageTimePerProblemSec: number;
+  totalDurationSec: number;
+  integrityTrustIndex: number;
+  integrityViolationsCount: number;
+  violationEvents: CodingProctorViolationEvent[];
+  attempts: CodingProblemAttemptRecord[];
+  completedAt: string;
+}
+
 export interface CodingEvaluation {
   score: number;
   correctness: string;
@@ -64,12 +222,92 @@ export interface CandidateCodingRoundState {
   evaluation?: CodingEvaluation;
   decision?: 'pass' | 'not_proceeding' | null;
   notes?: string;
+  arenaSummary?: CodingArenaSummary;
 }
 
 export interface CandidateInterviewRoundState {
   questions?: string[];
   answers?: string[];
   evaluation?: RoundEvaluation;
+  decision?: 'pass' | 'not_proceeding' | null;
+  notes?: string;
+}
+
+export type SystemDesignNodeCategory =
+  | 'client'
+  | 'gateway'
+  | 'service'
+  | 'cache'
+  | 'queue'
+  | 'database'
+  | 'storage'
+  | 'observability';
+
+export type SystemDesignProtocol = 'HTTPS' | 'gRPC' | 'Async' | 'SQL/TCP' | 'Cache';
+
+export interface SystemDesignNode {
+  id: string;
+  typeId: string;
+  category: SystemDesignNodeCategory;
+  label: string;
+  subtitle: string;
+  x: number;
+  y: number;
+  replicas?: string;
+  strategy?: string;
+}
+
+export interface SystemDesignEdge {
+  id: string;
+  fromId: string;
+  toId: string;
+  protocol: SystemDesignProtocol;
+  label?: string;
+}
+
+export interface SystemDesignPrompt {
+  id: string;
+  title: string;
+  domainLabel: string;
+  targetScale: string;
+  qpsEstimate: string;
+  slaTarget: string;
+  functionalRequirements: string[];
+  nonFunctionalRequirements: string[];
+  keyBottlenecksToAddress: string[];
+  engine: string;
+}
+
+export interface SystemDesignEvaluationReport {
+  totalScore: number;
+  scalabilityScore: number;
+  reliabilityScore: number;
+  dataModelingScore: number;
+  tradeoffScore: number;
+  calibratedLevel: string;
+  summaryVerdict: string;
+  strengthHighlights: string[];
+  bottleneckRisks: string[];
+  tradeoffCritiques: string[];
+  recommendedNextProbe: string;
+  engine: string;
+  evaluatedAt: string;
+}
+
+export interface SystemDesignWhiteboardSummary {
+  promptId: string;
+  promptTitle: string;
+  targetRole: string;
+  nodes: SystemDesignNode[];
+  edges: SystemDesignEdge[];
+  candidateRationale: string;
+  evaluation: SystemDesignEvaluationReport;
+  durationSec: number;
+  completedAt: string;
+}
+
+export interface CandidateSystemDesignRoundState {
+  whiteboardSummary?: SystemDesignWhiteboardSummary;
   decision?: 'pass' | 'not_proceeding' | null;
   notes?: string;
 }
@@ -115,6 +353,7 @@ export interface Candidate {
   current_round: RoundType;
   rounds: {
     coding?: CandidateCodingRoundState;
+    system_design?: CandidateSystemDesignRoundState;
     technical?: CandidateInterviewRoundState;
     hr?: CandidateInterviewRoundState;
   };
@@ -631,7 +870,14 @@ export interface GuestPortalQuestion {
 export interface GuestIntegrityEvent {
   id: string;
   timestamp: string;
-  type: 'tab_switch' | 'paste_detected' | 'camera_lost' | 'focus_restored';
+  type:
+    | 'tab_switch'
+    | 'paste_detected'
+    | 'fullscreen_exit'
+    | 'devtools_open'
+    | 'window_resize'
+    | 'camera_lost'
+    | 'focus_restored';
   details: string;
 }
 
@@ -640,6 +886,8 @@ export interface GuestIntegrityReport {
   status: string;
   tabSwitches: number;
   pasteCount: number;
+  fullscreenExits?: number;
+  tamperEventsCount?: number;
   cameraVerified: boolean;
   events: GuestIntegrityEvent[];
 }

@@ -521,6 +521,62 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidCompanyCustomProblem(data, companyId, problemId) {
+      return data.keys().hasAll([
+          'problemId', 'companyId', 'jobTitle', 'title', 'domain',
+          'difficulty', 'difficultyLevel', 'timeLimitSec', 'pointsWeight',
+          'problemStatement', 'functionSignature', 'starterTemplates',
+          'visibleTests', 'hiddenTests', 'isActive',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'problemId', 'companyId', 'jobTitle', 'title', 'domain',
+          'difficulty', 'difficultyLevel', 'timeLimitSec', 'pointsWeight',
+          'problemStatement', 'functionSignature', 'constraints', 'examples',
+          'starterTemplates', 'referenceSolution', 'visibleTests', 'hiddenTests',
+          'interviewerHint', 'isActive', 'createdByUid', 'createdByName',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.problemId)
+        && data.problemId == problemId
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 140
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.domain in ['data_science', 'ml_ai', 'backend_systems', 'frontend_ui', 'algorithms']
+        && data.difficulty in ['Easy', 'Medium', 'Hard', 'Expert']
+        && data.difficultyLevel is number && data.difficultyLevel >= 1 && data.difficultyLevel <= 4
+        && data.timeLimitSec is number && data.timeLimitSec >= 60 && data.timeLimitSec <= 7200
+        && data.pointsWeight is number && data.pointsWeight >= 50 && data.pointsWeight <= 2000
+        && data.problemStatement is string && data.problemStatement.size() >= 10 && data.problemStatement.size() <= 12000
+        && data.functionSignature is string && data.functionSignature.size() >= 4 && data.functionSignature.size() <= 500
+        && (!('constraints' in data) || (
+          data.constraints is list
+          && data.constraints.size() <= 20
+          && (data.constraints.size() == 0 || data.constraints[0] is string)
+        ))
+        && (!('examples' in data) || (
+          data.examples is list
+          && data.examples.size() <= 10
+          && (data.examples.size() == 0 || data.examples[0] is map)
+        ))
+        && data.starterTemplates is map
+        && (!('referenceSolution' in data) || data.referenceSolution == null || (data.referenceSolution is string && data.referenceSolution.size() <= 20000))
+        && data.visibleTests is list
+        && data.visibleTests.size() <= 15
+        && (data.visibleTests.size() == 0 || data.visibleTests[0] is map)
+        && data.hiddenTests is list
+        && data.hiddenTests.size() <= 25
+        && (data.hiddenTests.size() == 0 || data.hiddenTests[0] is map)
+        && (!('interviewerHint' in data) || data.interviewerHint == null || (data.interviewerHint is string && data.interviewerHint.size() <= 1000))
+        && data.isActive is bool
+        && isValidId(data.createdByUid)
+        && (!('createdByName' in data) || data.createdByName == null || (data.createdByName is string && data.createdByName.size() <= 120))
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Startup Connection Check Document (Authenticated single-doc read only)
     // -------------------------------------------------------------------------
@@ -1062,6 +1118,49 @@ service cloud.firestore {
           && isValidId(backupId)
           && isVerifiedUser()
           && isCompanyAdmin(companyId);
+      }
+
+      // Proprietary Company Coding & Data Science Problem Bank (Recruiters/Admins manage; active members read)
+      match /problemBank/{problemId} {
+        allow get: if isValidId(companyId)
+          && isValidId(problemId)
+          && (isActiveCompanyMember(companyId) || isBootstrappedAdmin());
+        allow list: if isActiveCompanyMember(companyId) || isBootstrappedAdmin();
+
+        allow create: if isValidId(companyId)
+          && isValidId(problemId)
+          && isVerifiedUser()
+          && isCompanyRecruiterOrAdmin(companyId)
+          && isValidCompanyCustomProblem(incoming(), companyId, problemId)
+          && exists(companyPath(companyId))
+          && incoming().createdByUid == request.auth.uid
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId)
+          && isValidId(problemId)
+          && isVerifiedUser()
+          && isCompanyRecruiterOrAdmin(companyId)
+          && isValidCompanyCustomProblem(incoming(), companyId, problemId)
+          && incoming().problemId == existing().problemId
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'jobTitle', 'title', 'domain', 'difficulty', 'difficultyLevel',
+            'timeLimitSec', 'pointsWeight', 'problemStatement', 'functionSignature',
+            'constraints', 'examples', 'starterTemplates', 'referenceSolution',
+            'visibleTests', 'hiddenTests', 'interviewerHint', 'isActive',
+            'updatedByUid', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(companyId)
+          && isValidId(problemId)
+          && isVerifiedUser()
+          && isCompanyRecruiterOrAdmin(companyId);
       }
     }
   }

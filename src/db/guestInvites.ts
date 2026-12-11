@@ -1,5 +1,7 @@
+import fs from 'fs';
+import path from 'path';
 import { and, desc, eq } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, isDbConnectivityError, isSqlAvailable, markSqlUnavailable } from './index.ts';
 import { auditEvents, candidates, guestInterviewInvites } from './schema.ts';
 import type {
   AuditEvent,
@@ -28,22 +30,53 @@ export interface GuestInviteRecord {
   createdAt: Date;
 }
 
-// Resilient in-process mirror ONLY used when the Cloud SQL proxy socket is temporarily unavailable
+const FALLBACK_INVITES_FILE = path.resolve(process.cwd(), 'data', 'guest-invites.json');
 const fallbackInviteStore = new Map<string, GuestInviteRecord>();
+let fallbackLoadedFromDisk = false;
 let fallbackSeqId = 1;
 
-function isDbConnectivityError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  const code = (err as { code?: string } | null)?.code || '';
-  return (
-    code === 'ENOENT' ||
-    code === 'ECONNREFUSED' ||
-    code === 'ETIMEDOUT' ||
-    msg.includes('ENOENT') ||
-    msg.includes('ECONNREFUSED') ||
-    msg.includes('Connection terminated') ||
-    msg.includes('does not exist')
-  );
+function hydrateFallbackInvitesFromDisk(): void {
+  if (fallbackLoadedFromDisk) return;
+  fallbackLoadedFromDisk = true;
+  try {
+    if (!fs.existsSync(FALLBACK_INVITES_FILE)) return;
+    const raw = fs.readFileSync(FALLBACK_INVITES_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Array<
+      Omit<GuestInviteRecord, 'expiresAt' | 'submittedAt' | 'createdAt'> & {
+        expiresAt: string;
+        submittedAt: string | null;
+        createdAt: string;
+      }
+    >;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (!item?.token) continue;
+        fallbackInviteStore.set(item.token, {
+          ...item,
+          expiresAt: new Date(item.expiresAt),
+          submittedAt: item.submittedAt ? new Date(item.submittedAt) : null,
+          createdAt: new Date(item.createdAt),
+        });
+        if (typeof item.id === 'number' && item.id >= fallbackSeqId) {
+          fallbackSeqId = item.id + 1;
+        }
+      }
+    }
+  } catch {
+    // Non-blocking fallback cache load
+  }
+}
+
+function persistFallbackInvitesToDisk(): void {
+  try {
+    fs.mkdirSync(path.dirname(FALLBACK_INVITES_FILE), { recursive: true });
+    const rows = Array.from(fallbackInviteStore.values())
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 100);
+    fs.writeFileSync(FALLBACK_INVITES_FILE, JSON.stringify(rows, null, 2), 'utf8');
+  } catch {
+    // Non-blocking fallback cache write
+  }
 }
 
 export async function createGuestInviteRecord(params: {
@@ -59,6 +92,36 @@ export async function createGuestInviteRecord(params: {
   questions: GuestPortalQuestion[];
   expiresAt: Date;
 }): Promise<GuestInviteRecord> {
+  hydrateFallbackInvitesFromDisk();
+
+  const buildFallbackRow = (): GuestInviteRecord => {
+    const fallbackRow: GuestInviteRecord = {
+      id: fallbackSeqId++,
+      token: params.token,
+      userId: params.userId,
+      candidateId: params.candidateId,
+      candidateName: params.candidateName,
+      candidateEmail: params.candidateEmail,
+      companyName: params.companyName,
+      jobTitle: params.jobTitle,
+      roundType: params.roundType,
+      agentOpeningBrief: params.agentOpeningBrief,
+      questions: params.questions,
+      status: 'active',
+      expiresAt: params.expiresAt,
+      submittedAt: null,
+      submissionPayload: null,
+      createdAt: new Date(),
+    };
+    fallbackInviteStore.set(fallbackRow.token, fallbackRow);
+    persistFallbackInvitesToDisk();
+    return fallbackRow;
+  };
+
+  if (!isSqlAvailable()) {
+    return buildFallbackRow();
+  }
+
   try {
     const inserted = await db
       .insert(guestInterviewInvites)
@@ -80,30 +143,12 @@ export async function createGuestInviteRecord(params: {
 
     const row = inserted[0];
     fallbackInviteStore.set(row.token, row);
+    persistFallbackInvitesToDisk();
     return row;
   } catch (error) {
     if (isDbConnectivityError(error)) {
-      console.warn('Cloud SQL unavailable while creating guest invite; retaining server session record.');
-      const fallbackRow: GuestInviteRecord = {
-        id: fallbackSeqId++,
-        token: params.token,
-        userId: params.userId,
-        candidateId: params.candidateId,
-        candidateName: params.candidateName,
-        candidateEmail: params.candidateEmail,
-        companyName: params.companyName,
-        jobTitle: params.jobTitle,
-        roundType: params.roundType,
-        agentOpeningBrief: params.agentOpeningBrief,
-        questions: params.questions,
-        status: 'active',
-        expiresAt: params.expiresAt,
-        submittedAt: null,
-        submissionPayload: null,
-        createdAt: new Date(),
-      };
-      fallbackInviteStore.set(fallbackRow.token, fallbackRow);
-      return fallbackRow;
+      markSqlUnavailable(error instanceof Error ? error.message : 'createGuestInviteRecord failed');
+      return buildFallbackRow();
     }
     console.error('Database write failed in createGuestInviteRecord:', error);
     throw new Error('Failed to create candidate portal invite.', { cause: error });
@@ -111,6 +156,12 @@ export async function createGuestInviteRecord(params: {
 }
 
 export async function getGuestInviteByToken(token: string): Promise<GuestInviteRecord | null> {
+  hydrateFallbackInvitesFromDisk();
+
+  if (!isSqlAvailable()) {
+    return fallbackInviteStore.get(token) || null;
+  }
+
   try {
     const rows = await db
       .select()
@@ -124,6 +175,7 @@ export async function getGuestInviteByToken(token: string): Promise<GuestInviteR
     return fallbackInviteStore.get(token) || null;
   } catch (error) {
     if (isDbConnectivityError(error)) {
+      markSqlUnavailable(error instanceof Error ? error.message : 'getGuestInviteByToken failed');
       return fallbackInviteStore.get(token) || null;
     }
     console.error('Database read failed in getGuestInviteByToken:', error);
@@ -132,6 +184,17 @@ export async function getGuestInviteByToken(token: string): Promise<GuestInviteR
 }
 
 export async function listGuestInvitesByUser(userId: number): Promise<GuestInviteRecord[]> {
+  hydrateFallbackInvitesFromDisk();
+
+  const getFallbackForUser = () =>
+    Array.from(fallbackInviteStore.values())
+      .filter((r) => r.userId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  if (!isSqlAvailable()) {
+    return getFallbackForUser();
+  }
+
   try {
     const rows = await db
       .select()
@@ -142,9 +205,8 @@ export async function listGuestInvitesByUser(userId: number): Promise<GuestInvit
     return rows;
   } catch (error) {
     if (isDbConnectivityError(error)) {
-      return Array.from(fallbackInviteStore.values())
-        .filter((r) => r.userId === userId)
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      markSqlUnavailable(error instanceof Error ? error.message : 'listGuestInvitesByUser failed');
+      return getFallbackForUser();
     }
     console.error('Database read failed in listGuestInvitesByUser:', error);
     throw new Error('Failed to list candidate portal invites.', { cause: error });
@@ -160,7 +222,7 @@ export async function listFallbackInvitesByTokens(tokens: string[]): Promise<Gue
       results.push(rec);
     }
   }
-  return results.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  return results.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
 export async function completeGuestInviteSubmission(params: {
@@ -173,6 +235,18 @@ export async function completeGuestInviteSubmission(params: {
   if (!existing) return null;
 
   const submittedAt = new Date();
+  const updatedFallback: GuestInviteRecord = {
+    ...existing,
+    status: 'completed',
+    submittedAt,
+    submissionPayload: params.submissionPayload,
+  };
+
+  if (!isSqlAvailable()) {
+    fallbackInviteStore.set(params.token, updatedFallback);
+    persistFallbackInvitesToDisk();
+    return updatedFallback;
+  }
 
   try {
     const updatedRows = await db
@@ -185,16 +259,10 @@ export async function completeGuestInviteSubmission(params: {
       .where(eq(guestInterviewInvites.token, params.token))
       .returning();
 
-    const updatedInvite = updatedRows[0] || {
-      ...existing,
-      status: 'completed',
-      submittedAt,
-      submissionPayload: params.submissionPayload,
-    };
-
+    const updatedInvite = updatedRows[0] || updatedFallback;
     fallbackInviteStore.set(params.token, updatedInvite);
+    persistFallbackInvitesToDisk();
 
-    // Sync directly into the recruiter's PostgreSQL candidate record & audit log when linked
     if (existing.userId !== null) {
       const candRows = await db
         .select()
@@ -244,13 +312,9 @@ export async function completeGuestInviteSubmission(params: {
     return updatedInvite;
   } catch (error) {
     if (isDbConnectivityError(error)) {
-      const updatedFallback: GuestInviteRecord = {
-        ...existing,
-        status: 'completed',
-        submittedAt,
-        submissionPayload: params.submissionPayload,
-      };
+      markSqlUnavailable(error instanceof Error ? error.message : 'completeGuestInviteSubmission failed');
       fallbackInviteStore.set(params.token, updatedFallback);
+      persistFallbackInvitesToDisk();
       return updatedFallback;
     }
     console.error('Database write failed in completeGuestInviteSubmission:', error);

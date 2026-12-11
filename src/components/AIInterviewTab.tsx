@@ -63,11 +63,15 @@ import {
 import {
   AutoInterviewNoteItem,
   Candidate,
+  CodingArenaSummary,
+  CodingProblemAttemptRecord,
+  CompanyCustomProblem,
   GuestInviteSummary,
   HiringBrief,
   InterviewConclusionSummary,
   InterviewRoundFeedback,
   ScheduledInterview,
+  SystemDesignWhiteboardSummary,
 } from '../types';
 import {
   onlineInterviewService,
@@ -137,6 +141,10 @@ import {
   CANDIDATE_CHART_SERIES_COLORS,
   MultiCandidateInterviewGraphs,
 } from './CandidateComparisonCharts';
+import { LiveCodingArenaPortal } from './LiveCodingArenaPortal';
+import { CodingLeaderboardPanel } from './CodingLeaderboardPanel';
+import { SystemDesignWhiteboardPortal } from './SystemDesignWhiteboardPortal';
+import { CompanyProblemBankPanel } from './CompanyProblemBankPanel';
 
 interface AIInterviewTabProps {
   brief?: HiringBrief | null;
@@ -144,6 +152,8 @@ interface AIInterviewTabProps {
   selectedCandidateId?: string | null;
   onSelectCandidateId?: (id: string) => void;
   onSaveFeedback?: (candidateId: string, feedback: InterviewRoundFeedback) => void;
+  onSaveCodingArenaResult?: (candidateId: string, summary: CodingArenaSummary) => void;
+  onSaveSystemDesignResult?: (candidateId: string, summary: SystemDesignWhiteboardSummary) => void;
   onAppendAudit?: (actor: string, action: string, subject: string) => void;
   resumeReadinessScore?: number;
   scheduledInterviews?: ScheduledInterview[];
@@ -153,13 +163,34 @@ interface AIInterviewTabProps {
   sharedGuestInvites?: GuestInviteSummary[];
   onRegisterGuestInvite?: (invite: GuestInviteSummary) => void;
   requestedViewMode?: {
-    mode: 'recruiter_console' | 'async_candidate_portal' | 'practice_interview' | 'compare_candidates';
+    mode:
+      | 'recruiter_console'
+      | 'coding_arena'
+      | 'problem_bank'
+      | 'system_design_board'
+      | 'async_candidate_portal'
+      | 'practice_interview'
+      | 'compare_candidates';
     nonce: number;
   } | null;
   canScheduleInterviews?: boolean;
   canSendOutreach?: boolean;
   userRole?: 'admin' | 'recruiter' | 'interviewer';
   onOpenBilling?: () => void;
+  companyId?: string | null;
+  companyProblemBank?: CompanyCustomProblem[];
+  isLoadingProblemBank?: boolean;
+  onSaveProblemBankItem?: (
+    draft: Omit<
+      CompanyCustomProblem,
+      'problemId' | 'companyId' | 'createdByUid' | 'createdAt' | 'updatedAt'
+    > & {
+      problemId?: string;
+      createdByUid?: string;
+      createdAt?: string;
+    }
+  ) => Promise<CompanyCustomProblem>;
+  onDeleteProblemBankItem?: (problemId: string) => Promise<void>;
 }
 
 type InterviewPhase = 'lobby' | 'in_progress' | 'completed';
@@ -167,6 +198,9 @@ type RoundTypeOption = 'technical' | 'system_design' | 'coding' | 'behavioral';
 type InterviewerMode = 'solo' | 'panel';
 type ViewMode =
   | 'recruiter_console'
+  | 'coding_arena'
+  | 'problem_bank'
+  | 'system_design_board'
   | 'async_candidate_portal'
   | 'practice_interview'
   | 'compare_candidates';
@@ -177,6 +211,8 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   selectedCandidateId,
   onSelectCandidateId,
   onSaveFeedback,
+  onSaveCodingArenaResult,
+  onSaveSystemDesignResult,
   onAppendAudit,
   resumeReadinessScore = 85,
   scheduledInterviews = [],
@@ -190,6 +226,11 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   canSendOutreach = true,
   userRole = 'admin',
   onOpenBilling,
+  companyId = null,
+  companyProblemBank = [],
+  isLoadingProblemBank = false,
+  onSaveProblemBankItem,
+  onDeleteProblemBankItem,
 }) => {
   const { user, idToken, gmailAccessToken, connectGmail, clearGmailAccessToken } = useAuth();
   const { checkQuota, recordUsageMetric } = useCompany();
@@ -2531,6 +2572,98 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
   };
 
+  const handleCodingAttemptMergedToAgent = useCallback(
+    (attempt: CodingProblemAttemptRecord, verifierSummary: string) => {
+      const noteItem: AutoInterviewNoteItem = {
+        id: `note-arena-${attempt.problemId}-${Date.now()}`,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        questionCategory: `Coding Arena (${attempt.difficulty})`,
+        questionText: attempt.title,
+        candidateSummary: `${attempt.passedTests}/${attempt.totalTests} tests passed in ${attempt.executionTimeMs}ms (${attempt.estimatedTimeComplexity})`,
+        keyPointsCaptured: [verifierSummary],
+        concernsOrFollowUps: attempt.solved
+          ? []
+          : ['Review boundary handling on failed hidden/sample unit tests.'],
+        scoreOutOf10: Math.max(1, Math.min(10, Number(attempt.aiVerdictScore.toFixed(1)))),
+        panelistName: 'Coding Arena & Room Controller Agent',
+        mode: 'code',
+      };
+      setAutoNotes((prev) => [...prev, noteItem]);
+      appendAgentControlLog(
+        'Coding Arena Escalator Agent',
+        `${attempt.difficulty} (${attempt.solved ? 'SOLVED' : 'ATTEMPTED'}): +${attempt.pointsAwarded} pts`,
+        verifierSummary,
+        'autopilot'
+      );
+    },
+    [appendAgentControlLog]
+  );
+
+  const handleCodingArenaCompleted = useCallback(
+    (summary: CodingArenaSummary) => {
+      if (!activeCandidate) return;
+      if (onSaveCodingArenaResult) {
+        onSaveCodingArenaResult(activeCandidate.candidate_id, summary);
+      }
+      if (summary.sessionStatus === 'cancelled_cheating') {
+        const ts = new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        setIntegrityEvents((prev) => [
+          ...prev,
+          {
+            id: `evt-cancel-${Date.now()}`,
+            timestamp: ts,
+            type: summary.violationType === 'tab_switch' ? 'tab_blur' : 'motion_anomaly',
+            severity: 'high',
+            details: summary.cancellationReason || 'Coding test cancelled for integrity violation.',
+          },
+        ]);
+      }
+    },
+    [activeCandidate, onSaveCodingArenaResult]
+  );
+
+  const handleSystemDesignEvaluated = useCallback(
+    (summary: SystemDesignWhiteboardSummary) => {
+      if (!activeCandidate) return;
+      const evalReport = summary.evaluation;
+      const noteItem: AutoInterviewNoteItem = {
+        id: `note-sysdesign-${Date.now()}`,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        questionCategory: 'System Design Whiteboard',
+        questionText: summary.promptTitle,
+        candidateSummary: `${evalReport.calibratedLevel} (${evalReport.totalScore}/100 scalability/reliability) across ${summary.nodes.length} nodes & ${summary.edges.length} data flows.`,
+        keyPointsCaptured: evalReport.strengthHighlights.slice(0, 3),
+        concernsOrFollowUps: evalReport.bottleneckRisks.slice(0, 3),
+        scoreOutOf10: Math.max(1, Math.min(10, Number((evalReport.totalScore / 10).toFixed(1)))),
+        panelistName: 'System Design Architect Agent',
+        mode: 'text',
+      };
+      setAutoNotes((prev) => [...prev, noteItem]);
+      appendAgentControlLog(
+        'System Design Architect Agent',
+        `Architecture Score ${evalReport.totalScore}/100 (${evalReport.calibratedLevel})`,
+        evalReport.summaryVerdict,
+        'autopilot'
+      );
+      if (onSaveSystemDesignResult) {
+        onSaveSystemDesignResult(activeCandidate.candidate_id, summary);
+      }
+    },
+    [activeCandidate, appendAgentControlLog, onSaveSystemDesignResult]
+  );
+
   const handleCopyNotesMarkdown = () => {
     if (!conclusionSummary?.formattedNotesMarkdown) return;
     navigator.clipboard.writeText(conclusionSummary.formattedNotesMarkdown);
@@ -2774,6 +2907,44 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
               }`}
             >
               Recruiter Room
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('coding_arena')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'coding_arena'
+                  ? 'bg-white text-[#6743ee] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Code className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>Coding Arena</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('system_design_board')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'system_design_board'
+                  ? 'bg-white text-[#6743ee] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>System Design Board</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('problem_bank')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'problem_bank'
+                  ? 'bg-white text-[#6743ee] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>
+                Problem Bank{companyProblemBank.length > 0 ? ` (${companyProblemBank.length})` : ''}
+              </span>
             </button>
             <button
               type="button"
@@ -3138,6 +3309,13 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
               ))}
             </div>
           </div>
+
+          <CodingLeaderboardPanel
+            candidates={candidates}
+            jobTitle={brief?.job_title}
+            activeCandidateId={activeCandidate?.candidate_id}
+            onSelectCandidate={handleSelectCandidate}
+          />
 
           {/* Plain-English At-a-Glance Summary Strip */}
           {selectedComparisonSnapshots.length >= 2 &&
@@ -3877,6 +4055,74 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       )}
 
       {/* =================================================================== */}
+      {/* HACKERRANK / LEETCODE LIVE CODING ARENA + CANDIDATE RANKING         */}
+      {/* =================================================================== */}
+      {viewMode === 'coding_arena' && activeCandidate && (
+        <div className="space-y-6">
+          <LiveCodingArenaPortal
+            key={activeCandidate.candidate_id}
+            candidate={activeCandidate}
+            brief={brief}
+            companyId={companyId}
+            customProblemsCount={companyProblemBank.filter((p) => p.isActive).length}
+            onAttemptEvaluated={handleCodingAttemptMergedToAgent}
+            onCompleteCodingArena={handleCodingArenaCompleted}
+            onSpeakPrompt={(txt) => speakInterviewerPrompt(txt)}
+            onAppendAudit={onAppendAudit}
+          />
+          <CodingLeaderboardPanel
+            candidates={candidates}
+            jobTitle={brief?.job_title}
+            activeCandidateId={activeCandidate.candidate_id}
+            onSelectCandidate={handleSelectCandidate}
+          />
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* CUSTOM COMPANY PROBLEM BANK & HIDDEN EDGE-CASE TEST STUDIO           */}
+      {/* =================================================================== */}
+      {viewMode === 'problem_bank' && (
+        <CompanyProblemBankPanel
+          problems={companyProblemBank}
+          brief={brief}
+          companyId={companyId}
+          isLoading={isLoadingProblemBank}
+          canManageBank={userRole !== 'interviewer'}
+          onSaveProblem={
+            onSaveProblemBankItem ||
+            (async () => {
+              throw new Error('Problem Bank handler unavailable.');
+            })
+          }
+          onDeleteProblem={onDeleteProblemBankItem || (async () => {})}
+          onLaunchArenaWithProblem={() => setViewMode('coding_arena')}
+        />
+      )}
+
+      {/* =================================================================== */}
+      {/* INTERACTIVE SYSTEM DESIGN WHITEBOARD ROUND & SCALABILITY RANKING     */}
+      {/* =================================================================== */}
+      {viewMode === 'system_design_board' && activeCandidate && (
+        <div className="space-y-6">
+          <SystemDesignWhiteboardPortal
+            key={activeCandidate.candidate_id}
+            candidate={activeCandidate}
+            brief={brief}
+            onEvaluated={handleSystemDesignEvaluated}
+            onSpeakPrompt={(txt) => speakInterviewerPrompt(txt)}
+            onAppendAudit={onAppendAudit}
+          />
+          <CodingLeaderboardPanel
+            candidates={candidates}
+            jobTitle={brief?.job_title}
+            activeCandidateId={activeCandidate.candidate_id}
+            onSelectCandidate={handleSelectCandidate}
+          />
+        </div>
+      )}
+
+      {/* =================================================================== */}
       {/* RECRUITER CONSOLE: PRE-FLIGHT / LIVE ROOM / REPORT MODES            */}
       {/* =================================================================== */}
       {viewMode === 'recruiter_console' && (
@@ -4195,6 +4441,40 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                         </button>
                       )}
                     </div>
+                  )}
+
+                  {roundType === 'coding' && (
+                    <div className="space-y-2 mt-2">
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('coding_arena')}
+                        className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Code className="w-4 h-4" />
+                        <span>Open Proctored Coding Arena (Adaptive Levels &amp; Ranking)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('problem_bank')}
+                        className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Lock className="w-3.5 h-3.5 text-[#6743ee]" />
+                        <span>
+                          Manage Custom Problem Bank &amp; Hidden Tests ({companyProblemBank.length})
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {roundType === 'system_design' && (
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('system_design_board')}
+                      className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer mt-2"
+                    >
+                      <Layers className="w-4 h-4" />
+                      <span>Open Interactive System Design Whiteboard (Scalability &amp; Trade-Offs)</span>
+                    </button>
                   )}
 
                   <button

@@ -37,3 +37,5 @@
 19. **Interviewer Backup Dump / PII Scraping**: An `interviewer` attempts `get` or `list` on `/companies/{c}/backups/{backupId}` -> MUST BE DENIED (`isCompanyRecruiterOrAdmin(companyId)` required to isolate bulk candidate PII snapshots).
 20. **Backup Snapshot Tampering**: Any user (including Admin) attempts `update` on `/companies/{c}/backups/{backupId}` to alter `checksumSha256` or `snapshot` payloads -> MUST BE DENIED (`allow update: if false` preserves immutable point-in-time recovery checkpoints).
 21. **Unauthorized Backup Deletion / Workspace State Forgery**: A `recruiter` or `interviewer` tries to `delete` `/companies/{c}/backups/{backupId}` or an `interviewer` tries to overwrite `/companies/{c}/workspaceState/current` -> MUST BE DENIED.
+22. **Problem Bank & Hidden Test Tampering**: An `interviewer` or external non-member attempts `create`, `update`, or `delete` on `/companies/{c}/problemBank/{problemId}` to alter hidden edge-case tests or reference solutions -> MUST BE DENIED (`isCompanyRecruiterOrAdmin(companyId)` required for writes; `isActiveCompanyMember(companyId)` required for reads).
+

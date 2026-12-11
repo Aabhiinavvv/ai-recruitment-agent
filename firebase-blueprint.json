@@ -1024,6 +1024,131 @@
         "snapshot",
         "createdAt"
       ]
+    },
+    "CompanyCustomProblem": {
+      "title": "CompanyCustomProblem",
+      "description": "Recruiter-authored proprietary coding or Data Science problem with custom hidden edge-case tests scoped per company and job brief.",
+      "type": "object",
+      "properties": {
+        "problemId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "domain": {
+          "type": "string",
+          "enum": ["data_science", "ml_ai", "backend_systems", "frontend_ui", "algorithms"]
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["Easy", "Medium", "Hard", "Expert"]
+        },
+        "difficultyLevel": {
+          "type": "number"
+        },
+        "timeLimitSec": {
+          "type": "number"
+        },
+        "pointsWeight": {
+          "type": "number"
+        },
+        "problemStatement": {
+          "type": "string",
+          "maxLength": 12000
+        },
+        "functionSignature": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "constraints": {
+          "type": "array",
+          "description": "Up to 20 problem constraints"
+        },
+        "examples": {
+          "type": "array",
+          "description": "Up to 10 worked input/output examples"
+        },
+        "starterTemplates": {
+          "type": "object",
+          "description": "Starter TypeScript and JavaScript function templates"
+        },
+        "referenceSolution": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "visibleTests": {
+          "type": "array",
+          "description": "Up to 15 visible sample unit test cases"
+        },
+        "hiddenTests": {
+          "type": "array",
+          "description": "Up to 25 proprietary hidden edge-case unit tests"
+        },
+        "interviewerHint": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "problemId",
+        "companyId",
+        "jobTitle",
+        "title",
+        "domain",
+        "difficulty",
+        "difficultyLevel",
+        "timeLimitSec",
+        "pointsWeight",
+        "problemStatement",
+        "functionSignature",
+        "starterTemplates",
+        "visibleTests",
+        "hiddenTests",
+        "isActive",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1082,6 +1207,10 @@
     "/companies/{companyId}/backups/{backupId}": {
       "schema": { "$ref": "#/entities/CompanyDatabaseBackup" },
       "description": "Immutable company database backup snapshots with SHA-256 verification checksums; readable/creatable by Recruiters/Admins and deletable strictly by Admins."
+    },
+    "/companies/{companyId}/problemBank/{problemId}": {
+      "schema": { "$ref": "#/entities/CompanyCustomProblem" },
+      "description": "Proprietary company coding and Data Science problem bank with custom hidden edge-case tests per job brief."
     }
   }
 }

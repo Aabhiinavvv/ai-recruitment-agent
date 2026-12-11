@@ -53,6 +53,24 @@ import {
   runCodeVerifierAgentWithGemini,
 } from './src/services/geminiCodeVerifierAgent.ts';
 import {
+  analyzeProctorFrameWithGemini,
+  generateRuntimeCodingProblem,
+} from './src/services/geminiCodingPortalAgent.ts';
+import {
+  evaluateSystemDesignWhiteboardWithGemini,
+  generateSystemDesignPromptWithGemini,
+} from './src/services/geminiSystemDesignAgent.ts';
+import {
+  deleteCompanyProblemBankItem,
+  findMatchingCustomProblemForArena,
+  listCompanyProblemBank,
+  maskHiddenTestResultsInExecution,
+  replaceCompanyProblemBank,
+  resolveServerTestCasesForSubmission,
+  upsertCompanyProblemBankItem,
+} from './src/services/problemBankStore.ts';
+import { calculateAttemptPoints } from './src/services/codingRankingService.ts';
+import {
   runFollowUpEmailAgentWithGemini,
   runSideBySideComparisonAgentWithGemini,
 } from './src/services/geminiDebriefFollowUpAgent.ts';
@@ -1065,7 +1083,7 @@ async function startServer() {
 
       void recordServerRouteAudit(req, {
         category: 'interview_room',
-        action: `Executed server code sandbox evaluation (${execution.language}: ${execution.passedCount ?? 0}/${execution.totalCount ?? 0} tests passed)`,
+        action: `Executed server code sandbox evaluation (${execution.language}: ${execution.totalPassed ?? 0}/${execution.totalTests ?? 0} tests passed)`,
         subject: typeof candidateName === 'string' && candidateName.trim() ? candidateName : 'Candidate',
       });
 
@@ -1105,6 +1123,520 @@ async function startServer() {
         error,
         'Failed to synthesize executable edge-case unit tests.'
       );
+    }
+  });
+
+  // ===========================================================================
+  // CUSTOM COMPANY PROBLEM BANK & HIDDEN TEST SUITE ENDPOINTS
+  // ===========================================================================
+  const resolveProblemBankCompanyAuth = async (
+    req: AuthRequest,
+    rawCompanyId: unknown
+  ): Promise<{ ok: true; companyId: string; actorUid: string } | { ok: false; status: number; error: string }> => {
+    const requested = typeof rawCompanyId === 'string' && rawCompanyId.trim()
+      ? rawCompanyId.trim().slice(0, 64)
+      : 'local-preview';
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(requested)) {
+      return { ok: false, status: 400, error: 'Invalid company identifier.' };
+    }
+    if (requested === 'local-preview') {
+      return { ok: true, companyId: 'local-preview', actorUid: 'local-preview-recruiter' };
+    }
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return { ok: false, status: 401, error: 'Sign in required to manage company problem bank.' };
+    }
+    try {
+      const decoded = await adminAuth.verifyIdToken(authHeader.slice('Bearer '.length).trim());
+      return { ok: true, companyId: requested, actorUid: decoded.uid };
+    } catch {
+      return { ok: false, status: 401, error: 'Invalid authentication token.' };
+    }
+  };
+
+  app.get('/api/problem-bank', async (req: AuthRequest, res) => {
+    const gate = await resolveProblemBankCompanyAuth(req, req.query.companyId);
+    if (!gate.ok) {
+      res.status(gate.status).json({ error: gate.error });
+      return;
+    }
+    const problems = listCompanyProblemBank(gate.companyId);
+    res.json({ companyId: gate.companyId, problems });
+  });
+
+  app.post('/api/problem-bank/sync', async (req: AuthRequest, res) => {
+    const { companyId, problems } = req.body || {};
+    const gate = await resolveProblemBankCompanyAuth(req, companyId);
+    if (!gate.ok) {
+      res.status(gate.status).json({ error: gate.error });
+      return;
+    }
+    if (!Array.isArray(problems)) {
+      res.status(400).json({ error: 'problems array is required.' });
+      return;
+    }
+    const synced = replaceCompanyProblemBank(gate.companyId, problems);
+    res.json({ companyId: gate.companyId, count: synced.length, problems: synced });
+  });
+
+  app.post('/api/problem-bank', async (req: AuthRequest, res) => {
+    const { companyId, problem } = req.body || {};
+    const gate = await resolveProblemBankCompanyAuth(req, companyId);
+    if (!gate.ok) {
+      res.status(gate.status).json({ error: gate.error });
+      return;
+    }
+    if (!problem || typeof problem !== 'object') {
+      res.status(400).json({ error: 'Problem payload is required.' });
+      return;
+    }
+    const saved = upsertCompanyProblemBankItem(gate.companyId, problem, gate.actorUid);
+    void recordServerRouteAudit(req, {
+      category: 'interview_room',
+      action: `Saved custom company coding problem "${saved.title}" (${saved.visibleTests.length} visible, ${saved.hiddenTests.length} hidden edge-case tests) for [${saved.jobTitle}]`,
+      subject: gate.companyId,
+    });
+    res.json({ companyId: gate.companyId, problem: saved });
+  });
+
+  app.delete('/api/problem-bank/:problemId', async (req: AuthRequest, res) => {
+    const rawId = typeof req.params.problemId === 'string' ? req.params.problemId.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{2,128}$/.test(rawId)) {
+      res.status(400).json({ error: 'Invalid problem ID.' });
+      return;
+    }
+    const gate = await resolveProblemBankCompanyAuth(req, req.query.companyId);
+    if (!gate.ok) {
+      res.status(gate.status).json({ error: gate.error });
+      return;
+    }
+    const removed = deleteCompanyProblemBankItem(gate.companyId, rawId);
+    if (removed) {
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Deleted custom problem bank item ${rawId}`,
+        subject: gate.companyId,
+      });
+    }
+    res.json({ deleted: removed, problemId: rawId });
+  });
+
+  app.post('/api/problem-bank/test-run', async (req: AuthRequest, res) => {
+    try {
+      const { code, language, visibleTests, hiddenTests } = req.body || {};
+      if (typeof code !== 'string' || !code.trim()) {
+        res.status(400).json({ error: 'Reference solution or starter code cannot be empty.' });
+        return;
+      }
+      const safeLang =
+        language === 'javascript' || language === 'typescript' ? language : 'typescript';
+      const combinedTests = [
+        ...(Array.isArray(visibleTests) ? visibleTests.slice(0, 15) : []),
+        ...(Array.isArray(hiddenTests) ? hiddenTests.slice(0, 25) : []),
+      ];
+      const execution = executeRealJsTsSandbox({
+        code,
+        language: safeLang,
+        testCases: combinedTests,
+      });
+      res.json({ execution });
+    } catch (error: unknown) {
+      console.error('POST /api/problem-bank/test-run failed:', error);
+      res.status(500).json({ error: 'Failed to test-run problem bank assertions.' });
+    }
+  });
+
+  // ===========================================================================
+  // LIVE CODING ARENA (HACKERRANK / LEETCODE PORTAL) + VISION PROCTOR ENDPOINTS
+  // ===========================================================================
+  app.post('/api/ai/coding-portal/problem', async (req, res) => {
+    try {
+      const {
+        companyId,
+        targetRole,
+        requirements,
+        candidateSkills,
+        difficultyLevel,
+        previousTitles,
+        elapsedRoundSec,
+        candidateName,
+        preferRuntimeAi,
+      } = req.body || {};
+
+      const safeRole =
+        typeof targetRole === 'string' && targetRole.trim()
+          ? targetRole.trim().slice(0, 140)
+          : 'Software Engineer';
+      const numericLevel = Math.max(1, Math.min(4, Math.round(Number(difficultyLevel) || 1))) as
+        | 1
+        | 2
+        | 3
+        | 4;
+      const prevTitles = Array.isArray(previousTitles)
+        ? previousTitles.map((t) => String(t).slice(0, 140)).slice(0, 10)
+        : [];
+
+      const safeCompanyId =
+        typeof companyId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(companyId.trim())
+          ? companyId.trim()
+          : 'local-preview';
+
+      if (!preferRuntimeAi) {
+        const customProblem = findMatchingCustomProblemForArena({
+          companyId: safeCompanyId,
+          targetRole: safeRole,
+          difficultyLevel: numericLevel,
+          previousTitles: prevTitles,
+        });
+        if (customProblem) {
+          void recordServerRouteAudit(req, {
+            category: 'interview_room',
+            action: `Served proprietary company Problem Bank challenge Level-${customProblem.difficultyLevel} (${customProblem.difficulty}): ${customProblem.title} (${customProblem.hiddenTestsCount || 0} hidden edge cases armed)`,
+            subject:
+              typeof candidateName === 'string' && candidateName.trim()
+                ? candidateName.trim().slice(0, 120)
+                : safeRole,
+          });
+          res.json({ problem: customProblem });
+          return;
+        }
+      }
+
+      const problem = await generateRuntimeCodingProblem({
+        targetRole: safeRole,
+        requirements: typeof requirements === 'string' ? requirements.slice(0, 2000) : '',
+        candidateSkills: Array.isArray(candidateSkills)
+          ? candidateSkills.map((s) => String(s).slice(0, 60)).slice(0, 20)
+          : [],
+        difficultyLevel: numericLevel,
+        previousTitles: prevTitles,
+        elapsedRoundSec: Math.max(0, Math.round(Number(elapsedRoundSec) || 0)),
+      });
+
+      problem.source = 'runtime_ai';
+      problem.hiddenTestsCount = problem.testCases.filter((t) => t.isHidden).length;
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Generated runtime Level-${problem.difficultyLevel} (${problem.difficulty}) coding problem [${problem.domain}]: ${problem.title}`,
+        subject:
+          typeof candidateName === 'string' && candidateName.trim()
+            ? candidateName.trim().slice(0, 120)
+            : safeRole,
+      });
+
+      res.json({ problem });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/coding-portal/problem failed:', error);
+      res.status(500).json({ error: 'Failed to generate runtime coding problem.' });
+    }
+  });
+
+  app.post('/api/ai/coding-portal/submit', async (req, res) => {
+    try {
+      const {
+        companyId,
+        problemId,
+        problemTitle,
+        problemStatement,
+        difficulty,
+        difficultyLevel,
+        timeLimitSec,
+        elapsedSec,
+        code,
+        language,
+        testCases,
+        targetRole,
+        candidateName,
+      } = req.body || {};
+
+      if (typeof code !== 'string' || !code.trim()) {
+        res.status(400).json({ error: 'Code submission cannot be empty.' });
+        return;
+      }
+
+      const safeLang =
+        language === 'javascript' || language === 'typescript' ? language : 'typescript';
+      const safeDiff: 'Easy' | 'Medium' | 'Hard' | 'Expert' =
+        difficulty === 'Medium' || difficulty === 'Hard' || difficulty === 'Expert'
+          ? difficulty
+          : 'Easy';
+      const safeLevel = Math.max(1, Math.min(4, Math.round(Number(difficultyLevel) || 1))) as
+        | 1
+        | 2
+        | 3
+        | 4;
+      const safeCompanyId =
+        typeof companyId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(companyId.trim())
+          ? companyId.trim()
+          : 'local-preview';
+      const clientTests = Array.isArray(testCases) ? testCases.slice(0, 40) : [];
+      const { mergedTestCases, hiddenIds } = resolveServerTestCasesForSubmission({
+        companyId: safeCompanyId,
+        problemId: typeof problemId === 'string' ? problemId : undefined,
+        clientTestCases: clientTests,
+      });
+
+      const rawExecution = executeRealJsTsSandbox({
+        code,
+        language: safeLang,
+        testCases: mergedTestCases.slice(0, 40),
+      });
+      const execution = maskHiddenTestResultsInExecution(rawExecution, hiddenIds);
+
+      let agentReport = null;
+      let agentError: string | undefined;
+      try {
+        agentReport = await runCodeVerifierAgentWithGemini({
+          questionPrompt:
+            typeof problemStatement === 'string' && problemStatement.trim()
+              ? problemStatement.slice(0, 4000)
+              : String(problemTitle || 'Runtime Coding Problem'),
+          targetRole:
+            typeof targetRole === 'string' && targetRole.trim()
+              ? targetRole.trim().slice(0, 120)
+              : 'Software Engineer',
+          candidateName:
+            typeof candidateName === 'string' && candidateName.trim()
+              ? candidateName.trim().slice(0, 120)
+              : 'Candidate',
+          language: safeLang,
+          code,
+          execution,
+        });
+      } catch (err: unknown) {
+        agentError =
+          err instanceof Error ? err.message : 'Code Verifier Agent unavailable right now.';
+      }
+
+      const solved = execution.totalTests > 0 && execution.totalPassed === execution.totalTests;
+      const pointsAwarded = calculateAttemptPoints({
+        difficulty: safeDiff,
+        solved,
+        passedTests: execution.totalPassed,
+        totalTests: execution.totalTests,
+        elapsedSec: Math.max(1, Math.round(Number(elapsedSec) || 60)),
+        timeLimitSec: Math.max(60, Math.round(Number(timeLimitSec) || 420)),
+      });
+
+      const nextDifficultyLevel = (
+        solved ? Math.min(4, safeLevel + 1) : safeLevel
+      ) as 1 | 2 | 3 | 4;
+
+      const nextAction: 'advance_difficulty' | 'retry_or_skip' | 'round_mastered' = solved
+        ? safeLevel >= 4
+          ? 'round_mastered'
+          : 'advance_difficulty'
+        : 'retry_or_skip';
+
+      const interviewerComment = solved
+        ? safeLevel >= 4
+          ? `Outstanding! You cleared all ${execution.totalTests} test cases on the Level 4 (Expert) problem (${execution.executionTimeMs}ms).`
+          : `All ${execution.totalPassed}/${execution.totalTests} test cases passed in ${execution.executionTimeMs}ms. Escalating now to Level ${nextDifficultyLevel} difficulty.`
+        : `${execution.totalPassed}/${execution.totalTests} test cases passed. Review the failing assertions or refine edge-case handling.`;
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Coding arena submission [${safeDiff} - ${String(problemTitle || 'Problem').slice(0, 80)}]: ${execution.totalPassed}/${execution.totalTests} tests passed (${solved ? `SOLVED +${pointsAwarded} pts` : 'INCOMPLETE'})`,
+        subject:
+          typeof candidateName === 'string' && candidateName.trim()
+            ? candidateName.trim().slice(0, 120)
+            : 'Candidate',
+      });
+
+      res.json({
+        execution,
+        agentReport,
+        ...(agentError ? { agentError } : {}),
+        solved,
+        pointsAwarded,
+        nextAction,
+        nextDifficultyLevel,
+        interviewerComment,
+      });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/coding-portal/submit failed:', error);
+      res.status(500).json({ error: 'Coding portal submission evaluation failed.' });
+    }
+  });
+
+  app.post('/api/ai/proctor/analyze-frame', async (req, res) => {
+    try {
+      const {
+        imageBase64,
+        localMotionScore,
+        headShiftScore,
+        consecutiveMotionSpikes,
+        tabSwitchCount,
+        candidateName,
+      } = req.body || {};
+
+      if (typeof imageBase64 === 'string' && imageBase64.length > 1_800_000) {
+        res.status(413).json({ error: 'Proctor image frame payload too large.' });
+        return;
+      }
+
+      const analysis = await analyzeProctorFrameWithGemini({
+        imageBase64: typeof imageBase64 === 'string' ? imageBase64 : undefined,
+        localMotionScore: Number(localMotionScore) || 0,
+        headShiftScore: Number(headShiftScore) || 0,
+        consecutiveMotionSpikes: Number(consecutiveMotionSpikes) || 0,
+        tabSwitchCount: Number(tabSwitchCount) || 0,
+      });
+
+      if (analysis.severity === 'critical_violation') {
+        void recordServerRouteAudit(req, {
+          category: 'interview_room',
+          severity: 'critical',
+          action: `Proctor detected critical integrity violation (${analysis.violationType}): ${analysis.reason}`,
+          subject:
+            typeof candidateName === 'string' && candidateName.trim()
+              ? candidateName.trim().slice(0, 120)
+              : 'Candidate',
+        });
+      }
+
+      res.json({ analysis });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/proctor/analyze-frame failed:', error);
+      res.status(500).json({ error: 'Proctor frame analysis failed.' });
+    }
+  });
+
+  app.post('/api/ai/coding-portal/cancel', async (req, res) => {
+    try {
+      const {
+        candidateId,
+        candidateName,
+        targetRole,
+        violationType,
+        cancellationReason,
+        evidence,
+        attemptsCompleted,
+      } = req.body || {};
+
+      const safeReason =
+        typeof cancellationReason === 'string' && cancellationReason.trim()
+          ? cancellationReason.trim().slice(0, 300)
+          : 'Integrity policy violation detected';
+
+      await recordServerRouteAudit(req, {
+        category: 'interview_room',
+        severity: 'critical',
+        action: `CANCELLED AI Coding Test [${String(violationType || 'integrity').slice(0, 40)}]: ${safeReason}`,
+        subject: `${String(candidateName || 'Candidate').slice(0, 100)} (${String(candidateId || 'CAN').slice(0, 40)})`,
+        metadata: {
+          targetRole: String(targetRole || '').slice(0, 120),
+          evidence: String(evidence || '').slice(0, 400),
+          attemptsCompleted: Number(attemptsCompleted) || 0,
+        },
+      });
+
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/coding-portal/cancel failed:', error);
+      res.status(500).json({ error: 'Failed to record coding cancellation audit.' });
+    }
+  });
+
+  app.post('/api/ai/coding-portal/tamper', async (req, res) => {
+    try {
+      const {
+        candidateId,
+        candidateName,
+        violationType,
+        severity,
+        reason,
+        evidence,
+      } = req.body || {};
+
+      const safeType = String(violationType || 'tamper').slice(0, 40);
+      const safeReason =
+        typeof reason === 'string' && reason.trim()
+          ? reason.trim().slice(0, 300)
+          : 'Environment tamper event recorded';
+      const safeSeverity: AuditSeverity =
+        severity === 'critical' ? 'critical' : 'warning';
+
+      await recordServerRouteAudit(req, {
+        category: 'interview_room',
+        severity: safeSeverity,
+        action: `Proctor Tamper Log [${safeType}]: ${safeReason}`,
+        subject: `${String(candidateName || 'Candidate').slice(0, 100)} (${String(candidateId || 'CAN').slice(0, 40)})`,
+        metadata: {
+          violationType: safeType,
+          evidence: String(evidence || '').slice(0, 400),
+        },
+      });
+
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/coding-portal/tamper failed:', error);
+      res.status(500).json({ error: 'Failed to log proctor tamper event.' });
+    }
+  });
+
+  app.post('/api/ai/system-design/prompt', async (req, res) => {
+    try {
+      const { targetRole, requirements, candidateSkills } = req.body || {};
+      const safeRole =
+        typeof targetRole === 'string' && targetRole.trim()
+          ? targetRole.trim().slice(0, 120)
+          : 'Senior Backend Architect';
+
+      const prompt = await generateSystemDesignPromptWithGemini({
+        targetRole: safeRole,
+        requirements: typeof requirements === 'string' ? requirements.slice(0, 800) : undefined,
+        candidateSkills: Array.isArray(candidateSkills)
+          ? candidateSkills.map(String).slice(0, 12)
+          : undefined,
+      });
+      res.json({ prompt });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/system-design/prompt failed:', error);
+      res.status(500).json({ error: 'Failed to generate system design prompt.' });
+    }
+  });
+
+  app.post('/api/ai/system-design/evaluate', async (req, res) => {
+    try {
+      const { prompt, targetRole, candidateName, nodes, edges, candidateRationale } = req.body || {};
+      if (!prompt || !Array.isArray(nodes) || !Array.isArray(edges)) {
+        res.status(400).json({ error: 'Prompt, architecture nodes, and edges are required.' });
+        return;
+      }
+
+      const evaluation = await evaluateSystemDesignWhiteboardWithGemini({
+        prompt,
+        targetRole:
+          typeof targetRole === 'string' && targetRole.trim()
+            ? targetRole.trim().slice(0, 120)
+            : 'Senior Backend Architect',
+        candidateName:
+          typeof candidateName === 'string' && candidateName.trim()
+            ? candidateName.trim().slice(0, 120)
+            : 'Candidate',
+        nodes: nodes.slice(0, 40),
+        edges: edges.slice(0, 80),
+        candidateRationale: typeof candidateRationale === 'string' ? candidateRationale.slice(0, 3000) : '',
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'interview_room',
+        action: `Evaluated System Design Whiteboard (${evaluation.totalScore}/100 · ${evaluation.calibratedLevel})`,
+        subject: typeof candidateName === 'string' ? candidateName.slice(0, 100) : 'Candidate',
+        metadata: {
+          nodesCount: nodes.length,
+          edgesCount: edges.length,
+          scalabilityScore: evaluation.scalabilityScore,
+          reliabilityScore: evaluation.reliabilityScore,
+        },
+      });
+
+      res.json({ evaluation });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/system-design/evaluate failed:', error);
+      res.status(500).json({ error: 'Failed to evaluate system design architecture.' });
     }
   });
 
@@ -1698,14 +2230,19 @@ async function startServer() {
 
       const tabSwitches = Math.max(0, Math.min(100, Math.round(Number(integrity?.tabSwitches) || 0)));
       const pasteCount = Math.max(0, Math.min(100, Math.round(Number(integrity?.pasteCount) || 0)));
+      const fullscreenExits = Math.max(0, Math.min(100, Math.round(Number(integrity?.fullscreenExits) || 0)));
+      const tamperEventsCount = Math.max(0, Math.min(100, Math.round(Number(integrity?.tamperEventsCount) || 0)));
       const cameraVerified = Boolean(integrity?.cameraVerified);
       const rawEvents: GuestIntegrityEvent[] = Array.isArray(integrity?.events)
-        ? integrity.events.slice(0, 40).map((e: any, idx: number) => ({
+        ? integrity.events.slice(0, 60).map((e: any, idx: number) => ({
             id: typeof e?.id === 'string' ? e.id.slice(0, 50) : `evt-${idx}`,
             timestamp: typeof e?.timestamp === 'string' ? e.timestamp.slice(0, 32) : '',
             type:
               e?.type === 'tab_switch' ||
               e?.type === 'paste_detected' ||
+              e?.type === 'fullscreen_exit' ||
+              e?.type === 'devtools_open' ||
+              e?.type === 'window_resize' ||
               e?.type === 'camera_lost' ||
               e?.type === 'focus_restored'
                 ? e.type
@@ -1715,8 +2252,16 @@ async function startServer() {
         : [];
 
       const trustIndex = Math.max(
-        25,
-        Math.min(100, 100 - tabSwitches * 8 - pasteCount * 12 - (cameraVerified ? 0 : 5))
+        15,
+        Math.min(
+          100,
+          100 -
+            tabSwitches * 8 -
+            pasteCount * 10 -
+            fullscreenExits * 14 -
+            tamperEventsCount * 10 -
+            (cameraVerified ? 0 : 5)
+        )
       );
       const integrityStatus =
         trustIndex >= 85 ? 'Verified Optimal' : trustIndex >= 70 ? 'Moderate Variance' : 'Requires Review';
@@ -1726,6 +2271,8 @@ async function startServer() {
         status: integrityStatus,
         tabSwitches,
         pasteCount,
+        fullscreenExits,
+        tamperEventsCount,
         cameraVerified,
         events: rawEvents,
       };

@@ -167,10 +167,31 @@ function buildDeterministicPipelineFallback(params: {
       };
     }
 
-    const codingScore = c.rounds?.coding?.evaluation?.score ?? 0;
+    const arenaSummary = c.rounds?.coding?.arenaSummary;
+    if (arenaSummary?.sessionStatus === 'cancelled_cheating') {
+      return {
+        candidateId: c.candidate_id,
+        candidateName: c.name,
+        action: 'send_rejection_outreach',
+        targetStage: 'Rejected',
+        recommendedRoundType: 'coding',
+        priority: 'high',
+        assignCodingChallenge: false,
+        shouldGenerateGuestLink: false,
+        shouldQueueOutreach: params.autoDraftOutreach,
+        outreachType: 'rejection',
+        outreachSubject: `Assessment Integrity Review — ${params.brief.job_title} at ${params.brief.company_name}`,
+        outreachBody: `Hi ${c.name.split(' ')[0]},\n\nThank you for your interest in ${params.brief.job_title} at ${params.brief.company_name}. Unfortunately, your live coding assessment could not be validated due to our proctoring integrity policy, and we will not be advancing further at this time.\n\nRegards,\nTalent Team`,
+        rationale: `Disqualified: Coding Arena test cancelled (${arenaSummary.cancellationReason || 'Integrity violation detected'}).`,
+      };
+    }
+
+    const codingScore = arenaSummary?.totalScore ?? c.rounds?.coding?.evaluation?.score ?? 0;
     if (
       currentStage === 'Technical' &&
-      (codingScore >= 75 || params.completedGuestIds.has(c.candidate_id))
+      (codingScore >= 75 ||
+        (arenaSummary && arenaSummary.solvedCount >= 2) ||
+        params.completedGuestIds.has(c.candidate_id))
     ) {
       return {
         candidateId: c.candidate_id,
@@ -188,7 +209,9 @@ function buildDeterministicPipelineFallback(params: {
         outreachType: 'progress',
         outreachSubject: `Next Stage Interview Invitation: ${params.brief.job_title} at ${params.brief.company_name}`,
         outreachBody: `Hi ${c.name.split(' ')[0]},\n\nYou cleared our technical assessment for ${params.brief.job_title} at ${params.brief.company_name}. We are excited to invite you to the Interview stage.\n[GUEST_PORTAL_LINK]\n\nBest regards,\nHiring Team`,
-        rationale: `Strong technical/coding verification (${codingScore || c.overall_score}%) qualifies for live Interview stage.`,
+        rationale: arenaSummary
+          ? `Verified Coding Arena (${arenaSummary.totalScore}/100, ${arenaSummary.solvedCount} solved, peak ${arenaSummary.highestDifficultyCleared}) qualifies for Interview stage.`
+          : `Strong technical/coding verification (${codingScore || c.overall_score}%) qualifies for live Interview stage.`,
       };
     }
 
@@ -301,22 +324,30 @@ function toComparisonSnapshot(c: Candidate): CandidateComparisonSnapshot {
       : null;
 
   if (latestReport) {
+    const arena = c.rounds?.coding?.arenaSummary;
+    const isCheatingCancelled = arena?.sessionStatus === 'cancelled_cheating';
     const conc = latestReport.conclusion;
-    const composite =
-      conc?.compositeScore ??
-      latestReport.evaluationReport?.compositeScore ??
-      c.overall_score;
+    const composite = isCheatingCancelled
+      ? 0
+      : conc?.compositeScore ??
+        latestReport.evaluationReport?.compositeScore ??
+        c.overall_score;
     return {
       candidateId: c.candidate_id,
       candidateName: c.name,
       role: c.detected_title || c.role,
       compositeScore: composite,
-      recommendedOutcome: conc?.recommendedOutcome || latestReport.overallRecommendation,
-      calibratedLevel:
-        conc?.calibratedLevel ||
-        latestReport.evaluationReport?.calibratedLevel ||
-        'Interview Evaluated',
-      integrityTrustIndex: 96,
+      recommendedOutcome: isCheatingCancelled
+        ? 'No Hire'
+        : conc?.recommendedOutcome || latestReport.overallRecommendation,
+      calibratedLevel: isCheatingCancelled
+        ? 'Disqualified (Proctor Violation)'
+        : conc?.calibratedLevel ||
+          latestReport.evaluationReport?.calibratedLevel ||
+          'Interview Evaluated',
+      integrityTrustIndex: isCheatingCancelled
+        ? 0
+        : arena?.integrityTrustIndex ?? 96,
       ratings: {
         technicalDepth: latestReport.ratings.technicalDepth,
         systemArchitecture: latestReport.ratings.systemArchitecture,
@@ -324,16 +355,28 @@ function toComparisonSnapshot(c: Candidate): CandidateComparisonSnapshot {
         communicationClarity: latestReport.ratings.communicationClarity,
         cultureAndLeadership: latestReport.ratings.cultureAndLeadership,
       },
-      keyStrengths: conc?.keyStrengths || c.strengths.slice(0, 3),
-      areasToProbeOrRisks: conc?.areasToProbeOrRisks || c.missing_skills.slice(0, 2),
-      finalConclusion:
-        conc?.finalConclusion ||
-        latestReport.evaluationReport?.executiveSummary ||
-        c.ai_insights?.briefSummary ||
-        '',
-      noteExcerpts: (latestReport.auto_notes || [])
-        .slice(0, 3)
-        .map((n) => `${n.questionCategory}: ${n.candidateSummary}`),
+      keyStrengths: isCheatingCancelled
+        ? []
+        : conc?.keyStrengths || c.strengths.slice(0, 3),
+      areasToProbeOrRisks: isCheatingCancelled
+        ? [arena?.cancellationReason || 'Coding test cancelled due to proctoring integrity violation']
+        : conc?.areasToProbeOrRisks || c.missing_skills.slice(0, 2),
+      finalConclusion: isCheatingCancelled
+        ? `Coding Arena session cancelled: ${arena?.cancellationReason || 'Proctor policy violation'}.`
+        : conc?.finalConclusion ||
+          latestReport.evaluationReport?.executiveSummary ||
+          c.ai_insights?.briefSummary ||
+          '',
+      noteExcerpts: [
+        ...(arena
+          ? [
+              `Coding Arena (${arena.domainLabel}): ${arena.solvedCount}/${arena.attemptedCount} solved, peak ${arena.highestDifficultyCleared}, ${arena.arenaPoints} pts`,
+            ]
+          : []),
+        ...(latestReport.auto_notes || [])
+          .slice(0, 3)
+          .map((n) => `${n.questionCategory}: ${n.candidateSummary}`),
+      ].slice(0, 4),
     };
   }
 
@@ -594,19 +637,29 @@ export async function conductMasterAgentOrchestra(params: {
     );
   }
 
+  const arenaAuditedCount = workingCandidates.filter((c) =>
+    Boolean(c.rounds?.coding?.arenaSummary)
+  ).length;
+  const totalStage3Verified = codeVerifiedCount + arenaAuditedCount;
+
   stages.push({
     stageNumber: 3,
-    stageName: 'Executable Code Sandbox & Verifier Agent',
-    connectedAgents: ['Node V8 Sandbox Runner', 'Code Verifier Agent', 'Live Room Controller'],
-    status: codingCandidates.length === 0 ? 'skipped' : 'completed',
+    stageName: 'Executable Code Sandbox & Adaptive Coding Arena',
+    connectedAgents: [
+      'Runtime Coding Arena Agent',
+      'Vision & Tab Proctor Guard',
+      'Node V8 Sandbox Runner',
+      'Code Verifier Agent',
+    ],
+    status: codingCandidates.length === 0 && arenaAuditedCount === 0 ? 'skipped' : 'completed',
     engineUsed: codeAiUsed
       ? `Node VM + ${healthReport.infrastructure.model} (Parallel)`
-      : `Node V8 VM Sandbox (Parallel)`,
+      : `Node V8 VM Sandbox + Vision Proctor`,
     durationMs: Date.now() - s3Start,
     handoffOutputSummary:
-      codingCandidates.length === 0
+      codingCandidates.length === 0 && arenaAuditedCount === 0
         ? 'No pending code submissions; coding challenges will auto-assign in Stage 4.'
-        : `Verified ${codeVerifiedCount} code submission(s) in parallel inside Node V8 VM.`,
+        : `Verified ${totalStage3Verified} coding submission(s) (${arenaAuditedCount} adaptive arena session(s) ranked).`,
   });
 
   // STAGE 4: Full-Pipeline Orchestrator -> Guest Portal & Outreach Routing (Judgment-Gated + Cached)

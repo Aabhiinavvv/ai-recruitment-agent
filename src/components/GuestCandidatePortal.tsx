@@ -8,15 +8,18 @@ import {
   Code,
   FileText,
   Lock,
+  Maximize2,
   Mic,
   MicOff,
   Play,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
   Volume2,
   VolumeX,
+  XCircle,
 } from 'lucide-react';
 import {
   fetchGuestPortalSessionApi,
@@ -25,17 +28,23 @@ import {
   runGuestSandboxCodeApi,
   submitGuestPortalAssessmentApi,
 } from '../services/guestPortalApi';
+import { reportCodingTamperApi } from '../services/codingPortalApi';
+import {
+  useStrictProctorLock,
+  type StrictProctorViolationPayload,
+} from '../hooks/useStrictProctorLock';
 import type {
   GuestAnswerRecord,
   GuestIntegrityEvent,
   GuestPortalQuestion,
+  ProctorViolationType,
 } from '../types';
 
 interface GuestCandidatePortalProps {
   token: string;
 }
 
-type PortalStage = 'loading' | 'error' | 'lobby' | 'active' | 'submitting' | 'submitted';
+type PortalStage = 'loading' | 'error' | 'lobby' | 'active' | 'submitting' | 'submitted' | 'cancelled';
 
 export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ token }) => {
   const [stage, setStage] = useState<PortalStage>('loading');
@@ -96,6 +105,10 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
   const [tabSwitches, setTabSwitches] = useState<number>(0);
   const [pasteCount, setPasteCount] = useState<number>(0);
   const [integrityEvents, setIntegrityEvents] = useState<GuestIntegrityEvent[]>([]);
+  const [proctorCancelReason, setProctorCancelReason] = useState<{
+    reason: string;
+    evidence: string;
+  } | null>(null);
 
   // Candidate Privacy & Consent
   const [consentAutoEval, setConsentAutoEval] = useState<boolean>(false);
@@ -105,6 +118,8 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<any>(null);
+  const answersRecordRef = useRef<GuestAnswerRecord[]>([]);
+  answersRecordRef.current = answersRecord;
 
   const questions: GuestPortalQuestion[] = session?.questions || [];
   const currentQuestion = questions[currentIdx] || null;
@@ -257,13 +272,93 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
     }
   };
 
+  const handleGuestStrictViolation = useCallback(
+    (payload: StrictProctorViolationPayload) => {
+      const ts = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      const mappedType: GuestIntegrityEvent['type'] =
+        payload.violationType === 'clipboard_paste'
+          ? 'paste_detected'
+          : payload.violationType;
+
+      if (payload.violationType === 'clipboard_paste') {
+        setPasteCount((prev) => prev + 1);
+      }
+      setIntegrityEvents((prev) => [
+        ...prev,
+        {
+          id: `strict-${payload.violationType}-${Date.now()}`,
+          timestamp: ts,
+          type: mappedType,
+          details: `${payload.reason} (${payload.evidence})`,
+        },
+      ]);
+      setErrorMsg(`${payload.reason} — ${payload.evidence}`);
+
+      void reportCodingTamperApi({
+        candidateId: token.slice(0, 16),
+        candidateName: session?.candidateFirstName || 'Guest Candidate',
+        violationType: payload.violationType,
+        severity: payload.severity,
+        reason: payload.reason,
+        evidence: payload.evidence,
+      });
+    },
+    [session?.candidateFirstName, token]
+  );
+
+  const handleGuestStrictCancel = useCallback(
+    (payload: {
+      violationType: ProctorViolationType;
+      reason: string;
+      evidence: string;
+    }) => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+      setProctorCancelReason({ reason: payload.reason, evidence: payload.evidence });
+      setStage('cancelled');
+    },
+    []
+  );
+
+  const {
+    fullscreenStatus,
+    fullscreenExitCount,
+    blockedPasteCount,
+    tamperEventsCount,
+    reenterCountdownSec,
+    enterFullscreen,
+    exitFullscreenSafely,
+    resetProctorCounters,
+    handleProtectedCopyOrCut,
+    handleProtectedPaste,
+    handleProtectedDrop,
+  } = useStrictProctorLock({
+    isActive: stage === 'active',
+    maxFullscreenExits: 2,
+    maxTamperStrikesBeforeCancel: 3,
+    fullscreenGraceSeconds: 12,
+    onViolation: handleGuestStrictViolation,
+    onCancelAssessment: handleGuestStrictCancel,
+  });
+
   const handleStartAssessment = async () => {
     if (!consentAutoEval) {
       setErrorMsg('Please confirm automated assessment consent above before beginning.');
       return;
     }
     setErrorMsg(null);
+    resetProctorCounters();
     setConsentTimestampIso(new Date().toISOString());
+    await enterFullscreen();
     if (!isCameraActive) {
       await enableCameraAndMic();
     }
@@ -320,28 +415,10 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
     }
   };
 
-  const handleAnswerPaste = () => {
-    if (stage !== 'active') return;
-    const ts = new Date().toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-    setPasteCount((prev) => prev + 1);
-    setIntegrityEvents((prev) => [
-      ...prev,
-      {
-        id: `paste-${Date.now()}`,
-        timestamp: ts,
-        type: 'paste_detected',
-        details: 'Clipboard paste action detected inside response editor.',
-      },
-    ]);
-  };
-
   const finalizeAndSubmitPortal = async (finalAnswers: GuestAnswerRecord[]) => {
     setStage('submitting');
     setErrorMsg(null);
+    void exitFullscreenSafely();
     if (window.speechSynthesis) window.speechSynthesis.cancel();
     if (isListening && recognitionRef.current) {
       try {
@@ -357,7 +434,9 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
         answers: finalAnswers,
         integrity: {
           tabSwitches,
-          pasteCount,
+          pasteCount: Math.max(pasteCount, blockedPasteCount),
+          fullscreenExits: fullscreenExitCount,
+          tamperEventsCount,
           cameraVerified,
           events: integrityEvents,
         },
@@ -555,8 +634,13 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
   };
 
   const currentTrustPreview = Math.max(
-    25,
-    100 - tabSwitches * 8 - pasteCount * 12 - (cameraVerified ? 0 : 5)
+    15,
+    100 -
+      tabSwitches * 8 -
+      Math.max(pasteCount, blockedPasteCount) * 10 -
+      fullscreenExitCount * 14 -
+      tamperEventsCount * 10 -
+      (cameraVerified ? 0 : 5)
   );
 
   return (
@@ -585,6 +669,26 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
 
           {stage === 'active' && (
             <div className="flex items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => void enterFullscreen()}
+                className={`px-2.5 py-1 rounded-lg border font-semibold flex items-center gap-1.5 cursor-pointer ${
+                  fullscreenStatus === 'locked'
+                    ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                    : fullscreenStatus === 'exited_warning'
+                      ? 'bg-rose-600 border-rose-400 text-white animate-pulse'
+                      : 'bg-slate-900 border-slate-700 text-amber-300'
+                }`}
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>
+                  {fullscreenStatus === 'locked'
+                    ? 'Fullscreen Locked'
+                    : fullscreenStatus === 'exited_warning'
+                      ? `Restore (${reenterCountdownSec ?? 0}s)`
+                      : 'Lock Fullscreen'}
+                </span>
+              </button>
               <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 font-mono text-slate-200 flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-[#9d85ff]" />
                 <span>{formatDuration(elapsedSec)}</span>
@@ -772,6 +876,32 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
 
         {(stage === 'active' || stage === 'submitting') && currentQuestion && (
           <div className="space-y-4">
+            {fullscreenStatus === 'exited_warning' && (
+              <div className="p-4 bg-rose-950 text-white border-2 border-rose-500 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs">
+                  <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-sm text-rose-200">
+                      Fullscreen Mode Exited ({fullscreenExitCount}/2) — Editing Locked
+                    </div>
+                    <p className="text-rose-100">
+                      Restore Fullscreen within{' '}
+                      <strong className="font-mono text-white">{reenterCountdownSec ?? 0}s</strong>{' '}
+                      or this interview session will be cancelled.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void enterFullscreen()}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Restore Fullscreen</span>
+                </button>
+              </div>
+            )}
+
             {errorMsg && (
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between">
                 <span>{errorMsg}</span>
@@ -820,8 +950,16 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
                       <span className="font-bold text-slate-800">{tabSwitches}</span>
                     </div>
                     <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
-                      <span className="text-slate-400 block text-[10px]">Clipboard Pastes</span>
-                      <span className="font-bold text-slate-800">{pasteCount}</span>
+                      <span className="text-slate-400 block text-[10px]">Blocked Pastes</span>
+                      <span className="font-bold text-slate-800">{Math.max(pasteCount, blockedPasteCount)}</span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                      <span className="text-slate-400 block text-[10px]">Fullscreen Exits</span>
+                      <span className="font-bold text-slate-800">{fullscreenExitCount} / 2</span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                      <span className="text-slate-400 block text-[10px]">DevTools / Resize</span>
+                      <span className="font-bold text-slate-800">{tamperEventsCount} / 3</span>
                     </div>
                   </div>
                 </div>
@@ -958,9 +1096,13 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
                       <textarea
                         value={codeText}
                         onChange={(e) => setCodeText(e.target.value)}
-                        onPaste={handleAnswerPaste}
+                        onCopy={handleProtectedCopyOrCut}
+                        onCut={handleProtectedCopyOrCut}
+                        onPaste={handleProtectedPaste}
+                        onDrop={handleProtectedDrop}
+                        readOnly={fullscreenStatus === 'exited_warning'}
                         rows={8}
-                        placeholder="Write your solution code here..."
+                        placeholder="Write your solution code here (external clipboard paste blocked)..."
                         className="w-full text-xs p-3 bg-slate-950 text-emerald-400 font-mono rounded-xl border border-slate-800 focus:outline-none focus:ring-1 focus:ring-[#6743ee] leading-relaxed"
                       />
 
@@ -992,7 +1134,11 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
                   <textarea
                     value={answerText}
                     onChange={(e) => setAnswerText(e.target.value)}
-                    onPaste={handleAnswerPaste}
+                    onCopy={handleProtectedCopyOrCut}
+                    onCut={handleProtectedCopyOrCut}
+                    onPaste={handleProtectedPaste}
+                    onDrop={handleProtectedDrop}
+                    readOnly={fullscreenStatus === 'exited_warning'}
                     rows={currentQuestion.answerType === 'code' && !activeFollowUpQuestion ? 4 : 7}
                     placeholder={
                       currentQuestion.answerType === 'code' && !activeFollowUpQuestion
@@ -1082,6 +1228,24 @@ export const GuestCandidatePortal: React.FC<GuestCandidatePortalProps> = ({ toke
                 This one-time interview link is now locked.
                 {submittedAtIso ? ` Completed ${new Date(submittedAtIso).toLocaleString()}.` : ''}
               </span>
+            </div>
+          </div>
+        )}
+
+        {stage === 'cancelled' && proctorCancelReason && (
+          <div className="bg-white rounded-2xl border-2 border-rose-500 p-8 max-w-lg mx-auto text-center space-y-4 shadow-xs">
+            <div className="w-16 h-16 rounded-full bg-rose-100 text-rose-700 flex items-center justify-center mx-auto">
+              <XCircle className="w-8 h-8" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-extrabold text-rose-900">
+                Assessment Terminated — Integrity Violation
+              </h2>
+              <p className="text-xs font-semibold text-rose-800">{proctorCancelReason.reason}</p>
+              <p className="text-[11px] text-slate-600 font-mono">{proctorCancelReason.evidence}</p>
+            </div>
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-800">
+              All integrity audit events have been logged to the hiring committee. You may close this window.
             </div>
           </div>
         )}
