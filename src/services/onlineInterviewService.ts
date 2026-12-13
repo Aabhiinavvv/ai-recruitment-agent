@@ -9,6 +9,7 @@ import {
   InterviewRecommendationType,
 } from '../types';
 import { buildLocalInterviewNotesAndConclusion } from './interviewNotesService';
+import { detectCandidateAdaptiveDomain } from './codingRankingService';
 
 export interface OnlineInterviewQuestion {
   id: string;
@@ -152,9 +153,27 @@ export class OnlineInterviewService {
     brief: HiringBrief | null,
     roundType: 'system_design' | 'coding' | 'behavioral' | 'technical' = 'technical'
   ): OnlineInterviewQuestion[] {
-    const roleTitle = brief?.job_title || candidate?.role || 'Software Engineer';
-    const primarySkill = Object.keys(candidate?.skill_scores || {})[0] || 'Python';
-    const secondarySkill = Object.keys(candidate?.skill_scores || {})[1] || 'System Architecture';
+    const adaptive = detectCandidateAdaptiveDomain({
+      detectedTitle: candidate?.detected_title,
+      role: candidate?.role,
+      extractedSkills: candidate?.extracted_skills,
+      skillScores: candidate?.skill_scores,
+      resumeText: candidate?.resume_text,
+      workHighlights: candidate?.work_highlights,
+      briefTitle: brief?.job_title,
+      briefRequirements: brief?.requirements,
+    });
+    const roleTitle = adaptive.effectiveFocusRole || brief?.job_title || candidate?.role || 'Software Engineer';
+    const primarySkill =
+      adaptive.matchedStackTags[0] ||
+      candidate?.extracted_skills?.[0] ||
+      Object.keys(candidate?.skill_scores || {})[0] ||
+      'System Architecture';
+    const secondarySkill =
+      adaptive.matchedStackTags[1] ||
+      candidate?.extracted_skills?.[1] ||
+      Object.keys(candidate?.skill_scores || {})[1] ||
+      'Scalability';
     const missingSkill = candidate?.missing_skills?.[0] || 'Distributed Concurrency';
 
     switch (roundType) {
@@ -164,19 +183,19 @@ export class OnlineInterviewService {
             id: 'q-sd-1',
             roundType: 'system_design',
             interviewerId: 'sarah',
-            category: 'Distributed Systems & Scale',
-            question: `How would you architect a low-latency, fault-tolerant service for ${roleTitle} handling 50,000 requests/sec with p99 latency < 50ms, especially considering ${primarySkill}?`,
+            category: `${adaptive.domainLabel} · Architecture`,
+            question: `Based on your background in ${primarySkill} and ${secondarySkill} (${roleTitle}), how would you architect a low-latency, fault-tolerant production pipeline handling 50,000 requests/sec with p99 latency < 50ms?`,
             contextHint:
-              'Focus on horizontal partitioning, caching invalidation, read-through vs write-behind, and graceful degradation during network partitions.',
+              'Focus on horizontal partitioning, caching invalidation, backpressure handling, and graceful degradation under traffic spikes.',
             expectedKeyPoints: [
-              'Sharding and database partitioning strategy',
-              'Multi-tier caching (Redis/Memcached) and cache invalidation policies',
-              'Backpressure, message queues (Kafka/RabbitMQ), and asynchronous processing',
+              'Sharding and database/index partitioning strategy',
+              'Multi-tier caching and invalidation policies',
+              'Backpressure, message queues, and asynchronous processing',
               'Circuit breaker patterns and graceful degradation',
             ],
             suggestedFollowUps: [
-              'How would you handle a thundering herd problem if the primary cache node fails?',
-              'What metrics and SLOs would you set up in Prometheus/Datadog to monitor this p99 SLA?',
+              'How would you handle a thundering herd problem if the primary cache or inference node fails?',
+              'What metrics and SLOs would you monitor to protect this p99 SLA?',
             ],
           },
           {
@@ -184,7 +203,7 @@ export class OnlineInterviewService {
             roundType: 'system_design',
             interviewerId: 'elena',
             category: 'Data Consistency & Concurrency',
-            question: `Describe your approach to managing eventual consistency and distributed locking in systems that require high write throughput with multiple global regions.`,
+            question: `Describe your approach to managing eventual consistency and distributed locking in ${adaptive.domainLabel} systems requiring high throughput across regions.`,
             contextHint: 'Contrast two-phase commit (2PC) with Saga patterns and idempotent API design.',
             expectedKeyPoints: [
               'Saga orchestration vs choreography',
@@ -194,18 +213,226 @@ export class OnlineInterviewService {
             ],
             suggestedFollowUps: [
               'If a compensating transaction in a Saga fails halfway, what is your automated recovery playbook?',
-              'How do you avoid deadlock with Redis Redlock in multi-region clusters?',
+              'How do you avoid deadlock with distributed locks under partition?',
             ],
           },
         ];
 
       case 'coding':
+        if (adaptive.domain === 'ml_ai') {
+          return [
+            {
+              id: 'q-code-ml-1',
+              roundType: 'coding',
+              interviewerId: 'sarah',
+              category: 'AI / RAG Retrieval · Adapted from Resume',
+              isAdaptiveAI: true,
+              adaptiveRationale: adaptive.adaptationReason,
+              question: `Implement deduplicateChunks(chunks, threshold) for a RAG pipeline: given retrieved chunks { id, score, embedding }, sort descending by relevance score and greedily keep chunks whose cosine similarity with all already-selected chunks is strictly below threshold.`,
+              contextHint: 'Compute dot(a, b) / (norm(a) * norm(b)) safely, treating zero-norm vectors as similarity 0.',
+              expectedKeyPoints: [
+                'Descending sort by relevance score',
+                'Cosine similarity guard against zero-norm embeddings',
+                'Greedy pairwise filtering preserving diverse semantic context',
+              ],
+              suggestedFollowUps: [
+                'How does Maximal Marginal Relevance (MMR) generalize this greedy threshold filter?',
+                'At 10M vectors, how would you move beyond brute-force pairwise cosine checks?',
+              ],
+              codeLanguage: 'typescript',
+              starterCode: `interface RagChunk {
+  id: string;
+  score: number;
+  embedding: number[];
+}
+
+function deduplicateChunks(chunks: RagChunk[], threshold: number): string[] {
+  // Sort chunks descending by score and greedily filter by cosine similarity < threshold
+  return [];
+}`,
+              starterTemplates: {
+                javascript: `function deduplicateChunks(chunks, threshold) {
+  // Sort chunks descending by score and greedily filter by cosine similarity < threshold
+  return [];
+}`,
+              },
+              testCases: [
+                {
+                  id: 'ml-rag-1',
+                  input: '3 chunks (2 near-collinear, 1 orthogonal), threshold=0.9',
+                  expected: '["c2","c3"]',
+                  description: 'Drops near-duplicate chunk below highest relevance score',
+                  isEdgeCase: false,
+                  runnerCode: `const actual = deduplicateChunks([
+  { id: 'c1', score: 0.8, embedding: [1, 0] },
+  { id: 'c2', score: 0.95, embedding: [0.99, 0.05] },
+  { id: 'c3', score: 0.7, embedding: [0, 1] }
+], 0.9);
+return { actual: JSON.stringify(actual), passed: actual.length === 2 && actual[0] === 'c2' && actual[1] === 'c3' };`,
+                },
+                {
+                  id: 'ml-rag-2',
+                  input: 'Zero-norm vector + valid vector',
+                  expected: '["b","a"]',
+                  description: 'Zero-norm vector guard avoids NaN division',
+                  isEdgeCase: true,
+                  runnerCode: `const actual = deduplicateChunks([
+  { id: 'a', score: 0.5, embedding: [0, 0] },
+  { id: 'b', score: 0.9, embedding: [1, 0] }
+], 0.9);
+return { actual: JSON.stringify(actual), passed: actual.length === 2 && actual[0] === 'b' && actual[1] === 'a' };`,
+                },
+              ],
+            },
+            {
+              id: 'q-code-ml-2',
+              roundType: 'coding',
+              interviewerId: 'elena',
+              category: 'Numerical ML Stability · Adapted from Resume',
+              isAdaptiveAI: true,
+              adaptiveRationale: adaptive.adaptationReason,
+              question: `Implement softmaxCrossEntropy(logitsBatch, targets) using the numerically stable Log-Sum-Exp max-shift trick so large logits (e.g. 1000) never overflow to Infinity/NaN.`,
+              contextHint: 'Subtract rowMax = Math.max(...row) before calling Math.exp on each logit.',
+              expectedKeyPoints: [
+                'Log-Sum-Exp stability trick',
+                'Safe handling of negative and large logits',
+                'Batch mean averaging',
+              ],
+              suggestedFollowUps: ['Why does raw softmax overflow in fp16 during Transformer training?'],
+              codeLanguage: 'typescript',
+              starterCode: `function softmaxCrossEntropy(logitsBatch: number[][], targets: number[]): number {
+  return 0;
+}`,
+              starterTemplates: {
+                javascript: `function softmaxCrossEntropy(logitsBatch, targets) {
+  return 0;
+}`,
+              },
+              testCases: [
+                {
+                  id: 'ml-loss-1',
+                  input: '([[1000, 1000]], [0])',
+                  expected: '0.69315',
+                  description: 'Large logits do not overflow',
+                  isEdgeCase: false,
+                  runnerCode: `const actual = softmaxCrossEntropy([[1000, 1000]], [0]);
+return { actual: String(actual), passed: Math.abs(actual - 0.69315) < 0.002 };`,
+                },
+              ],
+            },
+          ];
+        }
+
+        if (adaptive.domain === 'data_science') {
+          return [
+            {
+              id: 'q-code-ds-1',
+              roundType: 'coding',
+              interviewerId: 'sarah',
+              category: 'Statistical Anomaly Detection · Adapted from Resume',
+              isAdaptiveAI: true,
+              adaptiveRationale: adaptive.adaptationReason,
+              question: `Implement detectAnomalies(series, zThreshold): impute null entries with the valid-value mean, compute population mean/std, and return 0-based indices where |(x - mean) / std| >= zThreshold.`,
+              contextHint: 'Guard against empty series, all-null arrays, and zero standard deviation.',
+              expectedKeyPoints: [
+                'Mean imputation prior to variance calculation',
+                'Population standard deviation sigma = sqrt(sum((x - mean)^2) / n)',
+                'Zero-variance edge guard returning []',
+              ],
+              suggestedFollowUps: ['When would MAD (median absolute deviation) outperform Z-score here?'],
+              codeLanguage: 'typescript',
+              starterCode: `function detectAnomalies(series: (number | null)[], zThreshold: number): number[] {
+  return [];
+}`,
+              starterTemplates: {
+                javascript: `function detectAnomalies(series, zThreshold) {
+  return [];
+}`,
+              },
+              testCases: [
+                {
+                  id: 'ds-z-1',
+                  input: '([10, 12, null, 11, 45, 10], 1.8)',
+                  expected: '[4]',
+                  description: 'Flags upper-tail anomaly after mean imputation',
+                  isEdgeCase: false,
+                  runnerCode: `const actual = detectAnomalies([10, 12, null, 11, 45, 10], 1.8);
+return { actual: JSON.stringify(actual), passed: actual.length === 1 && actual[0] === 4 };`,
+                },
+                {
+                  id: 'ds-z-2',
+                  input: '([null, null], 2.0)',
+                  expected: '[]',
+                  description: 'All-null edge case',
+                  isEdgeCase: true,
+                  runnerCode: `const actual = detectAnomalies([null, null], 2.0);
+return { actual: JSON.stringify(actual), passed: Array.isArray(actual) && actual.length === 0 };`,
+                },
+              ],
+            },
+          ];
+        }
+
+        if (adaptive.domain === 'frontend_ui') {
+          return [
+            {
+              id: 'q-code-fe-1',
+              roundType: 'coding',
+              interviewerId: 'elena',
+              category: 'UI State & Event Coalescing · Adapted from Resume',
+              isAdaptiveAI: true,
+              adaptiveRationale: adaptive.adaptationReason,
+              question: `Implement EventCoalescer<T>(waitMs) with trigger(val, nowMs), cancel(), and poll(nowMs) returning the settled value only when nowMs - lastTriggerMs >= waitMs.`,
+              contextHint: 'Keep timer state pure and deterministic based on passed timestamps.',
+              expectedKeyPoints: [
+                'Latest trigger resets debounce deadline',
+                'Poll consumes value once per settled window',
+                'Cancel clears buffered payload cleanly',
+              ],
+              suggestedFollowUps: ['How would you add maxWait starvation protection for fast typists?'],
+              codeLanguage: 'typescript',
+              starterCode: `class EventCoalescer<T> {
+  constructor(waitMs: number) {}
+  trigger(val: T, nowMs: number): void {}
+  cancel(): void {}
+  poll(nowMs: number): T | null { return null; }
+}`,
+              starterTemplates: {
+                javascript: `class EventCoalescer {
+  constructor(waitMs) {}
+  trigger(val, nowMs) {}
+  cancel() {}
+  poll(nowMs) { return null; }
+}`,
+              },
+              testCases: [
+                {
+                  id: 'fe-deb-1',
+                  input: 'waitMs=200: trigger @0, trigger @150, poll @350',
+                  expected: '"react"',
+                  description: 'Resets timer and returns final settled input',
+                  isEdgeCase: false,
+                  runnerCode: `const d = new EventCoalescer(200);
+d.trigger('re', 0);
+const early = d.poll(100);
+d.trigger('react', 150);
+const mid = d.poll(300);
+const done = d.poll(350);
+return { actual: JSON.stringify([early, mid, done]), passed: early === null && mid === null && done === 'react' };`,
+                },
+              ],
+            },
+          ];
+        }
+
         return [
           {
             id: 'q-code-1',
             roundType: 'coding',
             interviewerId: 'sarah',
-            category: 'Algorithms & Data Structures',
+            category: 'Backend Caching & Data Structures · Adapted from Resume',
+            isAdaptiveAI: adaptive.adaptationSource === 'resume_stack',
+            adaptiveRationale: adaptive.adaptationReason,
             question: `Implement an LRU (Least Recently Used) Cache with O(1) time complexity for both get() and put() operations.`,
             contextHint: 'Use a hash map combined with a doubly linked list to achieve O(1) operations.',
             expectedKeyPoints: [

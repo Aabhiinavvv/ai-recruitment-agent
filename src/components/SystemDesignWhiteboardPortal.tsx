@@ -37,6 +37,7 @@ import {
   evaluateSystemDesignWhiteboardApi,
   fetchSystemDesignPromptApi,
 } from '../services/systemDesignApi';
+import { detectCandidateAdaptiveDomain } from '../services/codingRankingService';
 
 interface SystemDesignWhiteboardPortalProps {
   candidate: Candidate;
@@ -274,7 +275,30 @@ export const SystemDesignWhiteboardPortal: React.FC<SystemDesignWhiteboardPortal
   onSpeakPrompt,
   onAppendAudit,
 }) => {
-  const targetRole = brief?.job_title || candidate.detected_title || candidate.role || 'Senior Backend Engineer';
+  const adaptiveProfile = useMemo(
+    () =>
+      detectCandidateAdaptiveDomain({
+        detectedTitle: candidate.detected_title,
+        role: candidate.role,
+        extractedSkills: candidate.extracted_skills,
+        skillScores: candidate.skill_scores,
+        resumeText: candidate.resume_text,
+        workHighlights: candidate.work_highlights,
+        briefTitle: brief?.job_title,
+        briefRequirements: brief?.requirements,
+      }),
+    [
+      brief?.job_title,
+      brief?.requirements,
+      candidate.detected_title,
+      candidate.extracted_skills,
+      candidate.resume_text,
+      candidate.role,
+      candidate.skill_scores,
+      candidate.work_highlights,
+    ]
+  );
+  const targetRole = adaptiveProfile.effectiveFocusRole || brief?.job_title || candidate.detected_title || candidate.role || 'Senior Backend Engineer';
   const savedSummary = candidate.rounds?.system_design?.whiteboardSummary;
 
   const [prompt, setPrompt] = useState<SystemDesignPrompt>(() =>

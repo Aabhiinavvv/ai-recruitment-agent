@@ -2,7 +2,9 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+if (typeof pdfWorkerUrl === 'string' && pdfWorkerUrl) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+}
 
 export interface ExtractedResumeFileResult {
   text: string;
@@ -186,11 +188,24 @@ async function extractLegacyPdfText(buffer: ArrayBuffer): Promise<string> {
         }
       }
     }
-    const litRegex = /\(((?:\\.|[^\\()])*)\)\s*Tj/g;
+    const litRegex = /\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")/g;
     let m: RegExpExecArray | null;
     while ((m = litRegex.exec(content)) !== null) {
       const val = unescapePdfLiteral(m[1]).trim();
       if (val) chunks.push(val);
+    }
+    const tjArrayRegex = /\[((?:[^\[\]]|\((?:\\.|[^\\()])*\))*)\]\s*TJ/g;
+    let arrMatch: RegExpExecArray | null;
+    while ((arrMatch = tjArrayRegex.exec(content)) !== null) {
+      const inner = arrMatch[1];
+      const strParts: string[] = [];
+      const partRegex = /\(((?:\\.|[^\\()])*)\)/g;
+      let pm: RegExpExecArray | null;
+      while ((pm = partRegex.exec(inner)) !== null) {
+        strParts.push(unescapePdfLiteral(pm[1]));
+      }
+      const joined = strParts.join('').trim();
+      if (joined) chunks.push(joined);
     }
   }
 
@@ -260,6 +275,13 @@ export async function extractTextFromResumeFile(file: File): Promise<ExtractedRe
       pdfText = await extractLegacyPdfText(buffer);
     }
 
+    if ((pdfText.match(/[\p{L}\p{N}]/gu) || []).length < 20) {
+      const legacyText = await extractLegacyPdfText(buffer).catch(() => '');
+      if (legacyText.length > pdfText.length) {
+        pdfText = legacyText;
+      }
+    }
+
     const alphaCount = (pdfText.match(/[\p{L}\p{N}]/gu) || []).length;
     if (alphaCount >= 20) {
       return {
@@ -302,6 +324,36 @@ export async function extractTextFromResumeFile(file: File): Promise<ExtractedRe
       errorReason:
         'Could not extract readable text from this DOCX file. Please verify the file is not corrupted or paste the resume text below.',
     };
+  }
+
+  if (ext === 'doc') {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer.slice(0, 8));
+    const isOleBinary =
+      bytes.length >= 4 &&
+      bytes[0] === 0xd0 &&
+      bytes[1] === 0xcf &&
+      bytes[2] === 0x11 &&
+      bytes[3] === 0xe0;
+    if (isOleBinary) {
+      return {
+        text: '',
+        fileName,
+        fileType: 'DOC',
+        usedFallback: true,
+        errorReason:
+          'Legacy binary .doc files cannot be parsed directly in the browser. Please save as .docx or .pdf, or paste the resume text below.',
+      };
+    }
+    const docxAttempt = await extractTextFromDocxBuffer(buffer);
+    if ((docxAttempt.match(/[\p{L}\p{N}]/gu) || []).length >= 20) {
+      return {
+        text: docxAttempt,
+        fileName,
+        fileType: 'DOC',
+        usedFallback: false,
+      };
+    }
   }
 
   // Plain text / Markdown / RTF

@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { db, isDbConnectivityError, isSqlAvailable, markSqlUnavailable } from './index.ts';
 import { users } from './schema.ts';
 
@@ -10,7 +12,42 @@ export interface UserRecord {
   createdAt: Date;
 }
 
+const FALLBACK_USERS_FILE = path.resolve(process.cwd(), 'data', 'fallback-users.json');
 const fallbackUsersByUid = new Map<string, UserRecord>();
+let fallbackUsersLoaded = false;
+
+function hydrateFallbackUsersFromDisk(): void {
+  if (fallbackUsersLoaded) return;
+  fallbackUsersLoaded = true;
+  try {
+    if (!fs.existsSync(FALLBACK_USERS_FILE)) return;
+    const raw = fs.readFileSync(FALLBACK_USERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Array<
+      Omit<UserRecord, 'createdAt'> & { createdAt: string }
+    >;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (!item?.uid) continue;
+        fallbackUsersByUid.set(item.uid, {
+          ...item,
+          createdAt: new Date(item.createdAt),
+        });
+      }
+    }
+  } catch {
+    // Non-blocking fallback hydrate
+  }
+}
+
+function persistFallbackUsersToDisk(): void {
+  try {
+    fs.mkdirSync(path.dirname(FALLBACK_USERS_FILE), { recursive: true });
+    const rows = Array.from(fallbackUsersByUid.values()).slice(-500);
+    fs.writeFileSync(FALLBACK_USERS_FILE, JSON.stringify(rows, null, 2), 'utf8');
+  } catch {
+    // Non-blocking fallback write
+  }
+}
 
 function deriveDeterministicUserId(uid: string): number {
   const digest = crypto.createHash('sha256').update(uid, 'utf8').digest();
@@ -23,6 +60,7 @@ function upsertFallbackUser(
   email: string,
   displayName?: string | null
 ): UserRecord {
+  hydrateFallbackUsersFromDisk();
   const existing = fallbackUsersByUid.get(uid);
   const nextEmail = email || existing?.email || `${uid}@user.local`;
   const nextDisplayName =
@@ -38,7 +76,14 @@ function upsertFallbackUser(
     createdAt: existing?.createdAt ?? new Date(),
   };
 
+  const changed =
+    !existing ||
+    existing.email !== record.email ||
+    existing.displayName !== record.displayName;
   fallbackUsersByUid.set(uid, record);
+  if (changed) {
+    persistFallbackUsersToDisk();
+  }
   return record;
 }
 
@@ -47,6 +92,7 @@ export async function getOrCreateUser(
   email: string,
   displayName?: string | null
 ): Promise<UserRecord> {
+  hydrateFallbackUsersFromDisk();
   if (!isSqlAvailable()) {
     return upsertFallbackUser(uid, email, displayName);
   }
@@ -71,6 +117,7 @@ export async function getOrCreateUser(
     const row = result[0];
     if (row) {
       fallbackUsersByUid.set(uid, row);
+      persistFallbackUsersToDisk();
       return row;
     }
     return upsertFallbackUser(uid, email, displayName);
@@ -79,7 +126,7 @@ export async function getOrCreateUser(
       markSqlUnavailable(error instanceof Error ? error.message : 'users upsert failed');
       return upsertFallbackUser(uid, email, displayName);
     }
-    console.error('Failed to get or create user record:', error);
-    throw new Error('Unable to sync user profile.', { cause: error });
+    markSqlUnavailable(error instanceof Error ? error.message : 'users upsert failed');
+    return upsertFallbackUser(uid, email, displayName);
   }
 }

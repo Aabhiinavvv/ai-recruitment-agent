@@ -339,6 +339,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [pipelineViewMode, setPipelineViewMode] = useState<'list' | 'shortlist' | 'kanban' | 'heatmap' | 'compare'>('list');
   const [intakeMode, setIntakeMode] = useState<'bulk' | 'single'>('bulk');
   const [lastBulkBatchIds, setLastBulkBatchIds] = useState<string[]>([]);
+  const quickResumeInputRef = useRef<HTMLInputElement | null>(null);
+  const singleQuickResumeInputRef = useRef<HTMLInputElement | null>(null);
+  const singleFormFileInputRef = useRef<HTMLInputElement | null>(null);
+  const resumeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Overflow menus & tag input
   const [openMoreMenuId, setOpenMoreMenuId] = useState<string | null>(null);
@@ -1026,6 +1030,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         overallScore: cand.overall_score,
       });
 
+      const patternCount = Array.isArray(insights?.careerPatterns)
+        ? insights.careerPatterns.length
+        : 0;
+
       setCandidates((prev) =>
         prev.map((c) => {
           if (c.candidate_id !== cand.candidate_id) return c;
@@ -1045,7 +1053,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             second: '2-digit',
           }),
           actor: 'AI Brain',
-          action: `Synthesized brief summary & ${insights.careerPatterns.length} resume patterns`,
+          action: `Synthesized brief summary & ${patternCount} resume patterns`,
           subject: `${cand.name} (${cand.candidate_id})`,
         },
       ]);
@@ -1171,6 +1179,19 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     }, 80);
   };
 
+  const openResumeIntakeSection = (mode: 'bulk' | 'single') => {
+    setIntakeMode(mode);
+    setWorkspaceSection('intake');
+    setTimeout(() => {
+      document
+        .getElementById('resume-intake-section')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (mode === 'single') {
+        resumeTextareaRef.current?.focus({ preventScroll: true });
+      }
+    }, 80);
+  };
+
   // Direct 1-click resume file upload -> parse -> evaluate -> select & display details
   const handleQuickUploadResume = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1191,8 +1212,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         (!candCheck.allowed ? candCheck.reason : screenCheck.reason) ||
           'Company plan quota reached. Upgrade your subscription in Team & Billing to screen more resumes.'
       );
-      setWorkspaceSection('intake');
-      setIntakeMode('single');
+      openResumeIntakeSection('single');
       return;
     }
 
@@ -1217,7 +1237,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           extracted.errorReason ||
             `Could not extract text from "${file.name}". Please paste the resume text below instead.`
         );
-        setWorkspaceSection('intake');
+        openResumeIntakeSection('single');
         return;
       }
 
@@ -1576,7 +1596,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   };
 
   const handleSelectAboveCutoff = () => {
-    const above = candidates.filter((c) => c.overall_score >= cutoffScore).map((c) => c.candidate_id);
+    const above = sortedCandidates.filter((c) => c.overall_score >= cutoffScore).map((c) => c.candidate_id);
     setSelectedCandidateIds(above);
     appendAudit('Recruiter', `Selected ${above.length} candidates above cutoff (>=${cutoffScore}%)`, `${above.length} Candidates`);
   };
@@ -1832,51 +1852,98 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     setAutoFillNotification(`Loaded sample resume for ${preset.name}. Click "Screen & View Candidate Details" below to evaluate.`);
   };
 
+  const applyExtractedFieldsFromText = (
+    rawText: string,
+    onlyFillEmpty: boolean
+  ): { parsed: ParsedResumeData; filledCount: number } => {
+    const requiredSkills = brief
+      ? brief.requirements.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const parsed = parseResumeText(rawText, requiredSkills, uploadedFileName || undefined);
+    setLastParsedData(parsed);
+
+    let filledCount = 0;
+    if (parsed.candidateName && (!onlyFillEmpty || !candidateNameInput.trim())) {
+      setCandidateNameInput(parsed.candidateName);
+      filledCount++;
+    }
+    if (parsed.candidateEmail && (!onlyFillEmpty || !candidateEmailInput.trim())) {
+      setCandidateEmailInput(parsed.candidateEmail);
+      filledCount++;
+    }
+    if (parsed.candidatePhone && (!onlyFillEmpty || !candidatePhoneInput.trim())) {
+      setCandidatePhoneInput(parsed.candidatePhone);
+      filledCount++;
+    }
+    if (parsed.githubUrl && (!onlyFillEmpty || !githubUrl.trim())) {
+      setGithubUrl(parsed.githubUrl);
+      filledCount++;
+    }
+    if (parsed.linkedinUrl && (!onlyFillEmpty || !linkedinUrl.trim())) {
+      setLinkedinUrl(parsed.linkedinUrl);
+      filledCount++;
+    }
+    if (parsed.portfolioUrl && (!onlyFillEmpty || !portfolioUrl.trim())) {
+      setPortfolioUrl(parsed.portfolioUrl);
+      filledCount++;
+    }
+    if (parsed.workHighlights && (!onlyFillEmpty || !workHighlights.trim())) {
+      setWorkHighlights(parsed.workHighlights);
+      filledCount++;
+    }
+    return { parsed, filledCount };
+  };
+
+  const handleResumeTextChange = (nextText: string) => {
+    setResumeTextInput(nextText);
+    setUploadErrorMessage(null);
+    if (nextText.trim().length >= 50) {
+      const { parsed, filledCount } = applyExtractedFieldsFromText(nextText, true);
+      if (filledCount > 0 || parsed.extractedSkills.length > 0) {
+        setAutoFillNotification(
+          `Detected ${parsed.candidateName || 'candidate'} (${parsed.extractedSkills.length} skills found, ${parsed.matchedSkills.length} matching role brief).`
+        );
+      }
+    } else if (!nextText.trim()) {
+      setLastParsedData(null);
+      setAutoFillNotification(null);
+    }
+  };
+
+  const handlePasteResumeFromClipboard = async () => {
+    setUploadErrorMessage(null);
+    try {
+      if (!navigator.clipboard?.readText) {
+        setUploadErrorMessage('Clipboard read is unavailable in this browser; click inside the text box and press Ctrl+V / Cmd+V.');
+        resumeTextareaRef.current?.focus();
+        return;
+      }
+      const clipText = await navigator.clipboard.readText();
+      if (!clipText.trim()) {
+        setUploadErrorMessage('Your clipboard is empty. Copy resume text first, then paste here.');
+        resumeTextareaRef.current?.focus();
+        return;
+      }
+      handleResumeTextChange(clipText);
+    } catch {
+      setUploadErrorMessage('Clipboard access was blocked by the browser; click inside the box below and press Ctrl+V / Cmd+V.');
+      resumeTextareaRef.current?.focus();
+    }
+  };
+
   const handleAutoExtractFromResume = () => {
     if (!resumeTextInput.trim()) {
-      setAutoFillNotification('Paste or upload resume text first to extract candidate fields.');
+      setAutoFillNotification(null);
+      setUploadErrorMessage('Paste or upload resume text first to extract candidate fields.');
+      resumeTextareaRef.current?.focus();
       return;
     }
 
     setUploadErrorMessage(null);
-    const requiredSkills = brief
-      ? brief.requirements.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
-      : [];
-    const parsed = parseResumeText(resumeTextInput, requiredSkills, uploadedFileName || undefined);
-    setLastParsedData(parsed);
-
-    let filledCount = 0;
-    if (parsed.candidateName) {
-      setCandidateNameInput(parsed.candidateName);
-      filledCount++;
-    }
-    if (parsed.candidateEmail) {
-      setCandidateEmailInput(parsed.candidateEmail);
-      filledCount++;
-    }
-    if (parsed.candidatePhone) {
-      setCandidatePhoneInput(parsed.candidatePhone);
-      filledCount++;
-    }
-    if (parsed.githubUrl) {
-      setGithubUrl(parsed.githubUrl);
-      filledCount++;
-    }
-    if (parsed.linkedinUrl) {
-      setLinkedinUrl(parsed.linkedinUrl);
-      filledCount++;
-    }
-    if (parsed.portfolioUrl) {
-      setPortfolioUrl(parsed.portfolioUrl);
-      filledCount++;
-    }
-    if (parsed.workHighlights) {
-      setWorkHighlights(parsed.workHighlights);
-      filledCount++;
-    }
+    const { parsed, filledCount } = applyExtractedFieldsFromText(resumeTextInput, false);
 
     setAutoFillNotification(
-      `Extracted ${filledCount} real fields (${parsed.extractedSkills.length} skills found in resume, ${parsed.matchedSkills.length} matching role brief).`
+      `Extracted ${filledCount} fields (${parsed.extractedSkills.length} skills found in resume, ${parsed.matchedSkills.length} matching role brief).`
     );
   };
 
@@ -2394,26 +2461,27 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           {canManageCandidates && (
             <>
               {/* Direct 1-Click Upload Resume */}
-              <label
-                className="px-3.5 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              <input
+                ref={quickResumeInputRef}
+                type="file"
+                accept=".pdf,.txt,.md,.docx,.doc,.rtf"
+                onChange={handleQuickUploadResume}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={isReadingResumeFile}
+                onClick={() => quickResumeInputRef.current?.click()}
+                className="px-3.5 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
                 title="Upload a PDF, DOCX, TXT, or Markdown resume to immediately evaluate and view candidate details"
               >
                 <Upload className="w-3.5 h-3.5" />
                 <span>{isReadingResumeFile ? 'Reading Resume...' : 'Upload Resume'}</span>
-                <input
-                  type="file"
-                  accept=".pdf,.txt,.md,.docx,.doc,.rtf"
-                  onChange={handleQuickUploadResume}
-                  className="sr-only"
-                />
-              </label>
+              </button>
 
               <button
                 type="button"
-                onClick={() => {
-                  setIntakeMode('bulk');
-                  setWorkspaceSection('intake');
-                }}
+                onClick={() => openResumeIntakeSection('bulk')}
                 className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 title="Upload multiple resumes or ZIP archives and rank a candidate shortlist"
               >
@@ -2423,10 +2491,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  setIntakeMode('single');
-                  setWorkspaceSection('intake');
-                }}
+                onClick={() => openResumeIntakeSection('single')}
                 className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 text-slate-500" />
@@ -2983,7 +3048,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => setWorkspaceSection('intake')}
+                          onClick={() => openResumeIntakeSection('single')}
                           className="px-3.5 py-1.5 bg-[#6743ee] text-white text-xs font-semibold rounded-lg hover:bg-[#5637d2] cursor-pointer"
                         >
                           Upload or Paste Resume
@@ -4385,7 +4450,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             cutoffScore={cutoffScore}
             brief={brief}
             onInspectCandidate={(id) => focusSelectedCandidateDetails(id)}
-            onQuickUploadClick={() => setWorkspaceSection('intake')}
+            onQuickUploadClick={() => openResumeIntakeSection('single')}
           />
 
           {/* 4. Team Skills Gap Analysis */}
@@ -4399,7 +4464,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               setStatusFilter('all');
               setPipelineViewMode('list');
             }}
-            onOpenResumeIntake={() => setWorkspaceSection('intake')}
+            onOpenResumeIntake={() => openResumeIntakeSection('bulk')}
           />
         </div>
       )}
@@ -4408,7 +4473,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       {/* TAB 2: UPLOAD / PASTE RESUME (BULK + SINGLE)                      */}
       {/* ================================================================= */}
       {workspaceSection === 'intake' && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+        <div
+          id="resume-intake-section"
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-6 scroll-mt-4"
+        >
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-slate-200">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
@@ -4452,18 +4520,24 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
               {intakeMode === 'single' && (
                 <>
-                  <label className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+                  <input
+                    ref={singleQuickResumeInputRef}
+                    type="file"
+                    accept=".pdf,.txt,.md,.docx,.doc,.rtf"
+                    onChange={handleQuickUploadResume}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={isReadingResumeFile}
+                    onClick={() => singleQuickResumeInputRef.current?.click()}
+                    className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                  >
                     <Upload className="w-3.5 h-3.5" />
                     <span>
                       {isReadingResumeFile ? 'Extracting...' : 'Quick Upload & View Details'}
                     </span>
-                    <input
-                      type="file"
-                      accept=".pdf,.txt,.md,.docx,.doc,.rtf"
-                      onChange={handleQuickUploadResume}
-                      className="sr-only"
-                    />
-                  </label>
+                  </button>
                   {(resumeTextInput || candidateNameInput || candidateEmailInput) && (
                     <button
                       type="button"
@@ -4501,6 +4575,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 setWorkspaceSection('pipeline');
                 setPipelineViewMode('list');
               }}
+              onSwitchToPaste={() => openResumeIntakeSection('single')}
             />
           ) : (
             <div className="space-y-6">
@@ -4533,24 +4608,37 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
           {/* Resume Upload & Text Area */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-semibold text-slate-700">
                 Resume File or Text *{' '}
                 {uploadedFileName && (
                   <span className="text-[#6743ee] font-normal ml-1">({uploadedFileName})</span>
                 )}
               </label>
-              <div className="flex items-center gap-3">
-                <label className="text-xs font-medium text-[#6743ee] hover:underline cursor-pointer flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  ref={singleFormFileInputRef}
+                  type="file"
+                  accept=".pdf,.txt,.md,.docx,.doc,.rtf"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={isReadingResumeFile}
+                  onClick={() => singleFormFileInputRef.current?.click()}
+                  className="text-xs font-medium text-[#6743ee] hover:underline cursor-pointer flex items-center gap-1 disabled:opacity-60"
+                >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>Load file into form (.pdf, .docx, .txt)</span>
-                  <input
-                    type="file"
-                    accept=".pdf,.txt,.md,.docx,.doc,.rtf"
-                    onChange={handleFileUpload}
-                    className="sr-only"
-                  />
-                </label>
+                  <span>{isReadingResumeFile ? 'Reading...' : 'Load file into form (.pdf, .docx, .txt)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePasteResumeFromClipboard()}
+                  className="text-xs font-medium text-slate-700 hover:text-[#6743ee] hover:underline cursor-pointer"
+                >
+                  Paste from clipboard
+                </button>
                 <button
                   type="button"
                   onClick={handleAutoExtractFromResume}
@@ -4561,8 +4649,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               </div>
             </div>
             <textarea
+              ref={resumeTextareaRef}
               value={resumeTextInput}
-              onChange={(e) => setResumeTextInput(e.target.value)}
+              onChange={(e) => handleResumeTextChange(e.target.value)}
               rows={7}
               placeholder="Paste candidate resume text here or upload a file above..."
               className="w-full p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-[#6743ee]"
@@ -4736,24 +4825,36 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             </label>
           </div>
 
-          <div className="pt-2 flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => handleScreenResume(false)}
-              disabled={!resumeTextInput.trim() || !processingConsent}
-              className="px-5 py-2.5 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
-            >
-              Screen &amp; View Candidate Details
-            </button>
-            <button
-              type="button"
-              onClick={() => handleScreenResume(true)}
-              disabled={!resumeTextInput.trim() || !processingConsent}
-              className="px-5 py-2.5 bg-[#2d8cff] hover:bg-[#1a7ae8] text-white text-xs font-semibold rounded-lg disabled:opacity-50 flex items-center gap-1.5 cursor-pointer shadow-2xs"
-            >
-              <Calendar className="w-3.5 h-3.5" />
-              <span>Screen &amp; Schedule Zoom Interview</span>
-            </button>
+          <div className="pt-2 space-y-2">
+            {uploadErrorMessage && (
+              <p className="text-xs text-rose-700 font-medium">{uploadErrorMessage}</p>
+            )}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => handleScreenResume(false)}
+                disabled={!resumeTextInput.trim() || !processingConsent}
+                className="px-5 py-2.5 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
+              >
+                Screen &amp; View Candidate Details
+              </button>
+              <button
+                type="button"
+                onClick={() => handleScreenResume(true)}
+                disabled={!resumeTextInput.trim() || !processingConsent}
+                className="px-5 py-2.5 bg-[#2d8cff] hover:bg-[#1a7ae8] text-white text-xs font-semibold rounded-lg disabled:opacity-50 flex items-center gap-1.5 cursor-pointer shadow-2xs"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>Screen &amp; Schedule Zoom Interview</span>
+              </button>
+              {(!resumeTextInput.trim() || !processingConsent) && (
+                <span className="text-[11px] text-slate-500">
+                  {!processingConsent
+                    ? 'Confirm evaluation consent above to continue.'
+                    : 'Paste or upload resume text above to enable screening.'}
+                </span>
+              )}
+            </div>
           </div>
           </div>
           )}

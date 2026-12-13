@@ -2,7 +2,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import vm from 'node:vm';
 import { executeRealJsTsSandbox } from './codeSandboxRunner.ts';
 import {
-  detectInterviewCodingDomain,
+  detectCandidateAdaptiveDomain,
   DIFFICULTY_WEIGHT_POINTS,
 } from './codingRankingService.ts';
 import type {
@@ -1316,15 +1316,23 @@ export async function generateRuntimeCodingProblem(input: {
   targetRole: string;
   requirements?: string;
   candidateSkills?: string[];
+  candidateDetectedTitle?: string;
+  resumeSummary?: string;
+  preferredDomain?: CodingProblemDomain;
+  adaptationReason?: string;
   difficultyLevel: 1 | 2 | 3 | 4;
   previousTitles?: string[];
   elapsedRoundSec?: number;
 }): Promise<CodingChallengeProblem> {
-  const { domain, domainLabel } = detectInterviewCodingDomain(
-    input.targetRole,
-    input.requirements,
-    input.candidateSkills
-  );
+  const adaptiveProfile = detectCandidateAdaptiveDomain({
+    detectedTitle: input.candidateDetectedTitle,
+    extractedSkills: input.candidateSkills,
+    resumeText: input.resumeSummary,
+    briefTitle: input.targetRole,
+    briefRequirements: input.requirements,
+    preferredDomain: input.preferredDomain,
+  });
+  const { domain, domainLabel } = adaptiveProfile;
   const level = (Math.max(1, Math.min(4, input.difficultyLevel)) as 1 | 2 | 3 | 4);
   const difficulty = LEVEL_TO_DIFFICULTY[level];
   const fallbackTemplate = FALLBACK_PROBLEMS[domain]?.[level] || FALLBACK_PROBLEMS.algorithms[level];
@@ -1332,7 +1340,7 @@ export async function generateRuntimeCodingProblem(input: {
   const makeFallback = (): CodingChallengeProblem => ({
     ...fallbackTemplate,
     id: `prob-${domain}-L${level}-${Date.now()}`,
-    engine: 'Domain Problem Engine (Verified VM Bank)',
+    engine: `Self-Adapting Domain Engine (${adaptiveProfile.adaptationSource === 'resume_stack' ? 'Resume Stack Match' : 'Verified VM Bank'})`,
     generatedAt: new Date().toISOString(),
   });
 
@@ -1348,20 +1356,29 @@ export async function generateRuntimeCodingProblem(input: {
     const res = await ai.models.generateContent({
       model,
       contents: [
-        `Target Role: ${input.targetRole}`,
+        `Target Interview Role Focus: ${adaptiveProfile.effectiveFocusRole}`,
+        `Brief Role Reference: ${input.targetRole}`,
+        input.candidateDetectedTitle ? `Candidate Uploaded Resume Title: ${input.candidateDetectedTitle}` : '',
         `Detected Assessment Domain: ${domainLabel} (${domain})`,
+        `Adaptation Basis: ${input.adaptationReason || adaptiveProfile.adaptationReason}`,
         `Target Difficulty Tier: Level ${level} (${difficulty})`,
-        `Role Requirements: ${(input.requirements || 'Core domain proficiency').slice(0, 800)}`,
-        `Candidate Skills: ${(input.candidateSkills || []).slice(0, 10).join(', ') || 'General'}`,
+        `Candidate Extracted Tech Stack: ${(input.candidateSkills || []).slice(0, 14).join(', ') || 'General'}`,
+        input.resumeSummary ? `Candidate Resume Context Excerpt:\n${input.resumeSummary.slice(0, 900)}` : '',
+        `Role Requirements: ${(input.requirements || 'Core domain proficiency').slice(0, 600)}`,
         `Previously Solved/Attempted Titles (DO NOT REPEAT): ${previousList}`,
         `Time Elapsed So Far In Round: ${input.elapsedRoundSec || 0}s`,
-      ].join('\n'),
+      ]
+        .filter(Boolean)
+        .join('\n'),
       config: {
         systemInstruction:
-          'You are a Principal Technical Interview Problem Architect creating HackerRank/LeetCode coding problems at runtime. ' +
-          'CRITICAL DOMAIN RULE: The coding problem MUST match the Interview Role & Domain. ' +
-          'For example, if the role is Data Science, write a Data Science coding problem (e.g., correlation, quantile estimation, TF-IDF, ROC-AUC, moving anomaly detection, gradient step, feature encoding, stratified sampling) implemented in TypeScript/JavaScript so it executes directly in our isolated V8 sandbox. ' +
-          'For Backend, write rate limiters, consistent hashing, caches, DAG schedulers. For Frontend, virtual DOM/signals/debouncing. ' +
+          'You are a Principal Self-Adapting Coding Interview Architect creating HackerRank/LeetCode coding problems at runtime. ' +
+          'CRITICAL RESUME & TECH-STACK SELF-ADAPTATION RULE: The coding problem MUST match the Detected Assessment Domain (`domain`) and the candidate\'s uploaded resume tech stack. ' +
+          '- If `domain` is `ml_ai` (AI / ML / LLM resume): build a problem grounded in AI/ML workflows such as RAG token budgeting/reranking, cosine embedding retrieval, softmax/attention weighting, prompt router scoring, or quantization error analysis. ' +
+          '- If `domain` is `backend_systems` (Backend / Systems / API resume): build a problem grounded in backend engineering such as distributed rate limiting, sliding-window throttling, consistent hashing, WAL/Kafka consumer offset compaction, connection pool lease allocation, or circuit breakers. ' +
+          '- If `domain` is `data_science` (Data Science / Analytics resume): build a problem grounded in correlation, quantile estimation, TF-IDF, ROC-AUC, anomaly detection, A/B z-test, or cohort retention. ' +
+          '- If `domain` is `frontend_ui` (Frontend / React / UI resume): build a problem grounded in event coalescing, virtual list viewport math, reactive signal graphs, or URL/route state diffing. ' +
+          'Implement cleanly in TypeScript/JavaScript so it executes directly in our isolated V8 sandbox. ' +
           'DIFFICULTY RULE: Strictly calibrate complexity and constraints to the requested Difficulty Tier (Level 1 Easy -> Level 4 Expert). ' +
           'EXECUTABLE TEST CASE RULE: Provide 4 to 5 testCases (3 visible + 2 hidden with isHidden=true). Every testCase MUST have valid pure JavaScript `runnerCode` wrapped later inside `(() => { <runnerCode> })()`, calling the exact top-level function/class declared in `starterTemplates.typescript` & `starterTemplates.javascript`, using `__deepEqual(a, b)` for deep array/object equality, and ending with `return { actual: JSON.stringify(actual), passed: BooleanExpression };`. NEVER use import/require/process.',
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },

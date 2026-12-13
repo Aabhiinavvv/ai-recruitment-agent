@@ -148,7 +148,7 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
                   Seniority Calibration
                 </div>
                 <div className="text-[11px] font-semibold text-slate-800 mt-0.5">
-                  {insights.workStyleSignals.seniorityCalibration}
+                  {insights.workStyleSignals?.seniorityCalibration || 'Requires interview calibration'}
                 </div>
               </div>
               <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
@@ -156,7 +156,7 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
                   Depth vs Breadth
                 </div>
                 <div className="text-[11px] font-semibold text-slate-800 mt-0.5">
-                  {insights.workStyleSignals.technicalDepthVsBreadth}
+                  {insights.workStyleSignals?.technicalDepthVsBreadth || 'Balanced technical profile'}
                 </div>
               </div>
               <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
@@ -164,7 +164,7 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
                   Impact Orientation
                 </div>
                 <div className="text-[11px] font-semibold text-slate-800 mt-0.5">
-                  {insights.workStyleSignals.impactOrientation}
+                  {insights.workStyleSignals?.impactOrientation || 'Execution-oriented'}
                 </div>
               </div>
             </div>
@@ -198,7 +198,7 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
       {insights && (
         <div className="space-y-3">
           {/* Detected Resume & Career Patterns */}
-          {insights.careerPatterns.length > 0 && (
+          {(insights.careerPatterns || []).length > 0 && (
             <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 font-semibold text-slate-900">
@@ -206,12 +206,12 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
                   <span>Detected Resume &amp; Career Patterns</span>
                 </div>
                 <span className="text-[11px] text-slate-500">
-                  {insights.careerPatterns.length} patterns synthesized
+                  {(insights.careerPatterns || []).length} patterns synthesized
                 </span>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {insights.careerPatterns.map((pat, idx) => {
+                {(insights.careerPatterns || []).map((pat, idx) => {
                   const style = getSignalStyles(pat.signal);
                   return (
                     <div
@@ -253,14 +253,14 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
 
           {/* Key Insights + Interview Probe Questions */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {insights.keyInsights.length > 0 && (
+            {(insights.keyInsights || []).length > 0 && (
               <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2.5">
                 <div className="flex items-center gap-2 font-semibold text-slate-900">
                   <Compass className="w-4 h-4 text-emerald-600" />
                   <span>Recruiter Actionable Insights</span>
                 </div>
                 <ul className="space-y-2">
-                  {insights.keyInsights.map((item, idx) => (
+                  {(insights.keyInsights || []).map((item, idx) => (
                     <li
                       key={idx}
                       className="flex items-start gap-2 text-[11px] text-slate-700 leading-relaxed"
@@ -273,14 +273,14 @@ export const CandidateResumeInsightsPanel: React.FC<CandidateResumeInsightsPanel
               </div>
             )}
 
-            {insights.riskOrProbeAreas.length > 0 && (
+            {(insights.riskOrProbeAreas || []).length > 0 && (
               <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2.5">
                 <div className="flex items-center gap-2 font-semibold text-slate-900">
                   <AlertTriangle className="w-4 h-4 text-amber-600" />
                   <span>Suggested Validation Probes</span>
                 </div>
                 <div className="space-y-2.5">
-                  {insights.riskOrProbeAreas.map((probe, idx) => (
+                  {(insights.riskOrProbeAreas || []).map((probe, idx) => (
                     <div
                       key={idx}
                       className="p-2.5 rounded-lg bg-amber-50/50 border border-amber-200/70 space-y-1"

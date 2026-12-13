@@ -3,7 +3,6 @@ import path from 'path';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
-import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 declare global {
   var _postgresPool: Pool | undefined;
@@ -36,6 +35,7 @@ const CONNECTIVITY_MESSAGE_PATTERNS = [
   'etimedout',
   'econnreset',
   'connection terminated',
+  'terminated unexpectedly',
   'connection timeout',
   'timeout exceeded',
   'does not exist',
@@ -44,6 +44,8 @@ const CONNECTIVITY_MESSAGE_PATTERNS = [
   'could not connect',
   'socket',
   'sql unavailable',
+  'ssl/tls required',
+  'the client is offline',
 ];
 
 export function resolveSqlHost(): { host: string | undefined; socketExists: boolean; isUnixSocket: boolean } {
@@ -57,28 +59,6 @@ export function resolveSqlHost(): { host: string | undefined; socketExists: bool
     if (fs.existsSync(pgSocket)) {
       return { host: configured, socketExists: true, isUnixSocket: true };
     }
-
-    // Attempt auto-discovery under /app/cloudsql if container mounted a newer project instance
-    const parentDir = path.dirname(configured);
-    try {
-      if (fs.existsSync(parentDir)) {
-        const candidates = fs
-          .readdirSync(parentDir)
-          .map((entry) => path.join(parentDir, entry))
-          .filter((dirPath) => fs.existsSync(path.join(dirPath, '.s.PGSQL.5432')));
-
-        const projectMatch = candidates.find((dirPath) =>
-          path.basename(dirPath).includes(firebaseConfig.projectId)
-        );
-        const discovered = projectMatch || candidates[0];
-        if (discovered) {
-          return { host: discovered, socketExists: true, isUnixSocket: true };
-        }
-      }
-    } catch {
-      // Ignore directory inspection errors
-    }
-
     return { host: configured, socketExists: false, isUnixSocket: true };
   }
 
@@ -86,24 +66,20 @@ export function resolveSqlHost(): { host: string | undefined; socketExists: bool
 }
 
 export function isSqlAvailable(): boolean {
-  const resolved = resolveSqlHost();
-  if (!resolved.host) return false;
-  if (resolved.isUnixSocket && !resolved.socketExists) return false;
   if (global._sqlUnavailableUntil && Date.now() < global._sqlUnavailableUntil) {
     return false;
   }
+  const resolved = resolveSqlHost();
+  if (!resolved.host) return false;
+  if (resolved.isUnixSocket && !resolved.socketExists) return false;
+  if (!process.env.SQL_USER || !process.env.SQL_DB_NAME) return false;
   return true;
 }
 
-export function markSqlUnavailable(reason?: string, cooldownMs = 60_000): void {
+export function markSqlUnavailable(_reason?: string, cooldownMs = 60 * 60_000): void {
   const now = Date.now();
   global._sqlUnavailableUntil = now + cooldownMs;
-  if (!global._sqlLastWarningAt || now - global._sqlLastWarningAt > cooldownMs) {
-    global._sqlLastWarningAt = now;
-    console.warn(
-      `[DB] PostgreSQL unavailable (${reason || 'socket/auth unreachable'}); using Firestore + resilient server store for ${Math.round(cooldownMs / 1000)}s.`
-    );
-  }
+  global._sqlLastWarningAt = now;
 }
 
 export function clearSqlUnavailable(): void {
@@ -163,7 +139,7 @@ export const createPool = () => {
   if (!global._postgresPool) {
     const resolved = resolveSqlHost();
     global._postgresPool = new Pool({
-      host: resolved.host,
+      host: resolved.socketExists ? resolved.host : undefined,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
@@ -172,11 +148,7 @@ export const createPool = () => {
     });
 
     global._postgresPool.on('error', (err) => {
-      if (isDbConnectivityError(err)) {
-        markSqlUnavailable(err instanceof Error ? err.message : 'idle pool error');
-      } else {
-        console.error('Unexpected error on idle SQL pool client:', err);
-      }
+      markSqlUnavailable(err instanceof Error ? err.message : 'idle pool error');
     });
   }
   return global._postgresPool;

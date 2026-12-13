@@ -112,13 +112,13 @@ export async function generateGuestPortalSession(
     `Round Format: ${input.roundType}`,
     `Candidate First Name: ${input.candidateName.split(' ')[0] || 'Candidate'}`,
     input.candidateSkills?.length
-      ? `Relevant Background Areas: ${input.candidateSkills.slice(0, 10).join(', ')}`
+      ? `Candidate Uploaded Resume Tech Stack (HIGHEST PRIORITY FOR QUESTION DOMAIN): ${input.candidateSkills.slice(0, 12).join(', ')}`
       : '',
     input.missingSkills?.length
-      ? `Core Focus Areas to Probe Gently: ${input.missingSkills.slice(0, 5).join(', ')}`
+      ? `Secondary Focus Areas: ${input.missingSkills.slice(0, 5).join(', ')}`
       : '',
     input.resumeSummary
-      ? `Context Summary (DO NOT reveal internal scores or critical labels to candidate): ${input.resumeSummary.slice(0, 600)}`
+      ? `Uploaded Resume Context Summary (DO NOT reveal internal scores or critical labels to candidate): ${input.resumeSummary.slice(0, 800)}`
       : '',
   ]
     .filter(Boolean)
@@ -131,9 +131,9 @@ export async function generateGuestPortalSession(
         contents: prompt,
         config: {
           systemInstruction:
-            'You are Agent 1: Guest Interview Architect. Design a clean, locked-down 4-question online candidate interview packet for an asynchronous/live guest portal. ' +
+            'You are Agent 1: Self-Adapting Guest Interview Architect. Design a clean, locked-down 4-question online candidate interview packet for an asynchronous/live guest portal. ' +
             'Write an encouraging, professional 2-3 sentence `agentOpeningBrief` welcoming the candidate to the assessment room (NEVER leak internal ATS scores, weaknesses, or private recruiter notes). ' +
-            'Generate 4 clear, high-signal questions tailored to the target role and round format. ' +
+            'CRITICAL SELF-ADAPTATION RULE: Tailor the questions directly to the candidate\'s uploaded resume and detected tech stack (`Candidate Uploaded Resume Tech Stack` and `Uploaded Resume Context Summary`). For example, if the resume reflects Backend (Node.js, Go, Kafka, SQL, Redis), ask Backend coding & systems questions; if it reflects AI/ML (PyTorch, LLM, RAG, Transformers, Embeddings), ask AI/ML coding & modeling questions; if Data Science, ask statistical/data questions. ' +
             'For `coding` or `technical` rounds, include 1 coding question with `answerType: "code"`, clean starter code, language set to `"typescript"` or `"javascript"` (so it executes in our real sandbox VM), and 3-4 `testCases` where each testCase `runnerCode` is valid JavaScript wrapped inside `(() => { <runnerCode> })()` that invokes the starter class/function and ends with `return { actual: String(...), passed: boolean };`. ' +
             'Keep each question focused and realistic for a 3-minute candidate response.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },

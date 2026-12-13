@@ -154,6 +154,10 @@ interface AIInterviewTabProps {
   onSaveFeedback?: (candidateId: string, feedback: InterviewRoundFeedback) => void;
   onSaveCodingArenaResult?: (candidateId: string, summary: CodingArenaSummary) => void;
   onSaveSystemDesignResult?: (candidateId: string, summary: SystemDesignWhiteboardSummary) => void;
+  onUpdateCandidateResume?: (
+    candidateId: string,
+    payload: { resumeText: string; fileName?: string }
+  ) => void;
   onAppendAudit?: (actor: string, action: string, subject: string) => void;
   resumeReadinessScore?: number;
   scheduledInterviews?: ScheduledInterview[];
@@ -213,6 +217,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   onSaveFeedback,
   onSaveCodingArenaResult,
   onSaveSystemDesignResult,
+  onUpdateCandidateResume,
   onAppendAudit,
   resumeReadinessScore = 85,
   scheduledInterviews = [],
@@ -4065,6 +4070,7 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             brief={brief}
             companyId={companyId}
             customProblemsCount={companyProblemBank.filter((p) => p.isActive).length}
+            onUpdateCandidateResume={onUpdateCandidateResume}
             onAttemptEvaluated={handleCodingAttemptMergedToAgent}
             onCompleteCodingArena={handleCodingArenaCompleted}
             onSpeakPrompt={(txt) => speakInterviewerPrompt(txt)}

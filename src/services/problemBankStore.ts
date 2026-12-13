@@ -426,6 +426,7 @@ export function findMatchingCustomProblemForArena(params: {
   targetRole: string;
   difficultyLevel: 1 | 2 | 3 | 4;
   previousTitles?: string[];
+  preferredDomain?: CodingProblemDomain | null;
 }): CodingChallengeProblem | null {
   const safeCo = (params.companyId || '').trim();
   if (!safeCo) return null;
@@ -443,10 +444,21 @@ export function findMatchingCustomProblemForArena(params: {
     .map((p) => {
       const pJobLower = p.jobTitle.trim().toLowerCase();
       let score = 0;
+
+      // If candidate resume/stack domain is known, never serve a conflicting domain problem
+      if (params.preferredDomain && p.domain !== params.preferredDomain) {
+        return { p, score: -1 };
+      }
+
       if (pJobLower === roleLower) score += 100;
       else if (roleLower.includes(pJobLower) || pJobLower.includes(roleLower)) score += 60;
       else if (pJobLower === 'all roles' || pJobLower === '*') score += 30;
+      else if (params.preferredDomain && p.domain === params.preferredDomain) score += 45;
       else return { p, score: -1 }; // belongs strictly to another job brief
+
+      if (params.preferredDomain && p.domain === params.preferredDomain) {
+        score += 50;
+      }
 
       const levelDiff = Math.abs(p.difficultyLevel - params.difficultyLevel);
       if (levelDiff === 0) score += 40;

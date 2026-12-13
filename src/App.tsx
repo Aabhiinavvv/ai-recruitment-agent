@@ -36,6 +36,7 @@ import {
 } from './types/company';
 import { ROLE_REQUIREMENTS, SAMPLE_CANDIDATES } from './data/roles';
 import { recruitmentAgent } from './services/recruitmentAgent';
+import { parseResumeText } from './services/resumeParser';
 import { generateInterviewEmailConfirmation, getFormatDisplayLabel } from './services/interviewSchedulerService';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { CompanyProvider, useCompany } from './contexts/CompanyContext';
@@ -1652,6 +1653,78 @@ function AppContent() {
     );
   };
 
+  const handleUpdateCandidateResume = (
+    candidateId: string,
+    payload: { resumeText: string; fileName?: string }
+  ) => {
+    const cleanText = payload.resumeText.trim();
+    if (!cleanText) return;
+    const requiredSkills = (brief?.requirements || '')
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        const reScreened = recruitmentAgent.screenResume(
+          c.name,
+          c.email,
+          cleanText,
+          c.detected_title || c.role,
+          requiredSkills,
+          c.digital_profile_sources || [],
+          c.memory_consent ?? true,
+          c.phone,
+          brief,
+          payload.fileName
+        );
+        const nextRole = reScreened.detected_title || c.role;
+        const updatedCand: Candidate = {
+          ...c,
+          name: c.name,
+          email: reScreened.email || c.email,
+          phone: reScreened.phone || c.phone,
+          role: nextRole,
+          detected_title: reScreened.detected_title || nextRole,
+          resume_text: cleanText,
+          resume_profile: reScreened.resume_profile,
+          extracted_skills: reScreened.extracted_skills,
+          skill_scores: reScreened.skill_scores,
+          strengths: reScreened.strengths,
+          missing_skills: reScreened.missing_skills,
+          work_highlights: reScreened.work_highlights,
+          education_summary: reScreened.education_summary,
+          experience_years: reScreened.experience_years,
+          summary_excerpt: reScreened.summary_excerpt,
+          location: reScreened.location || c.location,
+          source_file_name: payload.fileName || reScreened.source_file_name || c.source_file_name,
+          ats_score: reScreened.ats_score,
+          ats_analysis: reScreened.ats_analysis,
+          persona: reScreened.persona || c.persona,
+          overall_score: reScreened.overall_score,
+          dimension_scores: reScreened.dimension_scores,
+          dimension_evidence: reScreened.dimension_evidence,
+          detailed_weaknesses: reScreened.detailed_weaknesses,
+          digital_profile_sources: reScreened.digital_profile_sources,
+        };
+        updatedCand.ai_insights = buildLocalResumeInsights(updatedCand, brief);
+        return updatedCand;
+      })
+    );
+
+    const parsedPreview = parseResumeText(cleanText, requiredSkills, payload.fileName);
+    const stackPreview =
+      parsedPreview.extractedSkills.slice(0, 5).join(', ') ||
+      parsedPreview.detectedTitle ||
+      'Updated stack';
+    appendAudit(
+      'Self-Adapting Coding Agent',
+      `Updated candidate resume & re-adapted tech stack (${parsedPreview.detectedTitle || stackPreview})`,
+      candidateId
+    );
+  };
+
   const handleSaveCodingArenaResult = (
     candidateId: string,
     arenaSummary: CodingArenaSummary
@@ -2663,6 +2736,7 @@ function AppContent() {
               onSaveFeedback={handleSaveInterviewFeedback}
               onSaveCodingArenaResult={handleSaveCodingArenaResult}
               onSaveSystemDesignResult={handleSaveSystemDesignResult}
+              onUpdateCandidateResume={handleUpdateCandidateResume}
               onAppendAudit={appendAudit}
               resumeReadinessScore={selectedCandidate?.overall_score || 85}
               scheduledInterviews={scheduledInterviews}

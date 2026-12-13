@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { desc, eq, asc } from 'drizzle-orm';
 import { db, isDbConnectivityError, isSqlAvailable, markSqlUnavailable } from './index.ts';
 import {
@@ -24,9 +26,45 @@ export interface WorkspacePayload {
   events: AuditEvent[];
 }
 
+const FALLBACK_WORKSPACES_FILE = path.resolve(process.cwd(), 'data', 'fallback-workspaces.json');
 const fallbackWorkspacesByUserId = new Map<number, WorkspacePayload>();
+let fallbackWorkspacesLoaded = false;
+
+function hydrateFallbackWorkspacesFromDisk(): void {
+  if (fallbackWorkspacesLoaded) return;
+  fallbackWorkspacesLoaded = true;
+  try {
+    if (!fs.existsSync(FALLBACK_WORKSPACES_FILE)) return;
+    const raw = fs.readFileSync(FALLBACK_WORKSPACES_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, WorkspacePayload>;
+    if (parsed && typeof parsed === 'object') {
+      for (const [key, ws] of Object.entries(parsed)) {
+        const uid = Number(key);
+        if (Number.isFinite(uid) && ws && typeof ws === 'object') {
+          fallbackWorkspacesByUserId.set(uid, ws);
+        }
+      }
+    }
+  } catch {
+    // Non-blocking fallback hydrate
+  }
+}
+
+function persistFallbackWorkspacesToDisk(): void {
+  try {
+    fs.mkdirSync(path.dirname(FALLBACK_WORKSPACES_FILE), { recursive: true });
+    const obj: Record<string, WorkspacePayload> = {};
+    for (const [uid, ws] of fallbackWorkspacesByUserId.entries()) {
+      obj[String(uid)] = ws;
+    }
+    fs.writeFileSync(FALLBACK_WORKSPACES_FILE, JSON.stringify(obj, null, 2), 'utf8');
+  } catch {
+    // Non-blocking fallback write
+  }
+}
 
 function getOrCreateFallbackWorkspace(userId: number): WorkspacePayload {
+  hydrateFallbackWorkspacesFromDisk();
   let existing = fallbackWorkspacesByUserId.get(userId);
   if (!existing) {
     existing = {
@@ -64,6 +102,7 @@ function upsertFallbackCandidates(userId: number, items: Candidate[]): void {
   }
   ws.candidates = Array.from(byId.values());
   ws.initialized = true;
+  persistFallbackWorkspacesToDisk();
 }
 
 function upsertFallbackInterview(userId: number, interview: ScheduledInterview): void {
@@ -75,6 +114,7 @@ function upsertFallbackInterview(userId: number, interview: ScheduledInterview):
     ws.scheduledInterviews.unshift(interview);
   }
   ws.initialized = true;
+  persistFallbackWorkspacesToDisk();
 }
 
 function upsertFallbackDrafts(userId: number, drafts: OutreachDraft[]): void {
@@ -88,6 +128,7 @@ function upsertFallbackDrafts(userId: number, drafts: OutreachDraft[]): void {
   }
   ws.outreachQueue = Array.from(byId.values());
   ws.initialized = true;
+  persistFallbackWorkspacesToDisk();
 }
 
 export async function loadWorkspaceRecords(userId: number): Promise<WorkspacePayload> {
@@ -181,6 +222,7 @@ export async function upsertHiringBrief(
   const fallbackWs = getOrCreateFallbackWorkspace(userId);
   fallbackWs.brief = { ...brief };
   fallbackWs.initialized = true;
+  persistFallbackWorkspacesToDisk();
 
   if (!isSqlAvailable()) return;
 
@@ -412,6 +454,7 @@ export async function insertAuditEvent(
   const ws = getOrCreateFallbackWorkspace(userId);
   ws.events.push({ ...evt });
   ws.initialized = true;
+  persistFallbackWorkspacesToDisk();
 
   if (!isSqlAvailable()) return;
 
@@ -462,6 +505,7 @@ export async function seedWorkspaceRecords(
     if (data.events.length > 0) ws.events.push(...data.events);
     ws.initialized = true;
   }
+  persistFallbackWorkspacesToDisk();
 
   if (!isSqlAvailable()) return;
 

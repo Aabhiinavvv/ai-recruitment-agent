@@ -28,6 +28,10 @@ export async function fetchRuntimeCodingProblemApi(params: {
   targetRole: string;
   requirements?: string;
   candidateSkills?: string[];
+  candidateDetectedTitle?: string;
+  resumeSummary?: string;
+  preferredDomain?: CodingProblemDomain;
+  adaptationReason?: string;
   difficultyLevel: 1 | 2 | 3 | 4;
   previousTitles?: string[];
   elapsedRoundSec?: number;

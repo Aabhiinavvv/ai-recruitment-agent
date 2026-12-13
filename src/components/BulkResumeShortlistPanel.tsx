@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -53,6 +53,7 @@ interface BulkResumeShortlistPanelProps {
   onAdvanceShortlisted: (candidateIds: string[]) => void;
   onComparePair?: (idA: string, idB: string) => void;
   onOpenFullPipeline?: () => void;
+  onSwitchToPaste?: () => void;
 }
 
 function getCompositeScore(cand: Candidate, brief: HiringBrief | null): number {
@@ -93,7 +94,9 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
   onAdvanceShortlisted,
   onComparePair,
   onOpenFullPipeline,
+  onSwitchToPaste,
 }) => {
+  const bulkFileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [progressCurrent, setProgressCurrent] = useState<number>(0);
@@ -184,7 +187,13 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
   );
 
   const processBatchFiles = async (inputFiles: FileList | File[]) => {
-    if (!processingConsent || isProcessing) return;
+    if (isProcessing) return;
+    if (!processingConsent) {
+      setTruncationNotice(
+        'Please confirm the applicant consent checkbox below before screening resumes.'
+      );
+      return;
+    }
 
     if (remainingAllowedCount <= 0) {
       setTruncationNotice(
@@ -309,6 +318,16 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
           )} shortlist.`
         );
       }
+    } catch (err: unknown) {
+      setSkippedFiles([
+        {
+          fileName: 'Batch Upload',
+          reason:
+            err instanceof Error
+              ? err.message
+              : 'Could not read the selected resume files. Try PDF, DOCX, TXT, or paste text directly.',
+        },
+      ]);
     } finally {
       setIsProcessing(false);
       setCurrentFileName('');
@@ -529,8 +548,25 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
                   </div>
                 </div>
               ) : (
-                <div className="pt-1">
-                  <label
+                <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                  <input
+                    ref={bulkFileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.txt,.md,.docx,.doc,.rtf,.zip"
+                    onChange={(e) => {
+                      const selectedFiles = e.target.files ? Array.from(e.target.files) : [];
+                      e.target.value = '';
+                      if (selectedFiles.length > 0) {
+                        void processBatchFiles(selectedFiles);
+                      }
+                    }}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={!processingConsent}
+                    onClick={() => bulkFileInputRef.current?.click()}
                     className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                       processingConsent
                         ? 'bg-[#6743ee] hover:bg-[#5637d2] text-white cursor-pointer'
@@ -539,21 +575,17 @@ export const BulkResumeShortlistPanel: React.FC<BulkResumeShortlistPanelProps> =
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>Select Multiple Resumes</span>
-                    <input
-                      type="file"
-                      multiple
-                      disabled={!processingConsent}
-                      accept=".pdf,.txt,.md,.docx,.doc,.rtf,.zip"
-                      onChange={(e) => {
-                        const files = e.target.files;
-                        if (files && files.length > 0) {
-                          void processBatchFiles(files);
-                        }
-                        e.target.value = '';
-                      }}
-                      className="sr-only"
-                    />
-                  </label>
+                  </button>
+                  {onSwitchToPaste && (
+                    <button
+                      type="button"
+                      onClick={onSwitchToPaste}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Or Paste Resume Text</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

@@ -16,6 +16,36 @@ export interface ResumeInsightsRequest {
   overallScore?: number;
 }
 
+function normalizeResumeInsights(
+  raw: unknown,
+  candidateName: string,
+  targetRole: string
+): ResumeAIInsights | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<ResumeAIInsights>;
+  return {
+    tldrHeadline:
+      typeof obj.tldrHeadline === 'string' && obj.tldrHeadline.trim()
+        ? obj.tldrHeadline
+        : `${candidateName} — ${targetRole}`,
+    briefSummary: typeof obj.briefSummary === 'string' ? obj.briefSummary : '',
+    careerPatterns: Array.isArray(obj.careerPatterns) ? obj.careerPatterns : [],
+    keyInsights: Array.isArray(obj.keyInsights) ? obj.keyInsights : [],
+    riskOrProbeAreas: Array.isArray(obj.riskOrProbeAreas) ? obj.riskOrProbeAreas : [],
+    workStyleSignals: {
+      seniorityCalibration:
+        obj.workStyleSignals?.seniorityCalibration || 'Requires interview calibration',
+      technicalDepthVsBreadth:
+        obj.workStyleSignals?.technicalDepthVsBreadth || 'Balanced technical profile',
+      impactOrientation:
+        obj.workStyleSignals?.impactOrientation || 'Execution-oriented',
+    },
+    engine: typeof obj.engine === 'string' ? obj.engine : 'gemini-4-hydrogen',
+    generatedAt:
+      typeof obj.generatedAt === 'string' ? obj.generatedAt : new Date().toISOString(),
+  };
+}
+
 export async function generateResumeAIInsights(
   payload: ResumeInsightsRequest,
   idToken?: string | null
@@ -27,7 +57,11 @@ export async function generateResumeAIInsights(
     requiredSkills: payload.requiredSkills,
     resumeText: payload.resumeText.slice(0, 4000),
   });
-  const cached = getCachedAgentOutput<ResumeAIInsights>(cacheKey);
+  const cached = normalizeResumeInsights(
+    getCachedAgentOutput<ResumeAIInsights>(cacheKey),
+    payload.candidateName,
+    payload.targetRole
+  );
   if (cached) {
     return cached;
   }
@@ -49,7 +83,14 @@ export async function generateResumeAIInsights(
   if (!response.ok) {
     throw new Error(data?.error || `AI analysis failed (${response.status})`);
   }
-  const insights = data.insights as ResumeAIInsights;
+  const insights = normalizeResumeInsights(
+    data?.insights,
+    payload.candidateName,
+    payload.targetRole
+  );
+  if (!insights) {
+    throw new Error('AI analysis returned an empty resume insights payload.');
+  }
   setCachedAgentOutput(cacheKey, insights);
   return insights;
 }

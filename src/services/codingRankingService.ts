@@ -27,60 +27,327 @@ export function difficultyRankValue(diff?: CodingDifficulty | 'None' | null): nu
   return DIFFICULTY_LEVEL_MAP[diff] || 0;
 }
 
+export const DOMAIN_DISPLAY_LABELS: Record<CodingProblemDomain, string> = {
+  ml_ai: 'Machine Learning & AI Engineering',
+  data_science: 'Data Science & Statistical Modeling',
+  backend_systems: 'Backend & Distributed Systems',
+  frontend_ui: 'Frontend & Interactive Systems',
+  algorithms: 'Software Engineering & Algorithms',
+};
+
+export const DOMAIN_DEFAULT_ROLE_TITLES: Record<CodingProblemDomain, string> = {
+  ml_ai: 'AI / Machine Learning Engineer',
+  data_science: 'Data Scientist',
+  backend_systems: 'Backend & Distributed Systems Engineer',
+  frontend_ui: 'Frontend Engineer',
+  algorithms: 'Software Engineer',
+};
+
+interface DomainPatternSpec {
+  term: string;
+  regex: RegExp;
+  weight?: number;
+}
+
+const DOMAIN_LEXICONS: Record<CodingProblemDomain, DomainPatternSpec[]> = {
+  ml_ai: [
+    { term: 'Machine Learning', regex: /\b(machine\s+learning|ml\s+engineer\w*)\b/i, weight: 2.2 },
+    { term: 'AI Engineering', regex: /\b(ai\s+engineer\w*|artificial\s+intelligence|generative\s+ai|genai)\b/i, weight: 2.2 },
+    { term: 'Deep Learning', regex: /\b(deep\s+learning|neural\s+network\w*)\b/i, weight: 1.8 },
+    { term: 'LLM', regex: /\b(llms?|large\s+language\s+models?|foundation\s+models?)\b/i, weight: 2.2 },
+    { term: 'RAG', regex: /\b(rag|retrieval[- ]augmented|vector\s+(?:db|database|search|store))\b/i, weight: 2.2 },
+    { term: 'PyTorch', regex: /\bpytorch\b/i, weight: 2.0 },
+    { term: 'TensorFlow', regex: /\btensorflow|keras\b/i, weight: 1.8 },
+    { term: 'Transformers', regex: /\b(transformers?|hugging\s*face|huggingface|bert|gpt)\b/i, weight: 1.8 },
+    { term: 'LangChain', regex: /\b(langchain|llamaindex|langgraph|agentic\s+workflows?)\b/i, weight: 1.8 },
+    { term: 'Embeddings', regex: /\b(embeddings?|pinecone|qdrant|weaviate|chroma|faiss|fine[- ]?tuning|lora|rlhf|vllm)\b/i, weight: 1.8 },
+    { term: 'NLP', regex: /\b(nlp|natural\s+language|tokeniz\w*)\b/i, weight: 1.6 },
+    { term: 'Computer Vision', regex: /\b(computer\s+vision|opencv|yolo|diffusion)\b/i, weight: 1.6 },
+    { term: 'MLOps', regex: /\bmlops\b/i, weight: 1.5 },
+  ],
+  data_science: [
+    { term: 'Data Science', regex: /\b(data\s+scien\w*|decision\s+scien\w*)\b/i, weight: 2.4 },
+    { term: 'Data Analytics', regex: /\b(data\s+analyst\w*|bi\s+analyst|analytics\s+engineer\w*)\b/i, weight: 2.0 },
+    { term: 'Statistical Modeling', regex: /\b(statistical\s+(?:analysis|modeling)|statistics|econometric\w*|quantitative)\b/i, weight: 2.0 },
+    { term: 'Pandas / NumPy', regex: /\b(pandas|numpy|scipy|statsmodels)\b/i, weight: 2.0 },
+    { term: 'Scikit-Learn / XGBoost', regex: /\b(scikit[- ]?learn|sklearn|xgboost|lightgbm|catboost)\b/i, weight: 1.8 },
+    { term: 'A/B Testing', regex: /\b(a\/b\s+test\w*|ab\s+test\w*|hypothesis\s+test\w*|experimentation)\b/i, weight: 2.0 },
+    { term: 'Regression / Forecasting', regex: /\b(linear\s+regression|logistic\s+regression|time\s+series|forecasting|roc[- ]?auc|churn\s+model\w*)\b/i, weight: 1.8 },
+    { term: 'BI & Warehousing', regex: /\b(tableau|power\s+bi|looker|snowflake|bigquery|exploratory\s+data)\b/i, weight: 1.5 },
+  ],
+  backend_systems: [
+    { term: 'Backend Engineering', regex: /\b(back[- ]?end(?:\s+engineer\w*|\s+developer)?|server[- ]?side)\b/i, weight: 2.4 },
+    { term: 'Distributed Systems', regex: /\b(distributed\s+systems?|systems\s+engineer\w*|platform\s+engineer\w*|infrastructure\s+engineer\w*)\b/i, weight: 2.2 },
+    { term: 'Microservices', regex: /\b(microservices?|service\s+mesh|event[- ]driven)\b/i, weight: 2.0 },
+    { term: 'Node.js / Express', regex: /\b(node\.?js|express\.?js|nestjs|fastify)\b/i, weight: 1.8 },
+    { term: 'Python API (FastAPI/Django)', regex: /\b(fastapi|django|flask|celery)\b/i, weight: 1.8 },
+    { term: 'Go / Rust / Java / Spring', regex: /\b(golang|\bgo\b|spring\s+boot|rust|jvm|kotlin\s+backend)\b/i, weight: 1.8 },
+    { term: 'PostgreSQL / SQL DB', regex: /\b(postgres(?:ql)?|mysql|cockroachdb|relational\s+database|indexing|connection\s+pool\w*)\b/i, weight: 1.7 },
+    { term: 'Redis / Caching', regex: /\b(redis|memcached|rate\s+limit\w*|consistent\s+hash\w*)\b/i, weight: 1.8 },
+    { term: 'Kafka / Queues', regex: /\b(kafka|rabbitmq|pulsar|sqs|message\s+queue\w*)\b/i, weight: 1.8 },
+    { term: 'REST / gRPC / GraphQL', regex: /\b(grpc|rest\s+api\w*|restful|graphql|api\s+gateway)\b/i, weight: 1.6 },
+    { term: 'Kubernetes / Docker / SRE', regex: /\b(kubernetes|k8s|docker|terraform|devops|sre|site\s+reliability)\b/i, weight: 1.6 },
+  ],
+  frontend_ui: [
+    { term: 'Frontend Engineering', regex: /\b(front[- ]?end(?:\s+engineer\w*|\s+developer)?|ui\s+engineer\w*|web\s+engineer\w*)\b/i, weight: 2.4 },
+    { term: 'React / Next.js', regex: /\b(react(?:\.js)?|next\.?js)\b/i, weight: 2.0 },
+    { term: 'Vue / Angular / Svelte', regex: /\b(vue(?:\.js)?|angular|svelte|nuxt)\b/i, weight: 1.9 },
+    { term: 'CSS / Tailwind / DOM', regex: /\b(tailwind(?:\s+css)?|css3?|sass|scss|dom\s+manipulation|virtual\s+dom|html5?)\b/i, weight: 1.7 },
+    { term: 'State & Browser Perf', regex: /\b(redux|zustand|web\s+vitals|accessibility|a11y|responsive\s+ui|design\s+systems?)\b/i, weight: 1.6 },
+  ],
+  algorithms: [
+    { term: 'Algorithms & Data Structures', regex: /\b(algorithms?|data\s+structures?|dynamic\s+programming|graph\s+traversal|competitive\s+programming)\b/i, weight: 1.6 },
+    { term: 'Software Engineering', regex: /\b(software\s+development\s+engineer|sde|full[- ]?stack\s+engineer\w*)\b/i, weight: 1.2 },
+  ],
+};
+
+export interface AdaptiveCodingDomainProfile {
+  domain: CodingProblemDomain;
+  domainLabel: string;
+  adaptationSource: 'resume_stack' | 'job_brief' | 'hybrid' | 'manual_override';
+  matchedStackTags: string[];
+  effectiveFocusRole: string;
+  adaptationReason: string;
+  domainScores: Record<CodingProblemDomain, number>;
+}
+
+const DOMAIN_ORDER: CodingProblemDomain[] = [
+  'ml_ai',
+  'data_science',
+  'backend_systems',
+  'frontend_ui',
+  'algorithms',
+];
+
+function accumulateTextDomainScores(
+  text: string | null | undefined,
+  baseWeight: number,
+  scores: Record<CodingProblemDomain, number>,
+  matchedTags: Record<CodingProblemDomain, Set<string>>,
+  seenTermsPerDomain: Record<CodingProblemDomain, Set<string>>
+): void {
+  const clean = (text || '').trim();
+  if (!clean) return;
+  for (const domain of DOMAIN_ORDER) {
+    for (const spec of DOMAIN_LEXICONS[domain]) {
+      if (spec.regex.test(clean)) {
+        if (!seenTermsPerDomain[domain].has(spec.term)) {
+          seenTermsPerDomain[domain].add(spec.term);
+          scores[domain] += baseWeight * (spec.weight ?? 1);
+        }
+        matchedTags[domain].add(spec.term);
+      }
+    }
+  }
+}
+
+export function detectCandidateAdaptiveDomain(input: {
+  detectedTitle?: string | null;
+  role?: string | null;
+  extractedSkills?: string[] | null;
+  skillScores?: Record<string, number> | null;
+  resumeText?: string | null;
+  workHighlights?: string[] | string | null;
+  briefTitle?: string | null;
+  briefRequirements?: string | null;
+  preferredDomain?: CodingProblemDomain | null;
+}): AdaptiveCodingDomainProfile {
+  const candScores: Record<CodingProblemDomain, number> = {
+    ml_ai: 0,
+    data_science: 0,
+    backend_systems: 0,
+    frontend_ui: 0,
+    algorithms: 0,
+  };
+  const briefScores: Record<CodingProblemDomain, number> = {
+    ml_ai: 0,
+    data_science: 0,
+    backend_systems: 0,
+    frontend_ui: 0,
+    algorithms: 0,
+  };
+  const candTags: Record<CodingProblemDomain, Set<string>> = {
+    ml_ai: new Set(),
+    data_science: new Set(),
+    backend_systems: new Set(),
+    frontend_ui: new Set(),
+    algorithms: new Set(),
+  };
+  const seenCand: Record<CodingProblemDomain, Set<string>> = {
+    ml_ai: new Set(),
+    data_science: new Set(),
+    backend_systems: new Set(),
+    frontend_ui: new Set(),
+    algorithms: new Set(),
+  };
+  const briefTags: Record<CodingProblemDomain, Set<string>> = {
+    ml_ai: new Set(),
+    data_science: new Set(),
+    backend_systems: new Set(),
+    frontend_ui: new Set(),
+    algorithms: new Set(),
+  };
+  const seenBrief: Record<CodingProblemDomain, Set<string>> = {
+    ml_ai: new Set(),
+    data_science: new Set(),
+    backend_systems: new Set(),
+    frontend_ui: new Set(),
+    algorithms: new Set(),
+  };
+
+  // 1. Candidate's own resume title carries highest signal
+  accumulateTextDomainScores(input.detectedTitle, 14, candScores, candTags, seenCand);
+  if (
+    input.role &&
+    (!input.briefTitle || input.role.trim().toLowerCase() !== input.briefTitle.trim().toLowerCase())
+  ) {
+    accumulateTextDomainScores(input.role, 8, candScores, candTags, seenCand);
+  }
+
+  // 2. Candidate's extracted skills & scored verified skills (score >= 6)
+  const mergedSkills = Array.from(
+    new Set([
+      ...(input.extractedSkills || []),
+      ...Object.entries(input.skillScores || {})
+        .filter(([, score]) => typeof score === 'number' && score >= 6)
+        .map(([skill]) => skill),
+    ])
+  );
+  for (const skill of mergedSkills) {
+    for (const domain of DOMAIN_ORDER) {
+      for (const spec of DOMAIN_LEXICONS[domain]) {
+        if (spec.regex.test(skill)) {
+          candScores[domain] += 6 * (spec.weight ?? 1);
+          candTags[domain].add(skill);
+          break;
+        }
+      }
+    }
+  }
+
+  // 3. Candidate's raw uploaded resume text & work highlights
+  const highlightsText = Array.isArray(input.workHighlights)
+    ? input.workHighlights.join(' ')
+    : input.workHighlights || '';
+  accumulateTextDomainScores(input.resumeText, 4, candScores, candTags, seenCand);
+  accumulateTextDomainScores(highlightsText, 3, candScores, candTags, seenCand);
+
+  // 4. Job Brief signals (strong only when candidate has no uploaded resume stack)
+  accumulateTextDomainScores(input.briefTitle, 10, briefScores, briefTags, seenBrief);
+  accumulateTextDomainScores(input.briefRequirements, 4, briefScores, briefTags, seenBrief);
+
+  const candidateTotal = DOMAIN_ORDER.reduce((acc, d) => acc + candScores[d], 0);
+  const combinedScores: Record<CodingProblemDomain, number> = {
+    ml_ai: 0,
+    data_science: 0,
+    backend_systems: 0,
+    frontend_ui: 0,
+    algorithms: 0,
+  };
+
+  for (const d of DOMAIN_ORDER) {
+    combinedScores[d] =
+      candidateTotal > 0
+        ? Math.round((candScores[d] + Math.min(3, briefScores[d] * 0.25)) * 10) / 10
+        : Math.round(briefScores[d] * 10) / 10;
+  }
+
+  if (input.preferredDomain && DOMAIN_DISPLAY_LABELS[input.preferredDomain]) {
+    const manualTags = Array.from(
+      new Set([
+        ...Array.from(candTags[input.preferredDomain]),
+        ...Array.from(briefTags[input.preferredDomain]),
+      ])
+    ).slice(0, 8);
+    const focusRole =
+      (input.detectedTitle && input.detectedTitle.trim()) ||
+      DOMAIN_DEFAULT_ROLE_TITLES[input.preferredDomain];
+    return {
+      domain: input.preferredDomain,
+      domainLabel: DOMAIN_DISPLAY_LABELS[input.preferredDomain],
+      adaptationSource: 'manual_override',
+      matchedStackTags: manualTags,
+      effectiveFocusRole: focusRole,
+      adaptationReason: `Manually switched tech stack focus to ${DOMAIN_DISPLAY_LABELS[input.preferredDomain]}.`,
+      domainScores: combinedScores,
+    };
+  }
+
+  // Pick winning domain (prefer specialized technical domains over generic 'algorithms' on tie)
+  const rankedDomains = [...DOMAIN_ORDER].sort((a, b) => {
+    const diff = combinedScores[b] - combinedScores[a];
+    if (Math.abs(diff) > 0.01) return diff;
+    if (a === 'algorithms' && b !== 'algorithms') return 1;
+    if (b === 'algorithms' && a !== 'algorithms') return -1;
+    return DOMAIN_ORDER.indexOf(a) - DOMAIN_ORDER.indexOf(b);
+  });
+
+  const winningDomain =
+    combinedScores[rankedDomains[0]] > 0 ? rankedDomains[0] : 'algorithms';
+
+  // Determine adaptation source cleanly
+  const candRanked = [...DOMAIN_ORDER].sort((a, b) => candScores[b] - candScores[a]);
+  const topCandDomain = candScores[candRanked[0]] > 0 ? candRanked[0] : null;
+  const adaptationSource: AdaptiveCodingDomainProfile['adaptationSource'] =
+    candidateTotal === 0
+      ? 'job_brief'
+      : topCandDomain === winningDomain && candScores[winningDomain] >= 6
+        ? 'resume_stack'
+        : 'hybrid';
+
+  const matchedStackTags = Array.from(
+    new Set([
+      ...Array.from(candTags[winningDomain]),
+      ...(adaptationSource === 'job_brief' ? Array.from(briefTags[winningDomain]) : []),
+    ])
+  ).slice(0, 8);
+
+  const effectiveFocusRole =
+    adaptationSource === 'job_brief'
+      ? input.briefTitle?.trim() || DOMAIN_DEFAULT_ROLE_TITLES[winningDomain]
+      : input.detectedTitle?.trim() ||
+        DOMAIN_DEFAULT_ROLE_TITLES[winningDomain];
+
+  const tagsPreview =
+    matchedStackTags.length > 0 ? matchedStackTags.slice(0, 5).join(', ') : DOMAIN_DISPLAY_LABELS[winningDomain];
+  const adaptationReason =
+    adaptationSource === 'resume_stack'
+      ? `Self-adapted from uploaded resume & detected tech stack (${tagsPreview}).`
+      : adaptationSource === 'hybrid'
+        ? `Aligned candidate resume signals with brief focus (${tagsPreview}).`
+        : `Adapted from target job brief (${input.briefTitle || tagsPreview}).`;
+
+  return {
+    domain: winningDomain,
+    domainLabel: DOMAIN_DISPLAY_LABELS[winningDomain],
+    adaptationSource,
+    matchedStackTags,
+    effectiveFocusRole,
+    adaptationReason,
+    domainScores: combinedScores,
+  };
+}
+
 export function detectInterviewCodingDomain(
   roleTitle?: string | null,
   requirements?: string | null,
-  skills?: string[] | null
+  skills?: string[] | null,
+  resumeText?: string | null,
+  detectedTitle?: string | null,
+  workHighlights?: string[] | string | null
 ): { domain: CodingProblemDomain; domainLabel: string } {
-  const haystack = `${roleTitle || ''} ${requirements || ''} ${(skills || []).join(' ')}`.toLowerCase();
-
-  if (
-    /\b(data\s+scien\w*|data\s+analyst\w*|statistic\w*|analytic\w*|bi\s+analyst|quantitative|pandas|numpy|regression|a\/b\s+test\w*|hypothesis|econometric\w*|decision\s+scien\w*)\b/.test(
-      haystack
-    )
-  ) {
-    return {
-      domain: 'data_science',
-      domainLabel: 'Data Science & Statistical Modeling',
-    };
-  }
-
-  if (
-    /\b(machine\s+learning|ml\s+engineer\w*|deep\s+learning|llm\w*|nlp|ai\s+engineer\w*|pytorch|tensorflow|transformer\w*|computer\s+vision|mlops)\b/.test(
-      haystack
-    )
-  ) {
-    return {
-      domain: 'ml_ai',
-      domainLabel: 'Machine Learning & AI Engineering',
-    };
-  }
-
-  if (
-    /\b(frontend|front-end|react|vue|angular|ui\s+engineer\w*|web\s+engineer\w*|typescript\s+ui|css|dom|next\.js)\b/.test(
-      haystack
-    )
-  ) {
-    return {
-      domain: 'frontend_ui',
-      domainLabel: 'Frontend & Interactive Systems',
-    };
-  }
-
-  if (
-    /\b(backend|back-end|distributed|systems\s+engineer\w*|infrastructure|platform|devops|sre|microservices|api\s+engineer\w*|database|kubernetes|cloud\s+engineer\w*)\b/.test(
-      haystack
-    )
-  ) {
-    return {
-      domain: 'backend_systems',
-      domainLabel: 'Backend & Distributed Systems',
-    };
-  }
-
+  const profile = detectCandidateAdaptiveDomain({
+    detectedTitle: detectedTitle || roleTitle,
+    role: roleTitle,
+    extractedSkills: skills,
+    resumeText,
+    workHighlights,
+    briefTitle: roleTitle,
+    briefRequirements: requirements,
+  });
   return {
-    domain: 'algorithms',
-    domainLabel: 'Software Engineering & Algorithms',
+    domain: profile.domain,
+    domainLabel: profile.domainLabel,
   };
 }
 
@@ -216,11 +483,15 @@ export function rankCandidatesByCodingRound(
     const systemDesignScore = sysDesign?.evaluation ? sysDesign.evaluation.totalScore : null;
     const systemDesignLevel = sysDesign?.evaluation ? sysDesign.evaluation.calibratedLevel : null;
     const systemDesignNodeCount = sysDesign?.nodes ? sysDesign.nodes.length : 0;
-    const detected = detectInterviewCodingDomain(
-      c.detected_title || c.role || defaultRoleTitle,
-      undefined,
-      c.extracted_skills
-    );
+    const detected = detectCandidateAdaptiveDomain({
+      detectedTitle: c.detected_title,
+      role: c.role,
+      extractedSkills: c.extracted_skills,
+      skillScores: c.skill_scores,
+      resumeText: c.resume_text,
+      workHighlights: c.work_highlights,
+      briefTitle: defaultRoleTitle,
+    });
 
     if (arena) {
       const isCancelled = arena.sessionStatus === 'cancelled_cheating';

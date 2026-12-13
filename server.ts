@@ -69,7 +69,10 @@ import {
   resolveServerTestCasesForSubmission,
   upsertCompanyProblemBankItem,
 } from './src/services/problemBankStore.ts';
-import { calculateAttemptPoints } from './src/services/codingRankingService.ts';
+import {
+  calculateAttemptPoints,
+  detectCandidateAdaptiveDomain,
+} from './src/services/codingRankingService.ts';
 import {
   runFollowUpEmailAgentWithGemini,
   runSideBySideComparisonAgentWithGemini,
@@ -1256,6 +1259,10 @@ async function startServer() {
         targetRole,
         requirements,
         candidateSkills,
+        candidateDetectedTitle,
+        resumeSummary,
+        preferredDomain,
+        adaptationReason,
         difficultyLevel,
         previousTitles,
         elapsedRoundSec,
@@ -1267,6 +1274,40 @@ async function startServer() {
         typeof targetRole === 'string' && targetRole.trim()
           ? targetRole.trim().slice(0, 140)
           : 'Software Engineer';
+      const safeDetectedTitle =
+        typeof candidateDetectedTitle === 'string' && candidateDetectedTitle.trim()
+          ? candidateDetectedTitle.trim().slice(0, 140)
+          : '';
+      const safeResumeSummary =
+        typeof resumeSummary === 'string' && resumeSummary.trim()
+          ? resumeSummary.trim().slice(0, 2000)
+          : '';
+      const safeAdaptationReason =
+        typeof adaptationReason === 'string' && adaptationReason.trim()
+          ? adaptationReason.trim().slice(0, 260)
+          : '';
+      const allowedDomains = new Set([
+        'data_science',
+        'ml_ai',
+        'backend_systems',
+        'frontend_ui',
+        'algorithms',
+      ]);
+      const safePreferredDomain =
+        typeof preferredDomain === 'string' && allowedDomains.has(preferredDomain)
+          ? (preferredDomain as
+              | 'data_science'
+              | 'ml_ai'
+              | 'backend_systems'
+              | 'frontend_ui'
+              | 'algorithms')
+          : undefined;
+
+      const safeSkills = Array.isArray(candidateSkills)
+        ? candidateSkills.map((s) => String(s).slice(0, 60)).slice(0, 20)
+        : [];
+      const safeReqs = typeof requirements === 'string' ? requirements.slice(0, 2000) : '';
+
       const numericLevel = Math.max(1, Math.min(4, Math.round(Number(difficultyLevel) || 1))) as
         | 1
         | 2
@@ -1281,21 +1322,34 @@ async function startServer() {
           ? companyId.trim()
           : 'local-preview';
 
+      const adaptiveDecision = detectCandidateAdaptiveDomain({
+        role: safeDetectedTitle || safeRole,
+        detectedTitle: safeDetectedTitle || undefined,
+        skills: safeSkills,
+        resumeText: safeResumeSummary || undefined,
+        briefTitle: safeRole,
+        briefRequirements: safeReqs,
+      });
+      const effectivePreferredDomain = safePreferredDomain || adaptiveDecision.domain;
+      const effectiveAdaptationReason =
+        safeAdaptationReason || adaptiveDecision.adaptationReason;
+
       if (!preferRuntimeAi) {
         const customProblem = findMatchingCustomProblemForArena({
           companyId: safeCompanyId,
-          targetRole: safeRole,
+          targetRole: safeDetectedTitle || safeRole,
           difficultyLevel: numericLevel,
           previousTitles: prevTitles,
+          preferredDomain: effectivePreferredDomain,
         });
         if (customProblem) {
           void recordServerRouteAudit(req, {
             category: 'interview_room',
-            action: `Served proprietary company Problem Bank challenge Level-${customProblem.difficultyLevel} (${customProblem.difficulty}): ${customProblem.title} (${customProblem.hiddenTestsCount || 0} hidden edge cases armed)`,
+            action: `Served proprietary company Problem Bank challenge Level-${customProblem.difficultyLevel} (${customProblem.difficulty}) [${customProblem.domain}]: ${customProblem.title} (${customProblem.hiddenTestsCount || 0} hidden edge cases armed)`,
             subject:
               typeof candidateName === 'string' && candidateName.trim()
                 ? candidateName.trim().slice(0, 120)
-                : safeRole,
+                : safeDetectedTitle || safeRole,
           });
           res.json({ problem: customProblem });
           return;
@@ -1304,10 +1358,12 @@ async function startServer() {
 
       const problem = await generateRuntimeCodingProblem({
         targetRole: safeRole,
-        requirements: typeof requirements === 'string' ? requirements.slice(0, 2000) : '',
-        candidateSkills: Array.isArray(candidateSkills)
-          ? candidateSkills.map((s) => String(s).slice(0, 60)).slice(0, 20)
-          : [],
+        requirements: safeReqs,
+        candidateSkills: safeSkills,
+        candidateDetectedTitle: safeDetectedTitle || undefined,
+        resumeSummary: safeResumeSummary || undefined,
+        preferredDomain: effectivePreferredDomain,
+        adaptationReason: effectiveAdaptationReason || undefined,
         difficultyLevel: numericLevel,
         previousTitles: prevTitles,
         elapsedRoundSec: Math.max(0, Math.round(Number(elapsedRoundSec) || 0)),
@@ -1318,11 +1374,11 @@ async function startServer() {
 
       void recordServerRouteAudit(req, {
         category: 'interview_room',
-        action: `Generated runtime Level-${problem.difficultyLevel} (${problem.difficulty}) coding problem [${problem.domain}]: ${problem.title}`,
+        action: `Generated self-adapted Level-${problem.difficultyLevel} (${problem.difficulty}) coding problem [${problem.domain}]: ${problem.title}`,
         subject:
           typeof candidateName === 'string' && candidateName.trim()
             ? candidateName.trim().slice(0, 120)
-            : safeRole,
+            : safeDetectedTitle || safeRole,
       });
 
       res.json({ problem });

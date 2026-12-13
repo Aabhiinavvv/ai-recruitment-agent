@@ -22,6 +22,8 @@ import {
   Sparkles,
   Terminal,
   Trophy,
+  Upload,
+  FileText,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -29,6 +31,7 @@ import type {
   CodingArenaSummary,
   CodingChallengeProblem,
   CodingProblemAttemptRecord,
+  CodingProblemDomain,
   CodingProctorViolationEvent,
   HiringBrief,
   ProctorFrameAnalysisResult,
@@ -43,8 +46,10 @@ import {
 } from '../services/codingPortalApi';
 import {
   buildCodingArenaSummary,
-  detectInterviewCodingDomain,
+  detectCandidateAdaptiveDomain,
+  DOMAIN_DISPLAY_LABELS,
 } from '../services/codingRankingService';
+import { extractTextFromResumeFile } from '../services/resumeFileReader';
 import {
   requestRealCodeSandboxRun,
   type CodeVerifierAgentReport,
@@ -60,6 +65,10 @@ interface LiveCodingArenaPortalProps {
   brief?: HiringBrief | null;
   companyId?: string | null;
   customProblemsCount?: number;
+  onUpdateCandidateResume?: (
+    candidateId: string,
+    payload: { resumeText: string; fileName?: string }
+  ) => void;
   onAttemptEvaluated?: (attempt: CodingProblemAttemptRecord, verifierSummary: string) => void;
   onCompleteCodingArena: (summary: CodingArenaSummary) => void;
   onSpeakPrompt?: (text: string) => void;
@@ -71,26 +80,112 @@ const MAX_CONSECUTIVE_HEAVY_MOTION_SPIKES = 3;
 const MAX_FULLSCREEN_EXITS_BEFORE_CANCEL = 2;
 const MAX_TAMPER_STRIKES_BEFORE_CANCEL = 3;
 
+const QUICK_STACK_SAMPLES: Array<{
+  id: string;
+  label: string;
+  resumeText: string;
+}> = [
+  {
+    id: 'backend',
+    label: 'Backend Resume (Go / Node.js / Kafka)',
+    resumeText:
+      'Senior Backend & Distributed Systems Engineer\n' +
+      'Summary: Built high-throughput microservices in Go, Node.js, PostgreSQL, Redis, and Kafka handling 40k RPS.\n' +
+      'Skills: Go, Golang, Node.js, TypeScript, PostgreSQL, Redis, Kafka, gRPC, REST API, Docker, Kubernetes, Distributed Systems\n' +
+      'Experience: Architected sliding-window API rate limiters, consistent hash ring caches, and idempotent payment workers.',
+  },
+  {
+    id: 'ai',
+    label: 'AI / LLM Resume (PyTorch / RAG)',
+    resumeText:
+      'Senior AI / Machine Learning Engineer\n' +
+      'Summary: Designed production LLM, RAG, and semantic retrieval pipelines using PyTorch, Transformers, LangChain, and Pinecone.\n' +
+      'Skills: Python, PyTorch, LLM, RAG, Transformers, Hugging Face, LangChain, Vector Database, Embeddings, Fine-Tuning, MLOps\n' +
+      'Experience: Built vector embedding chunk deduplication, causal attention inference kernels, and evaluation harnesses.',
+  },
+  {
+    id: 'ds',
+    label: 'Data Science Resume (Pandas / Stats)',
+    resumeText:
+      'Lead Data Scientist\n' +
+      'Summary: Built statistical inference pipelines, A/B experimentation frameworks, and churn predictive models.\n' +
+      'Skills: Python, Pandas, NumPy, Scikit Learn, XGBoost, Statistical Analysis, A/B Testing, Hypothesis Testing, SQL, BigQuery\n' +
+      'Experience: Led hypothesis testing, ROC-AUC calibration, and automated time-series anomaly detection.',
+  },
+  {
+    id: 'fe',
+    label: 'Frontend Resume (React / Next.js)',
+    resumeText:
+      'Staff Frontend Engineer\n' +
+      'Summary: Engineered accessible React, Next.js, TypeScript, and reactive state systems for data-heavy web apps.\n' +
+      'Skills: React, Next.js, TypeScript, JavaScript, Tailwind CSS, CSS, DOM, Redux, Accessibility, Web Vitals\n' +
+      'Experience: Built virtualized list windows, debounced typeahead coalescers, and fine-grained reactive signal graphs.',
+  },
+];
+
 export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
   candidate,
   brief,
   companyId = null,
   customProblemsCount = 0,
+  onUpdateCandidateResume,
   onAttemptEvaluated,
   onCompleteCodingArena,
   onSpeakPrompt,
   onAppendAudit,
 }) => {
-  const targetRole = brief?.job_title || candidate.detected_title || candidate.role || 'Software Engineer';
-  const detectedDomain = useMemo(
+  const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [domainOverride, setDomainOverride] = useState<'auto' | CodingProblemDomain>('auto');
+  const [showResumePasteDrawer, setShowResumePasteDrawer] = useState(false);
+  const [resumeDraftText, setResumeDraftText] = useState(candidate.resume_text || '');
+  const [isParsingResumeUpload, setIsParsingResumeUpload] = useState(false);
+  const [resumeAdaptNotice, setResumeAdaptNotice] = useState<string | null>(null);
+  const [resumeAdaptError, setResumeAdaptError] = useState<string | null>(null);
+
+  const adaptiveProfile = useMemo(
     () =>
-      detectInterviewCodingDomain(
-        targetRole,
-        brief?.requirements,
-        candidate.extracted_skills || Object.keys(candidate.skill_scores || {})
-      ),
-    [targetRole, brief?.requirements, candidate.extracted_skills, candidate.skill_scores]
+      detectCandidateAdaptiveDomain({
+        detectedTitle: candidate.detected_title,
+        role: candidate.role,
+        extractedSkills: candidate.extracted_skills,
+        skillScores: candidate.skill_scores,
+        resumeText: candidate.resume_text,
+        workHighlights: candidate.work_highlights,
+        briefTitle: brief?.job_title,
+        briefRequirements: brief?.requirements,
+        preferredDomain: domainOverride === 'auto' ? null : domainOverride,
+      }),
+    [
+      brief?.job_title,
+      brief?.requirements,
+      candidate.detected_title,
+      candidate.extracted_skills,
+      candidate.resume_text,
+      candidate.role,
+      candidate.skill_scores,
+      candidate.work_highlights,
+      domainOverride,
+    ]
   );
+
+  const targetRole =
+    adaptiveProfile.effectiveFocusRole ||
+    candidate.detected_title ||
+    brief?.job_title ||
+    candidate.role ||
+    'Software Engineer';
+
+  const detectedDomain = useMemo(
+    () => ({
+      domain: adaptiveProfile.domain,
+      domainLabel: adaptiveProfile.domainLabel,
+    }),
+    [adaptiveProfile.domain, adaptiveProfile.domainLabel]
+  );
+
+  useEffect(() => {
+    setResumeDraftText(candidate.resume_text || '');
+  }, [candidate.candidate_id, candidate.resume_text]);
 
   // Arena lifecycle
   const [arenaPhase, setArenaPhase] = useState<'ready' | 'running' | 'completed' | 'cancelled'>(
@@ -604,19 +699,32 @@ export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
   }, [arenaPhase, cameraActive, candidate.name, tabSwitchCount, triggerTestCancellation]);
 
   const loadProblemForLevel = useCallback(
-    async (level: 1 | 2 | 3 | 4, existingTitles: string[]) => {
+    async (
+      level: 1 | 2 | 3 | 4,
+      existingTitles: string[],
+      overrideDomain?: CodingProblemDomain
+    ) => {
       setIsLoadingProblem(true);
       setProblemLoadError(null);
       setExecutionResult(null);
       setVerifierReport(null);
       setConsoleTab('cases');
       try {
+        const mergedSkills = Array.from(
+          new Set([
+            ...(candidate.extracted_skills || []),
+            ...Object.keys(candidate.skill_scores || {}),
+          ])
+        );
         const problem = await fetchRuntimeCodingProblemApi({
           companyId: companyId || 'local-preview',
           targetRole,
           requirements: brief?.requirements,
-          candidateSkills:
-            candidate.extracted_skills || Object.keys(candidate.skill_scores || {}),
+          candidateSkills: mergedSkills,
+          candidateDetectedTitle: candidate.detected_title || candidate.role,
+          resumeSummary: candidate.resume_text,
+          preferredDomain: overrideDomain || adaptiveProfile.domain,
+          adaptationReason: adaptiveProfile.adaptationReason,
           difficultyLevel: level,
           previousTitles: existingTitles,
           elapsedRoundSec: roundSecRef.current,
@@ -643,9 +751,14 @@ export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
       }
     },
     [
+      adaptiveProfile.adaptationReason,
+      adaptiveProfile.domain,
       brief?.requirements,
+      candidate.detected_title,
       candidate.extracted_skills,
       candidate.name,
+      candidate.resume_text,
+      candidate.role,
       candidate.skill_scores,
       companyId,
       language,
@@ -653,6 +766,72 @@ export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
       targetRole,
     ]
   );
+
+  const handleResumeFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUpdateCandidateResume) return;
+
+    setIsParsingResumeUpload(true);
+    setResumeAdaptError(null);
+    setResumeAdaptNotice(null);
+    try {
+      const extracted = await extractTextFromResumeFile(file);
+      if (extracted.usedFallback || !extracted.text.trim()) {
+        setResumeAdaptError(
+          extracted.errorReason ||
+            `No readable text found in "${file.name}". Please paste the resume text below.`
+        );
+        setShowResumePasteDrawer(true);
+        return;
+      }
+      onUpdateCandidateResume(candidate.candidate_id, {
+        resumeText: extracted.text,
+        fileName: file.name,
+      });
+      setDomainOverride('auto');
+      setResumeDraftText(extracted.text);
+      setResumeAdaptNotice(
+        `Uploaded "${file.name}" — coding agent self-adapted to the extracted tech stack.`
+      );
+    } catch (err: unknown) {
+      setResumeAdaptError(
+        err instanceof Error ? err.message : 'Failed to read uploaded resume file.'
+      );
+    } finally {
+      setIsParsingResumeUpload(false);
+    }
+  };
+
+  const handleApplyResumeText = () => {
+    if (!onUpdateCandidateResume) return;
+    const clean = resumeDraftText.trim();
+    if (!clean) {
+      setResumeAdaptError('Paste resume text first before applying stack adaptation.');
+      return;
+    }
+    setResumeAdaptError(null);
+    onUpdateCandidateResume(candidate.candidate_id, { resumeText: clean });
+    setDomainOverride('auto');
+    setShowResumePasteDrawer(false);
+    setResumeAdaptNotice('Updated resume text — coding domain re-adapted automatically.');
+  };
+
+  const handleApplyQuickResumeSample = (sample: {
+    id: string;
+    label: string;
+    resumeText: string;
+  }) => {
+    if (!onUpdateCandidateResume) return;
+    setResumeAdaptError(null);
+    onUpdateCandidateResume(candidate.candidate_id, {
+      resumeText: sample.resumeText,
+      fileName: `${sample.id}_resume.txt`,
+    });
+    setDomainOverride('auto');
+    setResumeDraftText(sample.resumeText);
+    setResumeAdaptNotice(`Switched to ${sample.label} — coding questions adapted.`);
+  };
 
   const handleLaunchCodingArena = async () => {
     cancelledLockRef.current = false;
@@ -905,28 +1084,36 @@ export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
   // RENDER: LOBBY / READY STATE
   // =========================================================================
   if (arenaPhase === 'ready') {
+    const stackPreview =
+      adaptiveProfile.matchedStackTags.length > 0
+        ? adaptiveProfile.matchedStackTags.join(' · ')
+        : (candidate.extracted_skills || []).slice(0, 6).join(' · ') || 'General engineering';
+
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-4">
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <Code2 className="w-5 h-5 text-indigo-600" />
               <h3 className="text-base font-bold text-slate-900">
-                Live Adaptive Coding Portal (Runtime Sandbox &amp; Proctoring)
+                Self-Adapting Live Coding Portal
               </h3>
-              <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-semibold">
-                {detectedDomain.domainLabel}
-              </span>
-              {customProblemsCount > 0 && (
-                <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
-                  {customProblemsCount} Company Bank Problem{customProblemsCount === 1 ? '' : 's'} Armed
-                </span>
-              )}
             </div>
             <p className="text-xs text-slate-600">
-              Prioritizes proprietary company problems with hidden edge-case suites for{' '}
-              <strong>{targetRole}</strong> before scaling to runtime AI synthesis. Difficulty
-              escalates automatically from Easy to Expert as {candidate.name} clears test suites.
+              Detected focus: <strong className="text-slate-900">{detectedDomain.domainLabel}</strong>
+              <span aria-hidden="true"> · </span>
+              <span>Role: {targetRole}</span>
+              {customProblemsCount > 0 && (
+                <>
+                  <span aria-hidden="true"> · </span>
+                  <span className="text-emerald-700 font-medium">
+                    {customProblemsCount} Company Bank problem{customProblemsCount === 1 ? '' : 's'} available
+                  </span>
+                </>
+              )}
+            </p>
+            <p className="text-xs text-slate-500">
+              {adaptiveProfile.adaptationReason} Difficulty escalates from Easy to Expert as {candidate.name} clears test suites.
             </p>
           </div>
           <button
@@ -939,15 +1126,128 @@ export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
           </button>
         </div>
 
+        {/* Live Resume & Tech Stack Self-Adaptation Panel */}
+        <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="text-xs font-bold text-slate-900">
+                Resume &amp; Tech Stack Adaptation ({candidate.name})
+              </div>
+              <div className="text-xs text-slate-600 truncate">
+                Extracted stack: <span className="font-medium text-slate-800">{stackPreview}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onUpdateCandidateResume && (
+                <>
+                  <input
+                    ref={resumeFileInputRef}
+                    type="file"
+                    accept=".pdf,.docx,.txt,.md,.rtf"
+                    onChange={(e) => void handleResumeFileUpload(e)}
+                    disabled={isParsingResumeUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={isParsingResumeUpload}
+                    onClick={() => resumeFileInputRef.current?.click()}
+                    className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>{isParsingResumeUpload ? 'Reading Resume...' : 'Upload New Resume'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowResumePasteDrawer((v) => !v)}
+                    className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-slate-600" />
+                    <span>{showResumePasteDrawer ? 'Hide Resume Text' : 'Paste / Edit Resume'}</span>
+                  </button>
+                </>
+              )}
+
+              <select
+                aria-label="Coding question domain focus"
+                value={domainOverride}
+                onChange={(e) =>
+                  setDomainOverride(e.target.value as 'auto' | CodingProblemDomain)
+                }
+                className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 cursor-pointer"
+              >
+                <option value="auto">Auto-Adapt from Resume</option>
+                {(Object.keys(DOMAIN_DISPLAY_LABELS) as CodingProblemDomain[]).map((domKey) => (
+                  <option key={domKey} value={domKey}>
+                    {DOMAIN_DISPLAY_LABELS[domKey]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {onUpdateCandidateResume && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+              <span className="text-slate-500">Test stack switch:</span>
+              {QUICK_STACK_SAMPLES.map((sample) => (
+                <button
+                  key={sample.id}
+                  type="button"
+                  onClick={() => handleApplyQuickResumeSample(sample)}
+                  className="px-2.5 py-1 bg-white hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 rounded-md font-medium cursor-pointer transition-colors"
+                >
+                  {sample.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {showResumePasteDrawer && onUpdateCandidateResume && (
+            <div className="pt-2 space-y-2 border-t border-slate-200">
+              <textarea
+                rows={4}
+                value={resumeDraftText}
+                onChange={(e) => setResumeDraftText(e.target.value)}
+                placeholder="Paste backend, AI/ML, Data Science, or Frontend resume text here to self-adapt coding challenges..."
+                className="w-full p-2.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowResumePasteDrawer(false)}
+                  className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyResumeText}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Apply Resume &amp; Re-Adapt Questions
+                </button>
+              </div>
+            </div>
+          )}
+
+          {resumeAdaptNotice && (
+            <div className="text-xs text-emerald-700 font-medium">{resumeAdaptNotice}</div>
+          )}
+          {resumeAdaptError && (
+            <div className="text-xs text-rose-700 font-medium">{resumeAdaptError}</div>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
             <div className="font-bold text-slate-900 flex items-center gap-1.5">
               <Layers className="w-4 h-4 text-indigo-600" />
-              <span>Role-Matched Problem Engine</span>
+              <span>Resume-Driven Problem Engine</span>
             </div>
             <p className="text-slate-600 leading-relaxed">
-              Automatically adapts domain tasks — e.g. statistical metrics, feature correlation, ROC-AUC,
-              and rolling regression for Data Science vs systems caches for Backend.
+              Automatically adapts coding challenges to the candidate&apos;s uploaded resume — Backend caches
+              and rate limiters for backend resumes, RAG and softmax stability for AI resumes, statistics for Data Science.
             </p>
           </div>
 
@@ -1179,6 +1479,27 @@ export const LiveCodingArenaPortal: React.FC<LiveCodingArenaPortalProps> = ({
 
   return (
     <div className="space-y-4">
+      {currentProblem && currentProblem.domain !== detectedDomain.domain && (
+        <div className="bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-indigo-950">
+          <span>
+            Resume stack changed to <strong>{detectedDomain.domainLabel}</strong> — re-adapt active challenge?
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              void loadProblemForLevel(
+                currentLevel,
+                [...attempts.map((a) => a.title), currentProblem.title],
+                detectedDomain.domain
+              )
+            }
+            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold cursor-pointer"
+          >
+            Re-Adapt Problem to {detectedDomain.domainLabel}
+          </button>
+        </div>
+      )}
+
       {/* Top Arena Status & Proctor Telemetry Bar */}
       <div className="bg-slate-900 text-white border border-slate-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3 text-xs">
