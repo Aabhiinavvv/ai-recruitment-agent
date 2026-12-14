@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "tsc && vite build",
+    "test:bias": "tsx scripts/verify-bias-swap.ts",
+    "build": "npm run test:bias && tsc && vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
     "preview": "vite preview --port 3000"

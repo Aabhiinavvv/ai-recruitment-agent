@@ -58,6 +58,7 @@ export function resumeContainsSkill(lowerText: string, skill: string): boolean {
 function cleanPossibleName(raw: string): string {
   return raw
     .replace(/^(?:name|candidate(?:\s+name)?)\s*[:\-]\s*/i, '')
+    .replace(/\b(?:Mr|Mrs|Ms|Miss|Mx)\.?\s+/gi, '')
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, ' ')
     .replace(/https?:\/\/\S+|(?:www\.)?(?:linkedin|github)\.com\/\S+/gi, ' ')
     .replace(/(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,5}\)?[-.\s]?){2,4}\d{2,5}/g, ' ')

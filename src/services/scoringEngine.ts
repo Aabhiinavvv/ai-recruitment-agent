@@ -9,21 +9,16 @@ export const DIMENSION_WEIGHTS = {
   communication: 0.10,
 };
 
-const DEGREE_LEVELS: Record<string, number> = {
-  phd: 5, doctorate: 5, "d.phil": 5,
-  mtech: 4, "m.tech": 4, msc: 4, "m.sc": 4, ms: 4, mba: 4, master: 4,
-  btech: 3, "b.tech": 3, be: 3, "b.e": 3, bsc: 3, "b.sc": 3, bs: 3, bachelor: 3,
-  ba: 2, "b.a": 2, bca: 2, bcom: 2, "b.com": 2,
-  diploma: 1, associate: 1,
-};
-
-const SENIORITY_LEVELS: Record<string, number> = {
-  intern: 0, trainee: 0, apprentice: 0,
-  junior: 1, associate: 1, entry: 1,
-  mid: 2, engineer: 2, developer: 2, analyst: 2,
-  senior: 3, sr: 3, lead: 3, principal: 3, manager: 3,
-  staff: 4, director: 5, vp: 5, cto: 5
-};
+const DEGREE_PATTERNS: Array<{ level: number; regex: RegExp }> = [
+  { level: 5, regex: /\b(?:ph\.?d\.?|doctor(?:ate)?|d\.?phil)\b/i },
+  { level: 4, regex: /\b(?:m\.?tech|m\.?sc|m\.?s\.|mba|master(?:'s)?)\b/i },
+  { level: 4, regex: /\b(?:MS|M\.S|ME|M\.E|MA|M\.A)\b/ },
+  { level: 3, regex: /\b(?:b\.?tech|b\.?sc|b\.?s\.|bachelor(?:'s)?)\b/i },
+  { level: 3, regex: /\b(?:BS|B\.S|BE|B\.E)\b/ },
+  { level: 2, regex: /\b(?:b\.?c\.?a|b\.?com|b\.?a\.)\b/i },
+  { level: 2, regex: /\b(?:BA|B\.A)\b/ },
+  { level: 1, regex: /\b(?:diploma|associate(?:'s)?)\b/i },
+];
 
 export interface MultidimScoreResult {
   final_score: number;
@@ -81,8 +76,8 @@ export function computeMultidimScore(
   
   // 3. Education score (10%)
   let maxDegree = 3; // default Bachelor
-  for (const [deg, level] of Object.entries(DEGREE_LEVELS)) {
-    if (new RegExp(`\\b${deg}\\b`, 'i').test(lowerResume)) {
+  for (const { level, regex } of DEGREE_PATTERNS) {
+    if (regex.test(resumeText)) {
       if (level > maxDegree) maxDegree = level;
     }
   }

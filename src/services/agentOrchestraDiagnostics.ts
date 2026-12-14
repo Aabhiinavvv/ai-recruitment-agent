@@ -264,7 +264,7 @@ export async function runAgentMeshDiagnostics(options: {
       status: 'healthy',
       latencyMs: 2,
       engineLabel: 'Deterministic Rubric Engines',
-      detail: '6-dimension scoring, ATS keyword analysis, blind fairness & cohort gap matrix ready.',
+      detail: '6-dimension scoring, ATS keyword analysis, counterfactual swap checks & cohort gap matrix ready.',
     },
     {
       id: 'pipeline_orchestrator',

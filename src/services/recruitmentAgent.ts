@@ -12,7 +12,7 @@ import {
 } from '../types';
 import { computeMultidimScore } from './scoringEngine';
 import { computeResumeATSScore } from './atsScoringEngine';
-import { maskSensitiveAttributes } from './fairnessEngine';
+import { maskAndNeutralizeForScoring } from './fairnessRedactor';
 import { parseResumeText, resumeContainsSkill, extractNameFromFileName } from './resumeParser';
 import { generateCandidatePersona } from './personaGenerator';
 
@@ -92,7 +92,7 @@ ${skills.map(s => `- **${s}**: Practical demonstrated proficiency and hands-on e
 - Ability to work collaboratively in an agile, fast-paced environment.
 
 ### Equal Opportunity Employer
-${company} is proud to be an equal opportunity employer. We celebrate diversity and are committed to creating an inclusive, bias-free environment for all employees. Selection is strictly based on role-related qualifications, merit, and organizational needs.`;
+${company} is an equal opportunity employer. Candidate screening is anchored to standardized job-related criteria, counterfactual demographic/institution masking, and ongoing audit checks.`;
 
     const rubric: EvaluationRubric = {
       scoring_scale: "0–100 weighted multi-dimensional score (Technical 30%, Experience 20%, Education 10%, Projects 15%, Domain 15%, Communication 10%).",
@@ -123,7 +123,6 @@ ${company} is proud to be an equal opportunity employer. We celebrate diversity 
     sourceFileName?: string
   ): Candidate {
     const candidateId = `CAN-${Math.floor(1000 + Math.random() * 9000)}`;
-    const { redactedCount, labelsFound } = maskSensitiveAttributes(resumeText);
     const parsed = parseResumeText(resumeText, requiredSkills, sourceFileName);
 
     const resolvedName =
@@ -135,6 +134,14 @@ ${company} is proud to be an equal opportunity employer. We celebrate diversity 
     // Never fabricate dummy email addresses or dummy phone numbers
     const resolvedEmail = candidateEmail.trim() || parsed.candidateEmail || '';
     const resolvedPhone = candidatePhone?.trim() || parsed.candidatePhone || undefined;
+
+    // Neutralize names, gender/pronoun markers, and institutions before ANY scoring computation
+    const {
+      anonymizedForScoringText,
+      redactedCount,
+      labelsFound,
+    } = maskAndNeutralizeForScoring(resumeText, resolvedName, resolvedEmail);
+    const scoringParsed = parseResumeText(anonymizedForScoringText, requiredSkills);
 
     // Build digital profile sources including extracted links if not already provided
     const mergedSources = [...digitalProfileSources];
@@ -171,30 +178,30 @@ ${company} is proud to be an equal opportunity employer. We celebrate diversity 
       });
     }
 
-    // Score required role skills + all real skills detected in candidate's resume
+    // Score required role skills + all real skills detected in candidate's neutralized resume
     const skillScores: Record<string, number> = {};
     const strengths: string[] = [];
     const missingSkills: string[] = [];
     const detailedWeaknesses: any[] = [];
 
-    const lowerResume = resumeText.toLowerCase();
+    const lowerScoringResume = anonymizedForScoringText.toLowerCase();
 
-    // First record every real skill explicitly extracted from the candidate's resume (up to 16)
-    for (const realSkill of parsed.extractedSkills.slice(0, 16)) {
+    // First record every real skill explicitly extracted from the neutralized resume (up to 16)
+    for (const realSkill of scoringParsed.extractedSkills.slice(0, 16)) {
       const lowerSkill = realSkill.toLowerCase();
       let score = 8;
       if (
-        lowerResume.includes(`expert in ${lowerSkill}`) ||
-        lowerResume.includes(`senior ${lowerSkill}`) ||
-        lowerResume.includes(`lead ${lowerSkill}`) ||
-        lowerResume.includes('5+ years')
+        lowerScoringResume.includes(`expert in ${lowerSkill}`) ||
+        lowerScoringResume.includes(`senior ${lowerSkill}`) ||
+        lowerScoringResume.includes(`lead ${lowerSkill}`) ||
+        lowerScoringResume.includes('5+ years')
       ) {
         score = 10;
       } else if (
-        lowerResume.includes('production') ||
-        lowerResume.includes('architected') ||
-        lowerResume.includes('deployed') ||
-        lowerResume.includes('built')
+        lowerScoringResume.includes('production') ||
+        lowerScoringResume.includes('architected') ||
+        lowerScoringResume.includes('deployed') ||
+        lowerScoringResume.includes('built')
       ) {
         score = 9;
       }
@@ -205,7 +212,7 @@ ${company} is proud to be an equal opportunity employer. We celebrate diversity 
     for (const skill of requiredSkills) {
       const lowerSkill = skill.toLowerCase();
       const existingKey = Object.keys(skillScores).find(k => k.toLowerCase() === lowerSkill);
-      if (resumeContainsSkill(lowerResume, skill)) {
+      if (resumeContainsSkill(lowerScoringResume, skill)) {
         if (!existingKey) {
           skillScores[skill] = 8;
         }
@@ -227,29 +234,35 @@ ${company} is proud to be an equal opportunity employer. We celebrate diversity 
       }
     }
 
-    // Include remaining EXTRA_TECH_SKILLS only if actually found in text
+    // Include remaining EXTRA_TECH_SKILLS only if actually found in neutralized text
     for (const extra of EXTRA_TECH_SKILLS) {
       const alreadyPresent = Object.keys(skillScores).some(
         existing => existing.toLowerCase() === extra.toLowerCase()
       );
-      if (!alreadyPresent && resumeContainsSkill(lowerResume, extra)) {
+      if (!alreadyPresent && resumeContainsSkill(lowerScoringResume, extra)) {
         skillScores[extra] = 8;
       }
     }
 
-    const multiDim = computeMultidimScore(resumeText, brief?.jd || '', requiredSkills, skillScores, this.cutoffScore);
+    const multiDim = computeMultidimScore(
+      anonymizedForScoringText,
+      brief?.jd || '',
+      requiredSkills,
+      skillScores,
+      this.cutoffScore
+    );
 
     // Enrich dimension evidence strictly from real parsed facts
-    const verifiedResumeSkills = parsed.extractedSkills.length > 0
-      ? parsed.extractedSkills
+    const verifiedResumeSkills = scoringParsed.extractedSkills.length > 0
+      ? scoringParsed.extractedSkills
       : Object.entries(skillScores).filter(([, s]) => s >= 7).map(([k]) => k);
 
     const atsAnalysis = computeResumeATSScore({
-      resumeText,
+      resumeText: anonymizedForScoringText,
       requiredSkills,
       jdText: brief?.jd || '',
-      email: resolvedEmail,
-      phone: resolvedPhone,
+      email: resolvedEmail ? 'candidate@redacted.local' : '',
+      phone: resolvedPhone ? '0000000000' : '',
       extractedSkills: verifiedResumeSkills,
       skillScores,
     });
@@ -258,16 +271,16 @@ ${company} is proud to be an equal opportunity employer. We celebrate diversity 
       technical: verifiedResumeSkills.length > 0
         ? `Documented in resume: ${verifiedResumeSkills.slice(0, 6).join(', ')} (${multiDim.dimension_scores.technical}% technical score).`
         : multiDim.dimension_evidence.technical,
-      experience: parsed.detectedExperienceYears
-        ? `${parsed.detectedExperienceYears}${parsed.detectedTitle ? ` as ${parsed.detectedTitle}` : ''}${parsed.experienceEntries[0] ? ` (${parsed.experienceEntries[0]})` : ''}.`
-        : parsed.experienceEntries[0] || multiDim.dimension_evidence.experience,
+      experience: scoringParsed.detectedExperienceYears
+        ? `${scoringParsed.detectedExperienceYears}${scoringParsed.detectedTitle ? ` as ${scoringParsed.detectedTitle}` : ''}${scoringParsed.experienceEntries[0] ? ` (${scoringParsed.experienceEntries[0]})` : ''}.`
+        : scoringParsed.experienceEntries[0] || multiDim.dimension_evidence.experience,
       education: parsed.educationEntries[0] || parsed.detectedDegree
         ? `Listed in resume: ${parsed.educationEntries[0] || parsed.detectedDegree}.`
         : 'No formal degree entry detected in uploaded text.',
-      projects: parsed.workHighlights
-        ? `"${parsed.workHighlights.slice(0, 150)}${parsed.workHighlights.length > 150 ? '...' : ''}"`
+      projects: scoringParsed.workHighlights
+        ? `"${scoringParsed.workHighlights.slice(0, 150)}${scoringParsed.workHighlights.length > 150 ? '...' : ''}"`
         : multiDim.dimension_evidence.projects,
-      domain: `${parsed.matchedSkills.length} of ${requiredSkills.length} target role skills matched (${parsed.matchRatePercent}% coverage).`,
+      domain: `${scoringParsed.matchedSkills.length} of ${requiredSkills.length} target role skills matched (${scoringParsed.matchRatePercent}% coverage).`,
       communication: multiDim.dimension_evidence.communication,
     };
 
@@ -803,7 +816,7 @@ Results-driven **${targetRole || 'Software Engineer'}** with proven expertise in
       } else if (reasonCategory === 'rubric_score_threshold') {
         reasonsCited.push(`Evaluation score of ${candidate.overall_score}% against role cutoff of ${this.cutoffScore}%`);
         reasonsCited.push(`Objective 6-dimension rubric standard applied`);
-        coreReasonParagraph = `In alignment with our objective, bias-free evaluation framework, all applicants are evaluated across a standardized 6-dimension rubric. While we saw promising signals in your background, your cumulative evaluation score did not meet the advancement threshold established for this particular requisition.`;
+        coreReasonParagraph = `All applicants are evaluated across a standardized 6-dimension rubric. While we saw promising signals in your background, your cumulative evaluation score did not meet the advancement threshold established for this particular requisition.`;
       } else if (reasonCategory === 'talent_pool_future') {
         reasonsCited.push(`Application archived in active engineering talent pool`);
         reasonsCited.push(`Prioritized for future high-match requisitions`);

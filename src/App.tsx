@@ -1466,6 +1466,25 @@ function AppContent() {
     );
   };
 
+  const handleUpdateCandidatePilotInfo = (
+    candidateId: string,
+    pilotFairnessConsent: boolean,
+    pilotDemographicGroup: string
+  ) => {
+    if (!permissions.canManageCandidates) return;
+    setCandidates((prev) =>
+      prev.map((c) =>
+        c.candidate_id === candidateId
+          ? {
+              ...c,
+              pilot_fairness_consent: pilotFairnessConsent,
+              pilot_demographic_group: pilotDemographicGroup,
+            }
+          : c
+      )
+    );
+  };
+
   const handlePurgeExpiredCandidates = async (): Promise<number> => {
     if (!permissions.canManageCandidates) return 0;
     const purgeIds = candidates
@@ -2812,6 +2831,11 @@ function AppContent() {
       <FairnessModal
         isOpen={isFairnessOpen}
         onClose={() => setIsFairnessOpen(false)}
+        candidates={candidates}
+        brief={brief}
+        cutoffScore={cutoffScore}
+        onUpdateCandidatePilotInfo={handleUpdateCandidatePilotInfo}
+        onAppendAudit={appendAudit}
       />
 
       <ResumeToolsModal

@@ -169,7 +169,7 @@ export function computeResumeATSScore(input: ComputeATSScoreInput): ResumeATSBre
   const hasEducation =
     /\b(education|university|college|b\.?s\.?|m\.?s\.?|b\.?tech|m\.?tech|bachelor|master|ph\.?d|degree)\b/i.test(
       rawText
-    );
+    ) || rawText.includes('[INSTITUTION]');
   const hasProjectsOrCerts =
     /\b(projects|key projects|certifications|publications|awards|open[- ]source|portfolio)\b/i.test(
       rawText
@@ -194,11 +194,13 @@ export function computeResumeATSScore(input: ComputeATSScoreInput): ResumeATSBre
   // 3. Contact & Parseability Score (Weight: 15%)
   const emailPresent = Boolean(
     (input.email && input.email.includes('@')) ||
-      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(rawText)
+      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(rawText) ||
+      rawText.includes('[CANDIDATE_EMAIL]')
   );
   const phonePresent = Boolean(
     (input.phone && input.phone.replace(/\D/g, '').length >= 7) ||
-      /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,5}\)[\s.-]?|\d{2,5}[\s.-])\d{3,5}[\s.-]?\d{3,5}/.test(rawText)
+      /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,5}\)[\s.-]?|\d{2,5}[\s.-])\d{3,5}[\s.-]?\d{3,5}/.test(rawText) ||
+      rawText.includes('[CANDIDATE_PHONE]')
   );
   const linksOrLocationPresent =
     /\b(linkedin\.com|github\.com|https?:\/\/)\b/i.test(rawText) ||

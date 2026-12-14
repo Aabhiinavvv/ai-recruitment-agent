@@ -394,6 +394,8 @@ export interface Candidate {
     recordingAndTranscript: boolean;
     talentPoolRetention: boolean;
   };
+  pilot_fairness_consent?: boolean;
+  pilot_demographic_group?: string;
   retention_days?: number;
   retention_expires_at?: string;
 }
