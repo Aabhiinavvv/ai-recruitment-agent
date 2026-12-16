@@ -39,10 +39,26 @@ export class RecruitmentAgentService {
   private provider: 'Groq' | 'Gemini' = 'Gemini';
   private model: string = 'gemini-4-hydrogen';
   private cutoffScore: number = 75;
+  private issuedCandidateIds = new Set<string>(['CAN-9821', 'CAN-4150', 'CAN-8291', 'CAN-5502']);
+  private candidateIdSeq = 0;
 
   constructor(_apiKey?: string, provider: 'Groq' | 'Gemini' = 'Gemini', model?: string) {
     this.provider = provider;
     if (model) this.model = model;
+  }
+
+  private generateUniqueCandidateId(): string {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const id = `CAN-${Math.floor(100000 + Math.random() * 900000)}`;
+      if (!this.issuedCandidateIds.has(id)) {
+        this.issuedCandidateIds.add(id);
+        return id;
+      }
+    }
+    this.candidateIdSeq += 1;
+    const fallbackId = `CAN-${Date.now().toString(36).toUpperCase()}-${this.candidateIdSeq}`;
+    this.issuedCandidateIds.add(fallbackId);
+    return fallbackId;
   }
 
   public configure(_apiKey?: string, provider: 'Groq' | 'Gemini' = 'Gemini', model?: string, cutoff: number = 75) {
@@ -122,7 +138,7 @@ ${company} is an equal opportunity employer. Candidate screening is anchored to 
     brief?: HiringBrief | null,
     sourceFileName?: string
   ): Candidate {
-    const candidateId = `CAN-${Math.floor(1000 + Math.random() * 9000)}`;
+    const candidateId = this.generateUniqueCandidateId();
     const parsed = parseResumeText(resumeText, requiredSkills, sourceFileName);
 
     const resolvedName =

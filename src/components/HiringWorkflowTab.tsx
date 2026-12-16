@@ -2421,29 +2421,47 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
-      {/* Compact Role Header Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <h1 className="text-lg font-semibold text-slate-900 truncate">
-              {brief?.job_title || jobTitle}
-            </h1>
-            <span className="text-slate-300">·</span>
-            <span className="text-sm text-slate-600">{brief?.company_name || companyName}</span>
-            <span className="text-slate-300">·</span>
+      {/* Role Header & Action Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <h1 className="text-xl font-bold text-slate-900 tracking-tight">
+                {brief?.job_title || jobTitle}
+              </h1>
+              <span className="text-slate-300 select-none">·</span>
+              <span className="text-sm font-medium text-slate-700">
+                {brief?.company_name || companyName}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 mt-1.5">
+              <span>{brief?.location || location}</span>
+              <span className="text-slate-300 select-none">·</span>
+              <span>{brief?.salary_budget || salaryBudget}</span>
+              <span className="text-slate-300 select-none">·</span>
+              <span>
+                Cutoff{' '}
+                <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                  {cutoffScore}%
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <div className="shrink-0 flex items-center">
             {isJdApproved ? (
-              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                JD Approved
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800 whitespace-nowrap">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>JD Approved</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-2 text-xs font-medium text-amber-700">
-                Draft JD
+              <span className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-800 whitespace-nowrap">
+                <span>Draft JD</span>
                 {brief && (
                   <button
                     type="button"
                     onClick={handleApproveJd}
-                    className="underline font-semibold hover:text-amber-900 cursor-pointer"
+                    className="underline font-bold hover:text-amber-950 cursor-pointer"
                   >
                     Approve now
                   </button>
@@ -2451,96 +2469,96 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               </span>
             )}
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            {brief?.location || location} · {brief?.salary_budget || salaryBudget} · High-scoring cutoff{' '}
-            <span className="font-medium text-slate-700 tabular-nums">{cutoffScore}%</span>
-          </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          {canManageCandidates && (
-            <>
-              {/* Direct 1-Click Upload Resume */}
-              <input
-                ref={quickResumeInputRef}
-                type="file"
-                accept=".pdf,.txt,.md,.docx,.doc,.rtf"
-                onChange={handleQuickUploadResume}
-                className="hidden"
-              />
-              <button
-                type="button"
-                disabled={isReadingResumeFile}
-                onClick={() => quickResumeInputRef.current?.click()}
-                className="px-3.5 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-                title="Upload a PDF, DOCX, TXT, or Markdown resume to immediately evaluate and view candidate details"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>{isReadingResumeFile ? 'Reading Resume...' : 'Upload Resume'}</span>
-              </button>
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {canManageCandidates && (
+              <>
+                {/* Direct 1-Click Upload Resume */}
+                <input
+                  ref={quickResumeInputRef}
+                  type="file"
+                  accept=".pdf,.txt,.md,.docx,.doc,.rtf"
+                  onChange={handleQuickUploadResume}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={isReadingResumeFile}
+                  onClick={() => quickResumeInputRef.current?.click()}
+                  className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  title="Upload a PDF, DOCX, TXT, or Markdown resume to immediately evaluate and view candidate details"
+                >
+                  <Upload className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isReadingResumeFile ? 'Reading Resume...' : 'Upload Resume'}</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => openResumeIntakeSection('bulk')}
-                className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                title="Upload multiple resumes or ZIP archives and rank a candidate shortlist"
-              >
-                <ListOrdered className="w-3.5 h-3.5 text-[#6743ee]" />
-                Bulk &amp; Shortlist
-              </button>
+                <button
+                  type="button"
+                  onClick={() => openResumeIntakeSection('bulk')}
+                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  title="Upload multiple resumes or ZIP archives and rank a candidate shortlist"
+                >
+                  <ListOrdered className="w-3.5 h-3.5 text-[#6743ee] shrink-0" />
+                  <span>Bulk &amp; Shortlist</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => openResumeIntakeSection('single')}
-                className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5 text-slate-500" />
-                Paste Resume
-              </button>
-            </>
-          )}
+                <button
+                  type="button"
+                  onClick={() => openResumeIntakeSection('single')}
+                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span>Paste Resume</span>
+                </button>
+              </>
+            )}
+          </div>
 
-          <button
-            type="button"
-            onClick={() => handleOpenScheduler()}
-            disabled={candidates.length === 0}
-            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
-          >
-            <Calendar className="w-3.5 h-3.5 text-slate-500" />
-            Schedule
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleOpenScheduler()}
+              disabled={candidates.length === 0}
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+            >
+              <Calendar className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>Schedule</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setWorkspaceSection('brief');
-              setTimeout(() => {
-                document
-                  .getElementById('public-job-apply-link-section')
-                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }, 80);
-            }}
-            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            title="Publish, copy, or inspect external public job apply links and inbound applications"
-          >
-            <Globe className="w-3.5 h-3.5 text-[#6743ee]" />
-            <span>
-              Public Apply Link
-              {publishedPublicJobs.some((j) => j.isActive)
-                ? ` (${publishedPublicJobs.filter((j) => j.isActive).length})`
-                : ''}
-            </span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setWorkspaceSection('brief');
+                setTimeout(() => {
+                  document
+                    .getElementById('public-job-apply-link-section')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 80);
+              }}
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              title="Publish, copy, or inspect external public job apply links and inbound applications"
+            >
+              <Globe className="w-3.5 h-3.5 text-[#6743ee] shrink-0" />
+              <span>
+                Public Apply Link
+                {publishedPublicJobs.some((j) => j.isActive)
+                  ? ` (${publishedPublicJobs.filter((j) => j.isActive).length})`
+                  : ''}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setShowExportModal(true)}
-            className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-            title="Export candidate evaluation summaries and recruitment workflow audit logs as formatted PDF or CSV report"
-          >
-            <Download className="w-3.5 h-3.5 text-[#6743ee]" />
-            <span>Export HR Report</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setShowExportModal(true)}
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-2xs"
+              title="Export candidate evaluation summaries and recruitment workflow audit logs as formatted PDF or CSV report"
+            >
+              <Download className="w-3.5 h-3.5 text-[#6743ee] shrink-0" />
+              <span>Export HR Report</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2689,8 +2707,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           {/* 1. Candidate Pipeline List */}
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             {/* Pipeline Header & View Switcher */}
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
+            <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
                 <h2 className="text-sm font-semibold text-slate-900">
                   Candidate Pipeline{' '}
                   <span className="text-slate-400 font-normal tabular-nums">
@@ -2703,7 +2721,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
                 {activeCandidate && (
                   <button
                     type="button"

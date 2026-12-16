@@ -109,6 +109,7 @@ import {
   syncProblemBankToServerApi,
 } from './services/companyProblemBankService';
 import { buildLocalResumeInsights } from './services/localResumeInsights';
+import { deduplicateCandidates } from './services/candidateDedupe';
 
 function resolveCandidateStage(cand: Candidate): HiringStage {
   if (cand.stage) return cand.stage;
@@ -319,7 +320,19 @@ function AppContent() {
 
   // Workflow Data
   const [brief, setBrief] = useState<HiringBrief | null>(() => createInitialBrief());
-  const [candidates, setCandidates] = useState<Candidate[]>(SAMPLE_CANDIDATES);
+  const [candidates, setRawCandidates] = useState<Candidate[]>(() =>
+    deduplicateCandidates(SAMPLE_CANDIDATES)
+  );
+  const setCandidates: React.Dispatch<React.SetStateAction<Candidate[]>> = React.useCallback(
+    (updater) => {
+      setRawCandidates((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        return deduplicateCandidates(next);
+      });
+    },
+    []
+  );
+  const syncingPublicAppsRef = useRef<boolean>(false);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
     SAMPLE_CANDIDATES[2]?.candidate_id || SAMPLE_CANDIDATES[0]?.candidate_id || null
   );
@@ -874,6 +887,7 @@ function AppContent() {
 
   // Public Job Apply Link: Load published links & auto-screen new inbound applications
   const handleSyncPublicApplications = async (): Promise<number> => {
+    if (syncingPublicAppsRef.current) return 0;
     if (!permissions.canManageCandidates) {
       if (activeCompany?.companyId) {
         const jobsOnly = await loadCompanyPublicJobs(activeCompany.companyId).catch(() => []);
@@ -882,6 +896,7 @@ function AppContent() {
       return 0;
     }
 
+    syncingPublicAppsRef.current = true;
     const targetCompanyId = activeCompany?.companyId || LOCAL_PREVIEW_COMPANY_ID;
     setIsSyncingPublicApps(true);
     setPublicApplyError(null);
@@ -1050,6 +1065,7 @@ function AppContent() {
       );
       return 0;
     } finally {
+      syncingPublicAppsRef.current = false;
       setIsSyncingPublicApps(false);
     }
   };
