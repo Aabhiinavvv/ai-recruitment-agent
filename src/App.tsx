@@ -1,13 +1,20 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
-import { HiringWorkflowTab } from './components/HiringWorkflowTab';
-import { AIInterviewTab } from './components/AIInterviewTab';
-import { ArchitectureTab } from './components/ArchitectureTab';
+import { PipelinePage } from './pages/PipelinePage';
+import { AssessmentsPage } from './pages/AssessmentsPage';
+import { AgentsPage } from './pages/AgentsPage';
+import { TeamPage } from './pages/TeamPage';
+import {
+  APP_ROUTES,
+  buildAppRouteUrl,
+  resolvePageFromPathname,
+  resolveStageFromSearch,
+  type AppPageId,
+} from './services/appRoutes';
 import { FairnessModal } from './components/FairnessModal';
 import { ResumeToolsModal } from './components/ResumeToolsModal';
 import { GuestCandidatePortal } from './components/GuestCandidatePortal';
-import { CompanyAccountsTab } from './components/CompanyAccountsTab';
 import { InviteOnlySignInGate } from './components/InviteOnlySignInGate';
 import { PublicJobApplyPage } from './components/PublicJobApplyPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -294,9 +301,12 @@ function AppContent() {
     recordUsageMetric,
   } = useCompany();
 
-  const [activeTab, setActiveTab] = useState<
-    'workflow' | 'interview' | 'architecture' | 'company'
-  >('workflow');
+  const [activeTab, setActiveTab] = useState<AppPageId>(() =>
+    typeof window !== 'undefined' ? resolvePageFromPathname(window.location.pathname) : 'workflow'
+  );
+  const [pipelineStageFilter, setPipelineStageFilter] = useState<HiringStage | 'all'>(() =>
+    typeof window !== 'undefined' ? resolveStageFromSearch(window.location.search) : 'all'
+  );
   const [interviewViewModeRequest, setInterviewViewModeRequest] = useState<{
     mode:
       | 'recruiter_console'
@@ -308,6 +318,85 @@ function AppContent() {
       | 'compare_candidates';
     nonce: number;
   } | null>(null);
+
+  const navigateToPage = React.useCallback(
+    (
+      nextPage: AppPageId,
+      options?: { stageFilter?: HiringStage | 'all'; replace?: boolean }
+    ) => {
+      const resolvedPage: AppPageId =
+        effectiveRole === 'interviewer' && nextPage === 'architecture' ? 'workflow' : nextPage;
+      setActiveTab(resolvedPage);
+      const nextStage =
+        options?.stageFilter !== undefined
+          ? options.stageFilter
+          : resolvedPage === 'workflow'
+            ? pipelineStageFilter
+            : 'all';
+      if (options?.stageFilter !== undefined) {
+        setPipelineStageFilter(options.stageFilter);
+      }
+      if (typeof window !== 'undefined') {
+        const targetUrl = buildAppRouteUrl(
+          resolvedPage,
+          resolvedPage === 'workflow' ? nextStage : undefined
+        );
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (currentUrl !== targetUrl) {
+          if (options?.replace) {
+            window.history.replaceState({ page: resolvedPage }, '', targetUrl);
+          } else {
+            window.history.pushState({ page: resolvedPage }, '', targetUrl);
+          }
+        }
+        document.title = APP_ROUTES[resolvedPage].title;
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [effectiveRole, pipelineStageFilter]
+  );
+
+  const handlePipelineStageChange = React.useCallback(
+    (nextStage: HiringStage | 'all') => {
+      setPipelineStageFilter(nextStage);
+      if (activeTab !== 'workflow') {
+        navigateToPage('workflow', { stageFilter: nextStage });
+        return;
+      }
+      if (typeof window !== 'undefined') {
+        const targetUrl = buildAppRouteUrl('workflow', nextStage);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (currentUrl !== targetUrl) {
+          window.history.replaceState({ page: 'workflow' }, '', targetUrl);
+        }
+      }
+    },
+    [activeTab, navigateToPage]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const nextPage = resolvePageFromPathname(window.location.pathname);
+      const resolvedPage: AppPageId =
+        effectiveRole === 'interviewer' && nextPage === 'architecture' ? 'workflow' : nextPage;
+      setActiveTab(resolvedPage);
+      setPipelineStageFilter(resolveStageFromSearch(window.location.search));
+      document.title = APP_ROUTES[resolvedPage].title;
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [effectiveRole]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !user || !isRealCompanyActive) return;
+    const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+    if (cleanPath === '/') {
+      const canonical = buildAppRouteUrl('workflow', pipelineStageFilter);
+      window.history.replaceState({ page: 'workflow' }, '', canonical);
+    }
+    document.title = APP_ROUTES[activeTab].title;
+  }, [user?.uid, isRealCompanyActive, activeTab, pipelineStageFilter]);
 
   // AI settings
   const [provider, setProvider] = useState<'Groq' | 'Gemini'>('Gemini');
@@ -338,6 +427,20 @@ function AppContent() {
   );
   const selectedCandidate =
     candidates.find((c) => c.candidate_id === selectedCandidateId) || candidates[0] || null;
+  const stageCounts = React.useMemo(() => {
+    const counts: Record<HiringStage, number> = {
+      Screening: 0,
+      Technical: 0,
+      Interview: 0,
+      Offered: 0,
+      Rejected: 0,
+    };
+    candidates.forEach((cand) => {
+      const stage = resolveCandidateStage(cand);
+      counts[stage] = (counts[stage] || 0) + 1;
+    });
+    return counts;
+  }, [candidates]);
   const [outreachQueue, setOutreachQueue] = useState<OutreachDraft[]>(INITIAL_OUTREACH_QUEUE);
   const [events, setEvents] = useState<AuditEvent[]>(INITIAL_EVENTS);
   const [scheduledInterviews, setScheduledInterviews] = useState<ScheduledInterview[]>(() =>
@@ -1621,7 +1724,7 @@ function AppContent() {
   const handleLaunchOnlineInterview = (interview: ScheduledInterview) => {
     setSelectedCandidateId(interview.candidateId);
     setActiveScheduledSessionId(interview.id);
-    setActiveTab('interview');
+    navigateToPage('interview');
     appendAudit(
       'Recruiter',
       `Opened AI Online Interview Room for scheduled ${getFormatDisplayLabel(interview.format)}`,
@@ -1658,31 +1761,52 @@ function AppContent() {
             ? currentReports.map((r) => (r.id === feedback.id ? { ...r, ...feedback } : r))
             : [feedback, ...currentReports];
 
-        // Only Recruiters & Admins (never Interviewers) may update candidate stage or decisionStatus
-        let nextStage = c.stage;
-        let nextDecisionStatus = c.decision_status;
+        // Human decision gate: AI verdicts queue a pending stage recommendation and never advance stages automatically.
+        let pendingRecommendation = c.pending_stage_recommendation || null;
+        let nextHumanApproval = c.human_approval;
         if (permissions.canManageCandidates) {
-          if (isSystemAutopilot) {
-            if (feedback.overallRecommendation === 'Strong Hire') {
-              nextStage = 'Offered';
-              nextDecisionStatus = 'Hired by recruiter';
-            } else if (feedback.overallRecommendation === 'No Hire') {
-              nextStage = 'Rejected';
-              nextDecisionStatus = 'Not proceeding (recruiter decision)';
-            } else if (!nextStage || nextStage === 'Screening' || nextStage === 'Technical') {
-              nextStage = 'Interview';
-              nextDecisionStatus = 'Advanced by recruiter';
-            }
-          } else if (c.stage === 'Screening') {
-            nextStage = 'Interview';
+          const currentStage = c.stage || 'Screening';
+          let targetStage: Candidate['stage'] | null = null;
+          let targetDecisionStatus: Candidate['decision_status'] = 'Advanced by recruiter';
+          let targetRound: Candidate['current_round'] | undefined;
+
+          if (feedback.overallRecommendation === 'Strong Hire' && currentStage !== 'Offered') {
+            targetStage = 'Offered';
+            targetDecisionStatus = 'Hired by recruiter';
+            targetRound = 'hr';
+          } else if (feedback.overallRecommendation === 'No Hire' && currentStage !== 'Rejected') {
+            targetStage = 'Rejected';
+            targetDecisionStatus = 'Not proceeding (recruiter decision)';
+          } else if (
+            feedback.overallRecommendation !== 'No Hire' &&
+            (currentStage === 'Screening' || currentStage === 'Technical')
+          ) {
+            targetStage = 'Interview';
+            targetDecisionStatus = 'Advanced by recruiter';
+            targetRound = 'technical';
+          }
+
+          if (targetStage) {
+            pendingRecommendation = {
+              id: `rec-iv-${Date.now()}-${c.candidate_id}`,
+              recommendedStage: targetStage,
+              recommendedDecisionStatus: targetDecisionStatus,
+              recommendedRound: targetRound,
+              source: 'interview_verdict',
+              sourceLabel: feedback.roundName || 'AI Interview Verdict',
+              rationale: `Interview verdict "${feedback.overallRecommendation}" recommends moving ${c.name} from ${currentStage} to ${targetStage}. Recruiter click required.`,
+              verdict: feedback.overallRecommendation,
+              createdAt: new Date().toISOString(),
+            };
+            nextHumanApproval = { status: 'pending_approval' };
           }
         }
 
         return {
           ...c,
           interview_feedback_reports: updatedReports,
-          stage: nextStage,
-          decision_status: nextDecisionStatus,
+          pending_stage_recommendation: pendingRecommendation,
+          human_approval: nextHumanApproval,
         };
       })
     );
@@ -1819,15 +1943,40 @@ function AppContent() {
           ? existingReports.map((r) => (r.id === codingReportId ? feedbackEntry : r))
           : [feedbackEntry, ...existingReports];
 
-        let nextStage = c.stage;
-        let nextDecisionStatus = c.decision_status;
-        if (permissions.canManageCandidates && isSystemAutopilot) {
-          if (isCancelled) {
-            nextStage = 'Rejected';
-            nextDecisionStatus = 'Not proceeding (recruiter decision)';
-          } else if (arenaSummary.totalScore >= 72 && (!nextStage || nextStage === 'Screening' || nextStage === 'Technical')) {
-            nextStage = 'Interview';
-            nextDecisionStatus = 'Advanced by recruiter';
+        // Human decision gate: coding arena scores queue a pending stage recommendation instead of moving stages automatically.
+        let pendingRecommendation = c.pending_stage_recommendation || null;
+        let nextHumanApproval = c.human_approval;
+        if (permissions.canManageCandidates) {
+          const currentStage = c.stage || 'Screening';
+          if (isCancelled && currentStage !== 'Rejected') {
+            pendingRecommendation = {
+              id: `rec-code-${Date.now()}-${c.candidate_id}`,
+              recommendedStage: 'Rejected',
+              recommendedDecisionStatus: 'Not proceeding (recruiter decision)',
+              source: 'coding_arena',
+              sourceLabel: 'Live Coding Arena',
+              rationale: `Proctoring violation (${arenaSummary.cancellationReason || 'integrity policy'}). Recruiter click required before rejecting.`,
+              verdict: 'No Hire',
+              createdAt: new Date().toISOString(),
+            };
+            nextHumanApproval = { status: 'pending_approval' };
+          } else if (
+            !isCancelled &&
+            arenaSummary.totalScore >= 72 &&
+            (currentStage === 'Screening' || currentStage === 'Technical')
+          ) {
+            pendingRecommendation = {
+              id: `rec-code-${Date.now()}-${c.candidate_id}`,
+              recommendedStage: 'Interview',
+              recommendedDecisionStatus: 'Advanced by recruiter',
+              recommendedRound: 'technical',
+              source: 'coding_arena',
+              sourceLabel: 'Live Coding Arena',
+              rationale: `Scored ${arenaSummary.totalScore}/100 (${arenaSummary.solvedCount}/${arenaSummary.attemptedCount} solved). Recruiter click required before advancing to Interview.`,
+              verdict: feedbackEntry.overallRecommendation,
+              createdAt: new Date().toISOString(),
+            };
+            nextHumanApproval = { status: 'pending_approval' };
           }
         }
 
@@ -1842,10 +1991,10 @@ function AppContent() {
 
         return {
           ...c,
-          stage: nextStage,
-          decision_status: nextDecisionStatus,
           safety_warnings: nextSafetyWarnings,
           interview_feedback_reports: updatedReports,
+          pending_stage_recommendation: pendingRecommendation,
+          human_approval: nextHumanApproval,
           rounds: {
             ...c.rounds,
             coding: {
@@ -2006,7 +2155,7 @@ function AppContent() {
               setAutopilotActionsCount((n) => n + 1);
               appendAudit(
                 'Autopilot Watchdog',
-                `Auto-synced submitted guest interview & updated stage (${detail.feedbackReport.overallRecommendation}, Trust: ${detail.submission.integrity.trustIndex}%)`,
+                `Synced submitted guest interview & queued stage recommendation for recruiter review (${detail.feedbackReport.overallRecommendation}, Trust: ${detail.submission.integrity.trustIndex}%)`,
                 `${detail.candidateName} (${detail.candidateId})`
               );
             }
@@ -2050,6 +2199,163 @@ function AppContent() {
     }
   };
 
+  const handleHumanApprovalDecision = (
+    candidateId: string,
+    status: 'approved' | 'held' | 'rejected',
+    rationale?: string
+  ) => {
+    if (!permissions.canManageCandidates) return;
+    const reviewerLabel =
+      activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter';
+    const reviewedAt = new Date().toISOString();
+    const target = candidates.find((c) => c.candidate_id === candidateId);
+    if (!target) return;
+
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        let nextStage = c.stage || 'Screening';
+        let nextDecisionStatus = c.decision_status;
+        let nextRecruiterDecision = c.recruiter_decision;
+        let nextRecommendation = c.recommendation;
+
+        if (status === 'approved') {
+          nextRecruiterDecision = 'advance';
+          nextDecisionStatus = 'Advanced by recruiter';
+          nextRecommendation = 'Advance';
+          if (nextStage === 'Screening' || nextStage === 'Rejected') {
+            nextStage = 'Technical';
+          }
+        } else if (status === 'held') {
+          nextRecruiterDecision = 'hold';
+          nextDecisionStatus = 'Pending recruiter review';
+          nextRecommendation = 'Hold';
+        } else if (status === 'rejected') {
+          nextRecruiterDecision = 'reject';
+          nextDecisionStatus = 'Not proceeding (recruiter decision)';
+          nextRecommendation = 'Reject';
+          nextStage = 'Rejected';
+        }
+
+        return {
+          ...c,
+          stage: nextStage,
+          recruiter_decision: nextRecruiterDecision,
+          decision_status: nextDecisionStatus,
+          recommendation: nextRecommendation,
+          human_approval: {
+            status,
+            reviewerName: reviewerLabel,
+            reviewerRole: effectiveRole,
+            reviewedAt,
+            rationale,
+          },
+        };
+      })
+    );
+
+    appendAudit(
+      reviewerLabel,
+      `Human Approval Gate: ${status.toUpperCase()} candidate${rationale ? ` — ${rationale.slice(0, 80)}` : ''}`,
+      `${target.name} (${target.candidate_id})`
+    );
+  };
+
+  const handleApprovePendingStage = (candidateId: string) => {
+    if (!permissions.canManageCandidates) return;
+    const target = candidates.find((c) => c.candidate_id === candidateId);
+    const rec = target?.pending_stage_recommendation;
+    if (!target || !rec) return;
+
+    const reviewerLabel =
+      activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter';
+    const prevStage = resolveCandidateStage(target);
+    const nowIso = new Date().toISOString();
+
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        return {
+          ...c,
+          stage: rec.recommendedStage,
+          stage_entered_at: nowIso,
+          decision_status: rec.recommendedDecisionStatus,
+          recruiter_decision:
+            rec.recommendedStage === 'Rejected'
+              ? 'reject'
+              : rec.recommendedStage === 'Screening'
+                ? 'hold'
+                : 'advance',
+          current_round: rec.recommendedRound || c.current_round,
+          pending_stage_recommendation: null,
+          human_approval: {
+            status: rec.recommendedStage === 'Rejected' ? 'rejected' : 'approved',
+            reviewerName: reviewerLabel,
+            reviewerRole: effectiveRole,
+            reviewedAt: nowIso,
+            rationale: `Approved ${rec.sourceLabel} recommendation: ${prevStage} → ${rec.recommendedStage}.`,
+          },
+        };
+      })
+    );
+
+    setExecutedOrchestraDirectives((prev) =>
+      prev.map((d) =>
+        d.candidateId === candidateId
+          ? { ...d, pendingHumanApproval: false, approvalState: 'approved' }
+          : d
+      )
+    );
+
+    appendAudit(
+      reviewerLabel,
+      `Approved AI stage move: "${prevStage}" → "${rec.recommendedStage}" (${rec.sourceLabel})`,
+      `${target.name} (${candidateId})`
+    );
+  };
+
+  const handleDismissPendingStage = (candidateId: string) => {
+    if (!permissions.canManageCandidates) return;
+    const target = candidates.find((c) => c.candidate_id === candidateId);
+    const rec = target?.pending_stage_recommendation;
+    if (!target || !rec) return;
+
+    const reviewerLabel =
+      activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter';
+
+    setCandidates((prev) =>
+      prev.map((c) =>
+        c.candidate_id === candidateId
+          ? {
+              ...c,
+              pending_stage_recommendation: null,
+              human_approval: {
+                status: 'held',
+                reviewerName: reviewerLabel,
+                reviewerRole: effectiveRole,
+                reviewedAt: new Date().toISOString(),
+                rationale: `Dismissed AI recommendation to move to ${rec.recommendedStage}; kept in ${resolveCandidateStage(c)}.`,
+              },
+            }
+          : c
+      )
+    );
+
+    setExecutedOrchestraDirectives((prev) =>
+      prev.map((d) =>
+        d.candidateId === candidateId
+          ? { ...d, pendingHumanApproval: false, approvalState: 'dismissed' }
+          : d
+      )
+    );
+
+    appendAudit(
+      reviewerLabel,
+      `Dismissed AI stage recommendation to "${rec.recommendedStage}" (kept in "${resolveCandidateStage(target)}")`,
+      `${target.name} (${candidateId})`
+    );
+  };
+
   const handleRunMasterOrchestra = async () => {
     if (isRunningMasterOrchestra || candidates.length === 0) return;
     setIsRunningMasterOrchestra(true);
@@ -2085,32 +2391,39 @@ function AppContent() {
       let actionsAppliedCount =
         report.enrichedCandidateCount + report.codeVerifiedCount;
 
+      const prevStageByCandidateId = new Map<string, Candidate['stage']>();
+      const codingAssignedByCandidateId = new Map<string, boolean>();
+
       const updatedCandidates = report.enrichedCandidates.map((c) => {
         const dir = directiveMap.get(c.candidate_id);
         if (!dir) return c;
         const prevStage = resolveCandidateStage(c);
-        let nextDecisionStatus = c.decision_status;
-        let nextRecruiterDecision = c.recruiter_decision;
-        let nextRound = c.current_round;
+        prevStageByCandidateId.set(c.candidate_id, prevStage);
 
-        if (dir.targetStage === 'Offered') {
-          nextDecisionStatus = 'Hired by recruiter';
-          nextRecruiterDecision = 'advance';
-        } else if (dir.targetStage === 'Rejected') {
-          nextDecisionStatus = 'Not proceeding (recruiter decision)';
-          nextRecruiterDecision = 'reject';
-        } else if (dir.targetStage === 'Technical') {
-          nextDecisionStatus = 'Advanced by recruiter';
-          nextRecruiterDecision = 'advance';
-          nextRound = 'coding';
-        } else if (dir.targetStage === 'Interview') {
-          nextDecisionStatus = 'Advanced by recruiter';
-          nextRecruiterDecision = 'advance';
-          nextRound = 'technical';
-        }
+        // Human decision gate: never mutate stage, decision_status, or recruiter_decision from autopilot.
+        const stageChangedRecommendation = prevStage !== dir.targetStage;
+        const targetDecisionStatus: Candidate['decision_status'] =
+          dir.targetStage === 'Offered'
+            ? 'Hired by recruiter'
+            : dir.targetStage === 'Rejected'
+              ? 'Not proceeding (recruiter decision)'
+              : 'Advanced by recruiter';
+        const targetRound: Candidate['current_round'] | undefined =
+          dir.targetStage === 'Technical'
+            ? 'coding'
+            : dir.targetStage === 'Interview'
+              ? 'technical'
+              : dir.targetStage === 'Offered'
+                ? 'hr'
+                : undefined;
 
         let updatedRounds = c.rounds;
-        if (dir.assignCodingChallenge && !c.rounds?.coding?.challenge) {
+        const shouldAssignChallenge = Boolean(
+          dir.assignCodingChallenge && !c.rounds?.coding?.challenge
+        );
+        codingAssignedByCandidateId.set(c.candidate_id, shouldAssignChallenge);
+
+        if (shouldAssignChallenge) {
           const challenge = recruitmentAgent.generateCodingChallenge(
             activeBrief.job_title,
             'Medium'
@@ -2127,20 +2440,30 @@ function AppContent() {
           };
         }
 
-        if (
-          prevStage !== dir.targetStage ||
-          (dir.assignCodingChallenge && !c.rounds?.coding?.challenge)
-        ) {
+        if (stageChangedRecommendation || shouldAssignChallenge) {
           actionsAppliedCount += 1;
         }
 
         return {
           ...c,
-          stage: dir.targetStage,
-          decision_status: nextDecisionStatus,
-          recruiter_decision: nextRecruiterDecision,
-          current_round: nextRound,
+          stage: prevStage,
           rounds: updatedRounds,
+          pending_stage_recommendation: stageChangedRecommendation
+            ? {
+                id: `rec-orch-${Date.now()}-${c.candidate_id}`,
+                recommendedStage: dir.targetStage,
+                recommendedDecisionStatus: targetDecisionStatus,
+                recommendedRound: targetRound,
+                source: 'orchestrator' as const,
+                sourceLabel: '5-Stage AI Orchestra',
+                rationale: dir.rationale,
+                verdict: dir.action,
+                createdAt: new Date().toISOString(),
+              }
+            : c.pending_stage_recommendation || null,
+          human_approval: stageChangedRecommendation
+            ? { status: 'pending_approval' as const }
+            : c.human_approval,
         };
       });
 
@@ -2155,7 +2478,8 @@ function AppContent() {
       for (const dir of report.pipelineResult.candidateDirectives) {
         const cand = updatedCandidates.find((c) => c.candidate_id === dir.candidateId);
         if (!cand) continue;
-        const fromStage = resolveCandidateStage(cand);
+        const fromStage =
+          prevStageByCandidateId.get(cand.candidate_id) || resolveCandidateStage(cand);
 
         const existingActiveLink = guestInvites.find(
           (i) => i.candidateId === cand.candidate_id && i.status === 'active'
@@ -2200,6 +2524,8 @@ function AppContent() {
             d.type === (dir.outreachType === 'rejection' ? 'rejection' : 'progress')
         );
 
+        const pendingStageMove = fromStage !== dir.targetStage;
+
         if (
           dir.shouldQueueOutreach &&
           autopilotPolicy.autoDraftOutreach &&
@@ -2238,6 +2564,7 @@ function AppContent() {
 
           if (
             autopilotPolicy.autoSendGmailWhenConnected &&
+            !pendingStageMove &&
             gmailAccessToken &&
             isValidEmailAddress(cand.email)
           ) {
@@ -2277,10 +2604,12 @@ function AppContent() {
           toStage: dir.targetStage,
           action: dir.action,
           rationale: dir.rationale,
-          codingAssigned: Boolean(dir.assignCodingChallenge && !cand.rounds?.coding?.challenge),
+          codingAssigned: Boolean(codingAssignedByCandidateId.get(cand.candidate_id)),
           guestLinkUrl: mintedUrl,
           outreachQueued,
           gmailSent,
+          pendingHumanApproval: pendingStageMove,
+          approvalState: pendingStageMove ? 'pending' : undefined,
         });
       }
 
@@ -2293,7 +2622,7 @@ function AppContent() {
       setAutopilotActionsCount((n) => n + Math.max(1, actionsAppliedCount));
       appendAudit(
         'Master Agent Orchestra',
-        `Completed 5-stage connected orchestra (${report.totalDurationMs}ms, ${executionLogs.length} candidates routed, ${report.enrichedCandidateCount} enriched, ${report.codeVerifiedCount} code verified)`,
+        `Completed 5-stage connected orchestra (${report.totalDurationMs}ms, ${executionLogs.filter((l) => l.pendingHumanApproval).length} stage move(s) awaiting recruiter click, ${report.enrichedCandidateCount} enriched, ${report.codeVerifiedCount} code verified)`,
         activeBrief.job_title
       );
     } catch (err: unknown) {
@@ -2318,12 +2647,12 @@ function AppContent() {
     return () => clearTimeout(timer);
   }, [brief?.job_title, brief?.status, user?.uid, activeCompany?.companyId, actualRole]);
 
-  // Redirect Interviewer away from Agent Orchestra tab if role changes
+  // Redirect Interviewer away from Agent Orchestra page if role changes
   useEffect(() => {
     if (effectiveRole === 'interviewer' && activeTab === 'architecture') {
-      setActiveTab('workflow');
+      navigateToPage('workflow', { replace: true });
     }
-  }, [effectiveRole, activeTab]);
+  }, [effectiveRole, activeTab, navigateToPage]);
 
   // Enforce automatic retention purge once per company hydration when enabled
   useEffect(() => {
@@ -2623,7 +2952,7 @@ function AppContent() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f8fafc] text-slate-900">
+    <div className="min-h-screen flex flex-col bg-[#f4f6f9] text-slate-900">
       <Header
         brief={brief}
         candidateCount={candidates.length}
@@ -2636,14 +2965,17 @@ function AppContent() {
         companyName={activeCompany?.name || brief?.company_name}
         roleLabel={ROLE_DISPLAY_META[effectiveRole].label}
         pendingInvitesCount={pendingUserInvites.length}
-        onOpenCompanyAccounts={() => setActiveTab('company')}
+        onOpenCompanyAccounts={() => navigateToPage('company')}
         canResetDemoData={permissions.canResetDemoData}
+        activeTab={activeTab}
+        onSelectTab={(tab) => navigateToPage(tab)}
+        canViewArchitecture={effectiveRole !== 'interviewer'}
       />
 
-      <div className="flex-1 flex flex-col lg:flex-row max-w-7xl w-full mx-auto">
+      <div className="flex-1 flex flex-col lg:flex-row max-w-[1600px] w-full mx-auto">
         <Sidebar
           activeTab={activeTab}
-          setActiveTab={setActiveTab}
+          setActiveTab={(tab) => navigateToPage(tab)}
           provider={provider}
           setProvider={setProvider}
           model={model}
@@ -2660,9 +2992,15 @@ function AppContent() {
           userRole={effectiveRole}
           permissions={permissions}
           pendingInvitesCount={pendingUserInvites.length}
+          brief={brief}
+          companyName={activeCompany?.name || brief?.company_name}
+          stageCounts={stageCounts}
+          activeStageFilter={pipelineStageFilter}
+          onSelectStageFilter={handlePipelineStageChange}
+          totalCandidates={candidates.length}
         />
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto space-y-4">
+        <main className="flex-1 min-w-0 p-4 sm:p-6 overflow-y-auto space-y-5">
           {pendingUserInvites.length > 0 && activeTab !== 'company' && (
             <div className="max-w-6xl mx-auto px-4 py-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-950">
               <span>
@@ -2670,7 +3008,7 @@ function AppContent() {
               </span>
               <button
                 type="button"
-                onClick={() => setActiveTab('company')}
+                onClick={() => navigateToPage('company')}
                 className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg cursor-pointer"
               >
                 Review Invitation
@@ -2695,7 +3033,7 @@ function AppContent() {
           )}
 
           {activeTab === 'workflow' && (
-            <HiringWorkflowTab
+            <PipelinePage
               brief={brief}
               setBrief={setBrief}
               candidates={candidates}
@@ -2728,11 +3066,13 @@ function AppContent() {
               onDismissOrchestraErrorExternal={() => setOrchestraError(null)}
               executedDirectivesExternal={executedOrchestraDirectives}
               onRunMasterOrchestraExternal={handleRunMasterOrchestra}
-              onOpenOrchestraHub={() => setActiveTab('architecture')}
+              onOpenOrchestraHub={() => navigateToPage('architecture')}
+              onApprovePendingStage={handleApprovePendingStage}
+              onDismissPendingStage={handleDismissPendingStage}
               userRole={effectiveRole}
               permissions={permissions}
               assignedCandidateIds={activeMembership?.assignedCandidateIds || []}
-              onOpenCompanyAccounts={() => setActiveTab('company')}
+              onOpenCompanyAccounts={() => navigateToPage('company')}
               retentionDays={effectiveRetentionDays}
               onDeleteCandidates={(ids) => {
                 void handleDeleteCandidates(ids);
@@ -2757,13 +3097,19 @@ function AppContent() {
                   mode: 'problem_bank',
                   nonce: Date.now(),
                 });
-                setActiveTab('interview');
+                navigateToPage('interview');
               }}
+              externalStageFilter={pipelineStageFilter}
+              onExternalStageFilterChange={handlePipelineStageChange}
+              onOpenTalentSearch={() => navigateToPage('architecture')}
             />
           )}
 
           {activeTab === 'interview' && (
-            <AIInterviewTab
+            <AssessmentsPage
+              companyName={activeCompany?.name || brief?.company_name}
+              onNavigatePage={(page) => navigateToPage(page)}
+              canViewAgents={effectiveRole !== 'interviewer'}
               brief={brief}
               candidates={candidates}
               selectedCandidateId={selectedCandidateId}
@@ -2784,7 +3130,7 @@ function AppContent() {
               canScheduleInterviews={permissions.canScheduleInterviews}
               canSendOutreach={permissions.canSendOutreach}
               userRole={effectiveRole}
-              onOpenBilling={() => setActiveTab('company')}
+              onOpenBilling={() => navigateToPage('company')}
               companyId={activeCompany?.companyId || null}
               companyProblemBank={companyProblemBank}
               isLoadingProblemBank={isLoadingProblemBank}
@@ -2794,7 +3140,9 @@ function AppContent() {
           )}
 
           {activeTab === 'architecture' && effectiveRole !== 'interviewer' && (
-            <ArchitectureTab
+            <AgentsPage
+              companyName={activeCompany?.name || brief?.company_name}
+              onNavigatePage={(page) => navigateToPage(page)}
               healthReport={agentMeshHealth}
               isTestingAgents={isTestingAgents}
               onRunDiagnosticsTest={handleRunAgentsTest}
@@ -2807,19 +3155,35 @@ function AppContent() {
               brief={brief}
               guestInvites={guestInvites}
               isGmailConnected={Boolean(gmailAccessToken)}
-              onNavigateTab={(tab) => setActiveTab(tab)}
+              onNavigateTab={(tab) => navigateToPage(tab)}
               onOpenCompareCandidates={() => {
                 setInterviewViewModeRequest({
                   mode: 'compare_candidates',
                   nonce: Date.now(),
                 });
-                setActiveTab('interview');
+                navigateToPage('interview');
               }}
+              userRole={effectiveRole}
+              canManageCandidates={permissions.canManageCandidates}
+              reviewerName={
+                activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter'
+              }
+              idToken={idToken}
+              companyId={activeCompany?.companyId || null}
+              onHumanApprovalDecision={handleHumanApprovalDecision}
+              onSelectCandidateForReview={(candId) => {
+                setSelectedCandidateId(candId);
+                navigateToPage('workflow');
+              }}
+              onAppendAudit={appendAudit}
             />
           )}
 
           {activeTab === 'company' && (
-            <CompanyAccountsTab
+            <TeamPage
+              companyName={activeCompany?.name || brief?.company_name}
+              roleLabel={ROLE_DISPLAY_META[effectiveRole].label}
+              onNavigatePage={(page) => navigateToPage(page)}
               brief={brief}
               candidates={candidates}
               scheduledInterviewsCount={scheduledInterviews.length}

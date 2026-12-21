@@ -384,6 +384,7 @@ export interface Candidate {
   ats_score?: number;
   ats_analysis?: ResumeATSBreakdown;
   stage_dwell_times?: Partial<Record<HiringStage, number>>;
+  stage_entered_at?: string;
   interview_feedback_reports?: InterviewRoundFeedback[];
   custom_tags?: string[];
   processed_at?: string;
@@ -398,6 +399,92 @@ export interface Candidate {
   pilot_demographic_group?: string;
   retention_days?: number;
   retention_expires_at?: string;
+  experience_years_num?: number;
+  resume_versions?: ResumeVersionRecord[];
+  evidence_claims?: ResumeEvidenceClaim[];
+  human_approval?: HumanApprovalRecord;
+  pending_stage_recommendation?: PendingStageRecommendation | null;
+}
+
+export interface PendingStageRecommendation {
+  id: string;
+  recommendedStage: HiringStage;
+  recommendedDecisionStatus: CandidateDecisionStatus;
+  recommendedRound?: RoundType;
+  source: 'autopilot_intake' | 'orchestrator' | 'interview_verdict' | 'coding_arena' | 'guest_portal';
+  sourceLabel: string;
+  rationale: string;
+  verdict?: string;
+  createdAt: string;
+}
+
+export interface ResumeEvidenceClaim {
+  claimId: string;
+  claimType: 'skill' | 'experience' | 'role' | 'education';
+  canonicalValue: string;
+  rawMention: string;
+  lineNumber: number;
+  section: string;
+  quote: string;
+  confidence: number;
+}
+
+export interface ResumeVersionRecord {
+  version: number;
+  sha256: string;
+  fileName?: string;
+  uploadedAt: string;
+  uploadedBy: string;
+  sourceChannel: 'upload' | 'paste' | 'bulk' | 'public_apply' | 'seed';
+  overallScore: number;
+  skillsCount: number;
+  addedSkills: string[];
+  removedSkills: string[];
+  resumeText: string;
+}
+
+export interface HumanApprovalRecord {
+  status: 'pending_approval' | 'approved' | 'held' | 'rejected';
+  reviewerName?: string;
+  reviewerRole?: string;
+  reviewedAt?: string;
+  rationale?: string;
+}
+
+export interface TalentSearchAgentLogEntry {
+  stepNumber: number;
+  agentId:
+    | 'master_orchestrator'
+    | 'job_analysis'
+    | 'resume_parsing'
+    | 'semantic_search'
+    | 'screening'
+    | 'ranking'
+    | 'audit';
+  agentName: string;
+  responsibility: string;
+  technology: string;
+  status: 'completed' | 'fallback_completed' | 'warning';
+  durationMs: number;
+  inputSummary: string;
+  outputSummary: string;
+  itemsIn: number;
+  itemsOut: number;
+}
+
+export interface TalentSearchFeedbackItem {
+  feedbackId: string;
+  queryKey: string;
+  queryText: string;
+  candidateId: string;
+  candidateName: string;
+  verdict: 'relevant' | 'irrelevant';
+  reason?: string;
+  rankPosition?: number;
+  matchScore?: number;
+  reviewerName: string;
+  reviewerRole: string;
+  createdAt: string;
 }
 
 export type ATSTier = 'Excellent' | 'Strong' | 'Moderate' | 'Needs Optimization';

@@ -281,19 +281,36 @@ export async function completeGuestInviteSubmission(params: {
           ? currentCand.interview_feedback_reports
           : [];
         const withoutDup = prevReports.filter((r) => r.id !== params.candidateFeedback.id);
-        const nextStage =
-          currentCand.stage === 'Screening' ? 'Interview' : currentCand.stage || 'Interview';
+        const currentStage = currentCand.stage || 'Screening';
+        const needsStageReview = currentStage === 'Screening';
+        const pendingRec = needsStageReview
+          ? {
+              id: `rec-guest-${Date.now()}-${existing.candidateId}`,
+              recommendedStage: 'Interview' as const,
+              recommendedDecisionStatus: 'Advanced by recruiter' as const,
+              recommendedRound: 'technical' as const,
+              source: 'guest_portal' as const,
+              sourceLabel: 'Guest Portal Submission',
+              rationale: `Completed guest interview (${params.candidateFeedback.overallRecommendation}). Recruiter click required before moving from ${currentStage} to Interview.`,
+              verdict: params.candidateFeedback.overallRecommendation,
+              createdAt: new Date().toISOString(),
+            }
+          : currentCand.pending_stage_recommendation || null;
 
         const updatedPayload: Candidate = {
           ...currentCand,
-          stage: nextStage,
+          stage: currentStage,
           interview_feedback_reports: [params.candidateFeedback, ...withoutDup],
+          pending_stage_recommendation: pendingRec,
+          human_approval: needsStageReview
+            ? { status: 'pending_approval' }
+            : currentCand.human_approval,
         };
 
         await db
           .update(candidates)
           .set({
-            stage: nextStage,
+            stage: currentStage,
             payload: updatedPayload,
             updatedAt: new Date(),
           })

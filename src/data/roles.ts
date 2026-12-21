@@ -635,5 +635,510 @@ Education: B.S. in Computer Science, UIUC (2020)`,
     memory_consent: true,
     custom_tags: ["Internal"],
     processed_at: "2026-11-11T08:20:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6104",
+    name: "Elena Rostova",
+    email: "elena.rostova@example.com",
+    phone: "+1-555-019-4104",
+    role: "Senior Backend Engineer",
+    location: "Seattle, WA",
+    experience_years: "6 years",
+    experience_years_num: 6,
+    resume_text: `Elena Rostova - Senior Backend & Distributed Systems Engineer
+Summary: 6 years building high-throughput Python microservices, FastAPI backends, and AWS cloud infrastructure.
+Skills: Python, FastAPI, PostgreSQL, pgvector, AWS, EKS, RDS, S3, Docker, Kubernetes, Redis, Kafka
+Experience:
+- Senior Backend Engineer at ScaleGrid Cloud (2022-Present): Designed Python FastAPI ingestion services on AWS EKS serving 45k req/sec with PostgreSQL and Redis.
+- Backend Engineer at DataBridge Systems (2020-2022): Migrated monolithic APIs to AWS ECS and RDS with automated Terraform infrastructure and Kafka event streams.
+Education: M.S. in Computer Science, University of Washington (2020)`,
+    resume_profile: "Senior Backend Engineer with 6 years in Python, FastAPI, PostgreSQL, Kafka, and AWS EKS/RDS.",
+    overall_score: 91,
+    stage: 'Technical',
+    recruiter_decision: 'advance',
+    decision_status: 'Advanced by recruiter',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 93, experience: 92, education: 88, projects: 90, domain: 91, communication: 89 },
+    dimension_evidence: {
+      technical: "Deep production mastery of Python, FastAPI, PostgreSQL, and AWS EKS/RDS.",
+      experience: "6 years across distributed cloud and backend services.",
+      education: "M.S. in Computer Science.",
+      projects: "45k req/sec Python FastAPI platform on AWS.",
+      domain: "High-throughput APIs and event-driven cloud backends.",
+      communication: "Clear architectural articulation."
+    },
+    skill_scores: { "Python": 10, "FastAPI": 9, "AWS": 9, "PostgreSQL": 9, "Docker": 9, "Kubernetes": 8, "Redis": 8, "Kafka": 8 },
+    strengths: ["6 years Python backend architecture", "Deep AWS EKS, RDS, and S3 production ownership"],
+    missing_skills: [],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: ["High Priority"],
+    processed_at: "2026-11-12T09:10:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6105",
+    name: "Liam O'Connor",
+    email: "liam.oconnor@example.com",
+    phone: "+1-555-019-4105",
+    role: "Staff Cloud & AI Platform Engineer",
+    location: "Austin, TX",
+    experience_years: "7 years",
+    experience_years_num: 7,
+    resume_text: `Liam O'Connor - Staff Cloud & AI Platform Engineer
+Summary: 7 years architecting scalable Python backend platforms, AWS SageMaker ML pipelines, and multi-region Kubernetes clusters.
+Skills: Python, AWS, SageMaker, AWS Lambda, Bedrock, Terraform, Kubernetes, Docker, PostgreSQL, CI/CD
+Experience:
+- Staff Platform Engineer at VertexScale (2021-Present): Built internal Python SDKs and AWS SageMaker + Bedrock inference clusters with Terraform and Kubernetes.
+- Cloud Software Engineer at NetPulse (2019-2021): Operated serverless AWS Lambda ETL workers and PostgreSQL analytics shards in Python.
+Education: B.S. in Electrical & Computer Engineering, UT Austin (2019)`,
+    resume_profile: "Staff Cloud & AI Platform Engineer with 7 years in Python, AWS SageMaker/Bedrock/Lambda, and Kubernetes.",
+    overall_score: 94,
+    stage: 'Interview',
+    recruiter_decision: 'advance',
+    decision_status: 'Advanced by recruiter',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 95, experience: 96, education: 86, projects: 93, domain: 94, communication: 91 },
+    dimension_evidence: {
+      technical: "End-to-end Python + AWS SageMaker, Bedrock, Lambda, and Terraform depth.",
+      experience: "7 years leading platform and ML infrastructure teams.",
+      education: "B.S. ECE from UT Austin.",
+      projects: "Multi-region AWS SageMaker inference clusters.",
+      domain: "Cloud-native AI infrastructure.",
+      communication: "Executive-ready clarity."
+    },
+    skill_scores: { "Python": 10, "AWS": 10, "Kubernetes": 9, "Terraform": 9, "PostgreSQL": 8, "Docker": 9, "MLOps": 9 },
+    strengths: ["7 years production Python & AWS architecture", "Strong Terraform and SageMaker multi-region scaling"],
+    missing_skills: [],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'technical',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'verified', reference: 'verified' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: ["Fast Track"],
+    processed_at: "2026-11-12T10:15:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6106",
+    name: "Aisha Patel",
+    email: "aisha.patel@example.com",
+    phone: "+1-555-019-4106",
+    role: "Applied AI & RAG Engineer",
+    location: "New York, NY",
+    experience_years: "4.5 years",
+    experience_years_num: 4.5,
+    resume_text: `Aisha Patel - Applied AI & RAG Systems Engineer
+Summary: 4.5 years developing enterprise LLM agents, hybrid vector search, and Python FastAPI services deployed on AWS.
+Skills: Python, LangChain, LangGraph, RAG, PyTorch, PostgreSQL, pgvector, FastAPI, AWS, ECS, S3, Bedrock
+Experience:
+- Senior AI Engineer at LexiCore AI (2023-Present): Engineered multi-agent RAG workflows with LangGraph, PostgreSQL pgvector, and AWS Bedrock on AWS ECS.
+- Machine Learning Engineer at FinSight (2021-2023): Deployed Python NLP extraction APIs on AWS Lambda and S3 processing 1.2M filings/month.
+Education: M.S. in Data Science, NYU (2021)`,
+    resume_profile: "Applied AI Engineer with 4.5 years specializing in Python, LangGraph, pgvector, FastAPI, and AWS Bedrock/ECS.",
+    overall_score: 90,
+    stage: 'Technical',
+    recruiter_decision: 'advance',
+    decision_status: 'Advanced by recruiter',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 92, experience: 87, education: 90, projects: 92, domain: 91, communication: 88 },
+    dimension_evidence: {
+      technical: "Strong hybrid RAG, LangGraph, pgvector, FastAPI, and AWS Bedrock stack.",
+      experience: "4.5 years shipping production NLP and agentic AI systems.",
+      education: "M.S. in Data Science, NYU.",
+      projects: "1.2M filings/month AWS NLP extraction pipeline.",
+      domain: "Enterprise LLM & retrieval grounding.",
+      communication: "Structured and concise."
+    },
+    skill_scores: { "Python": 10, "LLM & RAG": 10, "AWS": 9, "FastAPI": 9, "PostgreSQL": 9, "PyTorch": 8, "NLP": 9 },
+    strengths: ["Hands-on LangGraph multi-agent orchestration", "PostgreSQL pgvector + AWS ECS production scale"],
+    missing_skills: [],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: ["Domain Specialist"],
+    processed_at: "2026-11-12T11:30:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6107",
+    name: "David Kim",
+    email: "david.kim@example.com",
+    phone: "+1-555-019-4107",
+    role: "Senior Data & ML Platform Engineer",
+    location: "San Jose, CA",
+    experience_years: "5 years",
+    experience_years_num: 5,
+    resume_text: `David Kim - Senior Data & ML Platform Engineer
+Summary: 5 years building distributed Python data pipelines, Spark ETL workflows, and cloud data warehouses on AWS.
+Skills: Python, Apache Spark, Airflow, SQL, PostgreSQL, AWS, S3, EC2, RDS, Docker, Snowflake
+Experience:
+- Senior Data Engineer at TelemetryOps (2022-Present): Built PySpark and Airflow pipelines ingesting 18TB/day into AWS S3 and Snowflake.
+- Data Software Engineer at MetricFlow (2020-2022): Automated Python feature stores backed by AWS RDS PostgreSQL and Docker workers.
+Education: B.S. in Computer Science, UC San Diego (2020)`,
+    resume_profile: "Senior Data & ML Platform Engineer with 5 years in Python, PySpark, Airflow, PostgreSQL, and AWS S3/EC2/RDS.",
+    overall_score: 85,
+    stage: 'Screening',
+    recruiter_decision: 'advance',
+    decision_status: 'Advanced by recruiter',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 87, experience: 86, education: 84, projects: 85, domain: 84, communication: 84 },
+    dimension_evidence: {
+      technical: "Strong Python, Spark, Airflow, SQL, and AWS S3/RDS mastery.",
+      experience: "5 years operating large-scale cloud data ingestion.",
+      education: "B.S. in Computer Science, UC San Diego.",
+      projects: "18TB/day PySpark pipeline on AWS.",
+      domain: "Data engineering and ML feature stores.",
+      communication: "Clear technical explanations."
+    },
+    skill_scores: { "Python": 9, "Spark": 9, "AWS": 9, "PostgreSQL": 8, "SQL": 9, "Docker": 8, "Snowflake": 8 },
+    strengths: ["5 years Python data pipelines", "High-volume AWS S3 + Spark architecture"],
+    missing_skills: ["Kubernetes"],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: [],
+    processed_at: "2026-11-12T12:00:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6108",
+    name: "Sofia Morales",
+    email: "sofia.morales@example.com",
+    phone: "+1-555-019-4108",
+    role: "Backend & Distributed Systems Engineer",
+    location: "Chicago, IL",
+    experience_years: "5.5 years",
+    experience_years_num: 5.5,
+    resume_text: `Sofia Morales - Senior Python Backend Engineer
+Summary: 5.5 years designing fault-tolerant backend services in Python, Django, FastAPI, Kafka, and AWS cloud environments.
+Skills: Python, Django, FastAPI, REST API, PostgreSQL, Redis, Kafka, AWS, EC2, RDS, S3, Docker
+Experience:
+- Senior Backend Engineer at PayPulse (2021-Present): Architected idempotent billing microservices in Python Django and FastAPI on AWS EC2 and RDS.
+- Software Engineer at FleetTrack (2020-2021): Built real-time Kafka consumers and Redis caching tiers hosted on AWS.
+Education: B.S. in Software Engineering, University of Michigan (2020)`,
+    resume_profile: "Backend engineer with 5.5 years in Python, Django, FastAPI, Kafka, PostgreSQL, and AWS EC2/RDS.",
+    overall_score: 88,
+    stage: 'Screening',
+    recruiter_decision: 'advance',
+    decision_status: 'Advanced by recruiter',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 90, experience: 89, education: 85, projects: 87, domain: 88, communication: 89 },
+    dimension_evidence: {
+      technical: "Solid Python, Django, FastAPI, Kafka, Redis, and AWS backend stack.",
+      experience: "5.5 years in distributed payments and fleet telemetry backends.",
+      education: "B.S. Software Engineering, UMich.",
+      projects: "Idempotent billing microservices on AWS.",
+      domain: "High-reliability distributed APIs.",
+      communication: "Strong cross-functional communicator."
+    },
+    skill_scores: { "Python": 9, "Django": 9, "FastAPI": 8, "AWS": 9, "PostgreSQL": 9, "Kafka": 8, "Redis": 8, "Docker": 8 },
+    strengths: ["5.5 years fault-tolerant Python services", "Production AWS EC2, RDS, and Kafka fluency"],
+    missing_skills: [],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: ["Referred"],
+    processed_at: "2026-11-12T13:15:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6109",
+    name: "Noah Takahashi",
+    email: "noah.takahashi@example.com",
+    phone: "+1-555-019-4109",
+    role: "Senior MLOps Architect",
+    location: "San Francisco, CA",
+    experience_years: "6 years",
+    experience_years_num: 6,
+    resume_text: `Noah Takahashi - Senior MLOps & Cloud Infrastructure Architect
+Summary: 6 years operationalizing PyTorch and LLM models using Python, Kubernetes, Triton Inference Server, and AWS.
+Skills: Python, MLOps, Kubernetes, Docker, AWS, SageMaker, EKS, S3, PyTorch, CI/CD, Terraform
+Experience:
+- Senior MLOps Architect at TensorCloud (2022-Present): Managed multi-GPU Kubernetes (AWS EKS) clusters serving low-latency PyTorch models with Triton and MLflow.
+- DevOps & ML Engineer at VisionWorks (2019-2022): Built automated CI/CD model training workflows on AWS SageMaker and S3 in Python.
+Education: M.S. in Computer Science, UCLA (2019)`,
+    resume_profile: "Senior MLOps Architect with 6 years in Python, Kubernetes, AWS EKS/SageMaker, PyTorch, and CI/CD.",
+    overall_score: 92,
+    stage: 'Interview',
+    recruiter_decision: 'advance',
+    decision_status: 'Advanced by recruiter',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 94, experience: 92, education: 89, projects: 91, domain: 93, communication: 88 },
+    dimension_evidence: {
+      technical: "Expert Kubernetes, AWS EKS/SageMaker, Triton, and Python automation.",
+      experience: "6 years production MLOps and GPU cluster reliability.",
+      education: "M.S. CS, UCLA.",
+      projects: "Multi-GPU AWS EKS model serving platform.",
+      domain: "ML infrastructure & observability.",
+      communication: "Clear architectural documentation."
+    },
+    skill_scores: { "Python": 9, "MLOps": 10, "AWS": 10, "Kubernetes": 10, "Docker": 9, "PyTorch": 8, "Terraform": 8, "CI/CD": 9 },
+    strengths: ["6 years production MLOps & GPU Kubernetes", "AWS SageMaker + EKS deployment authority"],
+    missing_skills: [],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'technical',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'pending', reference: 'verified' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: ["High Priority"],
+    processed_at: "2026-11-12T14:20:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6110",
+    name: "Maya Lin",
+    email: "maya.lin@example.com",
+    phone: "+1-555-019-4110",
+    role: "Backend API & Cloud Engineer",
+    location: "Boston, MA",
+    experience_years: "4 years",
+    experience_years_num: 4,
+    resume_text: `Maya Lin - Backend API & Serverless Cloud Engineer
+Summary: 4 years crafting Python REST APIs, FastAPI services, and serverless AWS architectures.
+Skills: Python, FastAPI, Flask, PostgreSQL, DynamoDB, AWS, AWS Lambda, S3, Docker, Pytest, REST API
+Experience:
+- Backend Software Engineer at MedStream Labs (2022-Present): Built HIPAA-compliant FastAPI services using AWS Lambda, DynamoDB, S3, and PostgreSQL.
+- Python Developer at CivicData (2021-2022): Maintained Flask APIs, automated Pytest suites, and containerized services with Docker.
+Education: B.S. in Computer Science, Boston University (2021)`,
+    resume_profile: "Backend API Engineer with 4 years in Python, FastAPI, Flask, PostgreSQL, and AWS Lambda/DynamoDB/S3.",
+    overall_score: 83,
+    stage: 'Screening',
+    recruiter_decision: 'hold',
+    decision_status: 'Pending recruiter review',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 85, experience: 81, education: 82, projects: 83, domain: 82, communication: 85 },
+    dimension_evidence: {
+      technical: "Solid Python, FastAPI, PostgreSQL, and serverless AWS stack.",
+      experience: "4 years backend API engineering.",
+      education: "B.S. CS, Boston University.",
+      projects: "HIPAA-compliant FastAPI + AWS Lambda platform.",
+      domain: "Cloud APIs & compliance.",
+      communication: "Detailed and organized."
+    },
+    skill_scores: { "Python": 9, "FastAPI": 9, "Flask": 8, "AWS": 8, "PostgreSQL": 8, "Docker": 8, "Testing": 8 },
+    strengths: ["4 years serverless AWS + Python APIs", "Strong automated testing discipline"],
+    missing_skills: ["Kubernetes"],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'pending', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: [],
+    processed_at: "2026-11-12T15:00:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6111",
+    name: "Lucas Bernard",
+    email: "lucas.bernard@example.com",
+    phone: "+1-555-019-4111",
+    role: "AI Infrastructure Engineer",
+    location: "New York, NY",
+    experience_years: "3.5 years",
+    experience_years_num: 3.5,
+    resume_text: `Lucas Bernard - AI Infrastructure & Distributed Python Engineer
+Summary: 3.5 years scaling Python training jobs, Ray clusters, and containerized PyTorch services on AWS EC2 and S3.
+Skills: Python, PyTorch, Ray, Docker, Kubernetes, AWS, EC2, S3, FastAPI, Machine Learning
+Experience:
+- AI Infrastructure Engineer at SynthCompute (2023-Present): Orchestrated Ray distributed workers on AWS EC2 GPU instances backed by S3 artifact stores.
+- Junior ML Engineer at SignalCraft (2021-2023): Developed Python training scripts and Dockerized FastAPI inference endpoints.
+Education: B.S. in Computer Science, Cornell University (2021)`,
+    resume_profile: "AI Infrastructure Engineer with 3.5 years in Python, PyTorch, Ray, Docker, Kubernetes, and AWS EC2/S3.",
+    overall_score: 82,
+    stage: 'Screening',
+    recruiter_decision: 'hold',
+    decision_status: 'Pending recruiter review',
+    recommendation: 'Advance',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 84, experience: 79, education: 86, projects: 82, domain: 81, communication: 81 },
+    dimension_evidence: {
+      technical: "Strong Python, PyTorch, Ray, and AWS EC2/S3 cluster tooling.",
+      experience: "3.5 years in AI compute orchestration.",
+      education: "B.S. CS, Cornell University.",
+      projects: "Distributed Ray clusters on AWS EC2.",
+      domain: "AI infrastructure & GPU job scheduling.",
+      communication: "Clear and concise."
+    },
+    skill_scores: { "Python": 9, "PyTorch": 8, "AWS": 8, "Docker": 8, "Kubernetes": 7, "FastAPI": 8, "MLOps": 8 },
+    strengths: ["3.5 years Python & Ray distributed compute", "AWS EC2/S3 GPU infrastructure experience"],
+    missing_skills: [],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'pending', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: [],
+    processed_at: "2026-11-12T16:10:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6112",
+    name: "Hannah Brooks",
+    email: "hannah.brooks@example.com",
+    phone: "+1-555-019-4112",
+    role: "Cloud Backend Developer",
+    location: "Denver, CO",
+    experience_years: "3.2 years",
+    experience_years_num: 3.2,
+    resume_text: `Hannah Brooks - Cloud Backend Developer
+Summary: 3.2 years developing Python Django backends, REST APIs, and AWS cloud storage pipelines.
+Skills: Python, Django, REST API, PostgreSQL, AWS, RDS, S3, Pytest, CI/CD
+Experience:
+- Cloud Backend Developer at Trailhead Tech (2022-Present): Maintained Python Django services integrated with AWS RDS PostgreSQL and S3 media pipelines.
+- Associate Backend Engineer at PeakOps (2021-2022): Wrote REST endpoints and automated Pytest regression suites.
+Education: B.S. in Informatics, University of Colorado (2021)`,
+    resume_profile: "Cloud Backend Developer with 3.2 years in Python, Django, PostgreSQL, and AWS RDS/S3.",
+    overall_score: 78,
+    stage: 'Screening',
+    recruiter_decision: 'hold',
+    decision_status: 'Pending recruiter review',
+    recommendation: 'Hold',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 79, experience: 76, education: 78, projects: 77, domain: 78, communication: 82 },
+    dimension_evidence: {
+      technical: "Competent Python, Django, PostgreSQL, and AWS RDS/S3 engineer.",
+      experience: "3.2 years backend engineering experience.",
+      education: "B.S. Informatics.",
+      projects: "AWS RDS + S3 media pipeline backend.",
+      domain: "SaaS cloud backends.",
+      communication: "Clear documentation."
+    },
+    skill_scores: { "Python": 8, "Django": 8, "AWS": 8, "PostgreSQL": 8, "REST API": 8, "Testing": 8 },
+    strengths: ["Meets 3+ yrs Python & AWS baseline", "Solid Django + PostgreSQL testing habits"],
+    missing_skills: ["Kubernetes", "Docker"],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'pending', education: 'pending', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: [],
+    processed_at: "2026-11-12T17:05:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6113",
+    name: "Ethan Cole",
+    email: "ethan.cole@example.com",
+    phone: "+1-555-019-4113",
+    role: "Junior Python & Cloud Developer",
+    location: "Atlanta, GA",
+    experience_years: "1.5 years",
+    experience_years_num: 1.5,
+    resume_text: `Ethan Cole - Junior Python & Cloud Developer
+Summary: 1.5 years building Python FastAPI microservices and deploying small workloads to AWS S3 and EC2.
+Skills: Python, FastAPI, AWS, S3, EC2, Docker, SQL
+Experience:
+- Junior Backend Developer at LaunchPad Labs (2024-Present): Built internal Python FastAPI dashboards backed by AWS S3 and SQLite/PostgreSQL.
+Education: B.S. in Computer Science, Georgia State University (2024)`,
+    resume_profile: "Junior Python developer with 1.5 years experience in FastAPI, AWS S3/EC2, and Docker.",
+    overall_score: 68,
+    stage: 'Screening',
+    recruiter_decision: 'hold',
+    decision_status: 'Pending recruiter review',
+    recommendation: 'Hold',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 74, experience: 54, education: 76, projects: 70, domain: 66, communication: 74 },
+    dimension_evidence: {
+      technical: "Good foundational Python, FastAPI, and AWS S3 familiarity.",
+      experience: "1.5 years total industry experience (below senior/3+ yr threshold).",
+      education: "B.S. CS (2024).",
+      projects: "Internal FastAPI + AWS S3 dashboards.",
+      domain: "Early-career backend engineering.",
+      communication: "Eager and clear."
+    },
+    skill_scores: { "Python": 8, "FastAPI": 7, "AWS": 7, "Docker": 6, "SQL": 7 },
+    strengths: ["FastAPI + AWS S3 hands-on exposure"],
+    missing_skills: ["3+ Years Production Experience", "Kubernetes"],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'pending', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: [],
+    processed_at: "2026-11-12T17:40:00.000Z"
+  },
+  {
+    candidate_id: "CAN-6114",
+    name: "Chloe Martin",
+    email: "chloe.martin@example.com",
+    phone: "+1-555-019-4114",
+    role: "Senior Frontend Architect",
+    location: "Remote",
+    experience_years: "6 years",
+    experience_years_num: 6,
+    resume_text: `Chloe Martin - Senior Frontend & Design Systems Architect
+Summary: 6 years architecting high-performance TypeScript, React, Next.js, and Tailwind CSS web applications.
+Skills: TypeScript, JavaScript, React, Tailwind CSS, REST API, Testing
+Experience:
+- Senior Frontend Architect at PixelCraft (2021-Present): Led migration to React 19, TypeScript strict mode, and accessible design systems.
+- Frontend Engineer at BrightWeb (2019-2021): Built real-time collaborative editors in TypeScript and Redux.
+Education: B.A. in Interactive Media, NYU (2019)`,
+    resume_profile: "Senior Frontend Architect with 6 years in TypeScript, React, Next.js, and Tailwind CSS.",
+    overall_score: 79,
+    stage: 'Screening',
+    recruiter_decision: 'hold',
+    decision_status: 'Pending recruiter review',
+    recommendation: 'Hold',
+    safety_warnings: [],
+    review_flags: [],
+    dimension_scores: { technical: 88, experience: 86, education: 80, projects: 85, domain: 65, communication: 90 },
+    dimension_evidence: {
+      technical: "Strong TypeScript, React, Next.js, and design systems expertise.",
+      experience: "6 years frontend architecture.",
+      education: "B.A. Interactive Media.",
+      projects: "Accessible enterprise design system.",
+      domain: "Frontend engineering.",
+      communication: "Excellent UI/UX collaboration."
+    },
+    skill_scores: { "TypeScript": 10, "React": 10, "Tailwind CSS": 9, "JavaScript": 10, "Testing": 8 },
+    strengths: ["6 years TypeScript & React architecture", "Design systems ownership"],
+    missing_skills: ["Python", "AWS"],
+    detailed_weaknesses: [],
+    digital_profile_sources: [],
+    current_round: 'coding',
+    rounds: {},
+    verification_checks: { identity: 'verified', employment: 'verified', education: 'verified', criminal: 'pending', reference: 'pending' },
+    document_validation: { resume: { label: "Redacted Resume Profile", status: 'verified' } },
+    memory_consent: true,
+    custom_tags: [],
+    processed_at: "2026-11-12T18:00:00.000Z"
   }
 ];

@@ -40,6 +40,8 @@ export interface ExecutedDirectiveLogItem {
   guestLinkUrl?: string;
   outreachQueued: boolean;
   gmailSent: boolean;
+  pendingHumanApproval?: boolean;
+  approvalState?: 'pending' | 'approved' | 'dismissed';
 }
 
 interface AutonomousCommandCenterProps {
@@ -63,6 +65,10 @@ interface AutonomousCommandCenterProps {
   onTestAllAgents?: () => void;
   masterReport?: MasterOrchestraRunReport | null;
   onOpenOrchestraHub?: () => void;
+  canManageCandidates?: boolean;
+  pendingRecommendationsCount?: number;
+  onApprovePendingStage?: (candidateId: string) => void;
+  onDismissPendingStage?: (candidateId: string) => void;
 }
 
 export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = ({
@@ -86,6 +92,10 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
   onTestAllAgents,
   masterReport,
   onOpenOrchestraHub,
+  canManageCandidates = true,
+  pendingRecommendationsCount = 0,
+  onApprovePendingStage,
+  onDismissPendingStage,
 }) => {
   const [showPolicies, setShowPolicies] = useState<boolean>(false);
   const [showReportDetails, setShowReportDetails] = useState<boolean>(true);
@@ -110,58 +120,63 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
     agentMeshHealth?.agents.filter((a) => a.status === 'healthy').length ?? 0;
 
   return (
-    <section className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-2xs">
+    <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
       {/* Top Command Bar */}
-      <div className="px-5 py-3.5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+      <div className="px-4 py-3 bg-[#0F172A] text-white flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div className="flex items-start sm:items-center gap-3 min-w-0">
           <div
-            className={`p-2 rounded-xl shrink-0 ${
+            className={`p-2 rounded-md shrink-0 ${
               isSystemAutopilot
-                ? 'bg-[#6743ee] text-white shadow-sm'
-                : 'bg-slate-700 text-slate-300'
+                ? 'bg-[#0D7A5F] text-white'
+                : 'bg-slate-800 text-slate-300'
             }`}
           >
-            <Bot className="w-5 h-5" />
+            <Bot className="w-4 h-4" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-bold text-white">
-                Master Multi-Agent Orchestra
+              <h2 className="text-xs font-bold tracking-tight text-white">
+                AI Agent Pipeline Orchestra
               </h2>
               <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
                   isSystemAutopilot
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
-                    : 'bg-slate-700 text-slate-300 border-slate-600'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
                 }`}
               >
-                {isSystemAutopilot ? 'Autonomous Mode ON' : 'Supervised Mode'}
+                {isSystemAutopilot ? 'Autopilot Active' : 'Manual Mode'}
               </span>
               {agentMeshHealth && (
                 <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border tabular-nums ${
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border tabular-nums ${
                     agentMeshHealth.overallStatus === 'all_operational'
-                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                      ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/35'
                       : agentMeshHealth.overallStatus === 'fallback_active'
-                        ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
-                        : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                        ? 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+                        : 'bg-rose-500/15 text-rose-200 border-rose-500/35'
                   }`}
                 >
                   {agentMeshHealth.overallStatus === 'all_operational'
-                    ? `${healthyLiveCount}/${totalAgentsCount} Agents Live`
+                    ? `${healthyLiveCount}/${totalAgentsCount} Agents Healthy`
                     : agentMeshHealth.overallStatus === 'fallback_active'
-                      ? `${totalAgentsCount} Agents Connected · Fallback Active`
-                      : `${totalAgentsCount} Agents · Check Health`}
+                      ? `${totalAgentsCount} Agents · Fallback`
+                      : `${totalAgentsCount} Agents · Check`}
+                </span>
+              )}
+              {pendingRecommendationsCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40 tabular-nums">
+                  {pendingRecommendationsCount} Awaiting Recruiter Click
                 </span>
               )}
               {guestInvites.filter((g) => g.status === 'active').length > 0 && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/25 text-indigo-200 border border-indigo-400/30 tabular-nums">
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-800 text-emerald-300 border border-slate-700 tabular-nums">
                   {guestInvites.filter((g) => g.status === 'active').length} Live Guest Links
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-slate-300 mt-0.5">
-              Connects all 10 agents end-to-end: Resume Intelligence → Node VM Code Verifier → Pipeline &amp; Guest Portal → Comparison Committee &amp; Gmail Follow-Up.
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              AI prepares analysis, coding challenges &amp; stage recommendations. Every stage change requires an explicit recruiter click.
             </p>
           </div>
         </div>
@@ -224,7 +239,7 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
             type="button"
             onClick={onRunFullSystemAutopilot}
             disabled={isRunning || candidateCount === 0}
-            className="px-4 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm disabled:opacity-60 cursor-pointer whitespace-nowrap"
+            className="px-3.5 py-1.5 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded-md text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer whitespace-nowrap"
           >
             {isRunning ? (
               <>
@@ -234,7 +249,7 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
             ) : (
               <>
                 <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Conduct Master Orchestra</span>
+                <span>Run Orchestra</span>
               </>
             )}
           </button>
@@ -254,7 +269,7 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
             <span>
               <strong className="block text-slate-800">Auto-Triage Uploads</strong>
               <span className="text-[10px] text-slate-500">
-                Screen, advance &amp; assign coding on upload
+                Screen, assign coding &amp; recommend stage (click required)
               </span>
             </span>
           </label>
@@ -316,7 +331,7 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
             <span>
               <strong className="block text-slate-800">Guest Result Watchdog</strong>
               <span className="text-[10px] text-slate-500">
-                Sync submitted interviews &amp; advance stage
+                Sync submitted interviews &amp; queue stage review
               </span>
             </span>
           </label>
@@ -501,87 +516,125 @@ export const AutonomousCommandCenter: React.FC<AutonomousCommandCenterProps> = (
                 ))}
               </div>
 
-              {/* Candidate-by-Candidate Directives Executed */}
+              {/* Candidate-by-Candidate Recommendations & Prep */}
               {executedDirectives.length > 0 && (
                 <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-bold text-slate-800 flex items-center gap-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                      Autonomous Candidate Actions Executed ({executedDirectives.length})
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                      AI Stage Recommendations &amp; Prep ({executedDirectives.length})
                     </span>
                     <span className="text-[10px] text-slate-500">
-                      JD Readiness: {effectivePipelineResult.jdAudit.headline}
+                      Human Decision Gate: recruiter click required to move stages · JD: {effectivePipelineResult.jdAudit.headline}
                     </span>
                   </div>
-                  <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
-                    {executedDirectives.map((item) => (
-                      <div
-                        key={item.candidateId}
-                        className="px-4 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs hover:bg-slate-50/70"
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-bold text-slate-900">
-                              {item.candidateName}
-                            </span>
-                            <span className="font-mono text-[10px] text-slate-400">
-                              {item.candidateId}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-                              {item.fromStage === item.toStage
-                                ? `Stage: ${item.toStage}`
-                                : `${item.fromStage} → ${item.toStage}`}
-                            </span>
-                            {item.codingAssigned && (
-                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                Coding Challenge Assigned
+                  <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                    {executedDirectives.map((item) => {
+                      const isAwaitingClick =
+                        Boolean(item.pendingHumanApproval) && item.approvalState !== 'approved' && item.approvalState !== 'dismissed';
+                      return (
+                        <div
+                          key={item.candidateId}
+                          className="px-4 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs hover:bg-slate-50/70"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-slate-900">
+                                {item.candidateName}
                               </span>
-                            )}
-                            {item.gmailSent ? (
-                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 flex items-center gap-1">
-                                <CheckCircle2 className="w-3 h-3" />
-                                Sent via Gmail
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {item.candidateId}
                               </span>
-                            ) : item.outreachQueued ? (
-                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 flex items-center gap-1">
-                                <Mail className="w-3 h-3" />
-                                Outreach Queued
+                              <span className="text-[11px] font-medium text-slate-700">
+                                {item.fromStage === item.toStage
+                                  ? `Stage: ${item.toStage}`
+                                  : item.approvalState === 'approved'
+                                    ? `Moved: ${item.fromStage} → ${item.toStage}`
+                                    : item.approvalState === 'dismissed'
+                                      ? `Kept in ${item.fromStage}`
+                                      : `Suggested: ${item.fromStage} → ${item.toStage}`}
                               </span>
-                            ) : null}
-                          </div>
-                          <p className="text-[11px] text-slate-600">{item.rationale}</p>
-                        </div>
-
-                        {item.guestLinkUrl && (
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <a
-                              href={item.guestLinkUrl}
-                              className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-[#6743ee] border border-indigo-200 text-[11px] font-semibold flex items-center gap-1"
-                            >
-                              <Link2 className="w-3 h-3" />
-                              <span>Open Guest Portal</span>
-                            </a>
-                            <button
-                              type="button"
-                              onClick={() => handleCopy(item.guestLinkUrl!)}
-                              className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                            >
-                              {copiedUrl === item.guestLinkUrl ? (
-                                <>
-                                  <Check className="w-3 h-3 text-emerald-600" />
-                                  <span>Copied</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3 h-3" />
-                                  <span>Copy</span>
-                                </>
+                              {isAwaitingClick && (
+                                <span className="text-[11px] font-semibold text-amber-700">
+                                  · Recruiter click required
+                                </span>
                               )}
-                            </button>
+                              {item.approvalState === 'approved' && (
+                                <span className="text-[11px] font-semibold text-[#0D7A5F]">
+                                  · Approved
+                                </span>
+                              )}
+                              {item.codingAssigned && (
+                                <span className="text-[11px] text-slate-600">
+                                  · Coding draft ready
+                                </span>
+                              )}
+                              {item.gmailSent ? (
+                                <span className="text-[11px] font-medium text-emerald-700 inline-flex items-center gap-1">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Sent via Gmail
+                                </span>
+                              ) : item.outreachQueued ? (
+                                <span className="text-[11px] font-medium text-slate-600 inline-flex items-center gap-1">
+                                  <Mail className="w-3 h-3" />
+                                  Draft Queued
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="text-[11px] text-slate-600">{item.rationale}</p>
                           </div>
-                        )}
-                      </div>
-                    ))}
+
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {isAwaitingClick && canManageCandidates && onApprovePendingStage && (
+                              <button
+                                type="button"
+                                onClick={() => onApprovePendingStage(item.candidateId)}
+                                className="px-2.5 py-1 rounded-md bg-[#0D7A5F] hover:bg-[#095E49] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer"
+                              >
+                                Approve → {item.toStage}
+                              </button>
+                            )}
+                            {isAwaitingClick && canManageCandidates && onDismissPendingStage && (
+                              <button
+                                type="button"
+                                onClick={() => onDismissPendingStage(item.candidateId)}
+                                className="px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                              >
+                                Keep in {item.fromStage}
+                              </button>
+                            )}
+                            {item.guestLinkUrl && (
+                              <>
+                                <a
+                                  href={item.guestLinkUrl}
+                                  className="px-2.5 py-1 rounded-md bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Link2 className="w-3 h-3" />
+                                  <span>Guest Portal</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(item.guestLinkUrl!)}
+                                  className="px-2 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                                >
+                                  {copiedUrl === item.guestLinkUrl ? (
+                                    <>
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      <span>Copy</span>
+                                    </>
+                                  )}
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

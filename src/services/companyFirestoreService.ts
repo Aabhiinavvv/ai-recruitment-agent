@@ -104,6 +104,13 @@ function compactCandidatePayload(cand: Candidate): Record<string, unknown> {
     consent_scope: cand.consent_scope || null,
     retention_days: cand.retention_days ?? null,
     retention_expires_at: cand.retention_expires_at || null,
+    experience_years_num: cand.experience_years_num ?? null,
+    human_approval: cand.human_approval || null,
+    pending_stage_recommendation: cand.pending_stage_recommendation || null,
+    resume_versions: (cand.resume_versions || []).slice(-5).map((v) => ({
+      ...v,
+      resumeText: clampStr(v.resumeText, 2500),
+    })),
     interview_feedback_reports: (cand.interview_feedback_reports || []).slice(-5),
   });
 }

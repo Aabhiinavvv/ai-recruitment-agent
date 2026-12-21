@@ -78,6 +78,13 @@ import {
   runSideBySideComparisonAgentWithGemini,
 } from './src/services/geminiDebriefFollowUpAgent.ts';
 import { runAgentMeshDiagnostics } from './src/services/agentOrchestraDiagnostics.ts';
+import {
+  executeSevenAgentTalentSearch,
+  listExecutionLogsHistory,
+  listTalentSearchFeedback,
+  recordTalentSearchFeedback,
+  runTalentEvaluationFramework,
+} from './src/services/talentSearchAgents.ts';
 import type {
   GuestAnswerRecord,
   GuestConsentRecord,
@@ -974,6 +981,143 @@ async function startServer() {
         'POST /api/ai/autopilot-orchestrator',
         error,
         'Failed to run Multi-Agent Pipeline Orchestrator.'
+      );
+    }
+  });
+
+  app.post('/api/ai/talent-search', async (req, res) => {
+    try {
+      const {
+        queryText,
+        candidates,
+        brief,
+        explicitTopK,
+        explicitMinYears,
+        explicitRequiredSkills,
+        strictMandatoryFilter,
+      } = req.body || {};
+
+      if (!Array.isArray(candidates)) {
+        res.status(400).json({ error: 'candidates array is required for 7-agent talent search.' });
+        return;
+      }
+
+      const result = await executeSevenAgentTalentSearch({
+        queryText: typeof queryText === 'string' ? queryText.slice(0, 800) : '',
+        candidates,
+        brief: brief || null,
+        explicitTopK:
+          typeof explicitTopK === 'number' && Number.isFinite(explicitTopK)
+            ? Math.max(1, Math.min(50, explicitTopK))
+            : undefined,
+        explicitMinYears:
+          typeof explicitMinYears === 'number' && Number.isFinite(explicitMinYears)
+            ? Math.max(0, Math.min(30, explicitMinYears))
+            : undefined,
+        explicitRequiredSkills: Array.isArray(explicitRequiredSkills)
+          ? explicitRequiredSkills.map((s) => String(s)).filter(Boolean).slice(0, 20)
+          : undefined,
+        strictMandatoryFilter:
+          typeof strictMandatoryFilter === 'boolean' ? strictMandatoryFilter : true,
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `7-Agent Talent Search ("${result.parsedQuery.rawQuery.slice(0, 80)}") -> ${result.returnedCount}/${result.totalPoolCount} matched`,
+        subject: result.parsedQuery.roleFocus || 'Talent Search',
+        metadata: {
+          runId: result.runId,
+          eligibleCount: result.eligibleCount,
+          filteredOutCount: result.filteredOutCount,
+          evidenceGrounding: result.auditSummary.evidenceGroundingRatePercent,
+        },
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/talent-search',
+        error,
+        'Failed to execute 7-agent talent search.'
+      );
+    }
+  });
+
+  app.get('/api/ai/talent-search/logs', (_req, res) => {
+    res.json({ runs: listExecutionLogsHistory() });
+  });
+
+  app.get('/api/ai/talent-search/feedback', (req, res) => {
+    const queryKey = typeof req.query?.queryKey === 'string' ? req.query.queryKey : undefined;
+    res.json({ feedback: listTalentSearchFeedback(queryKey) });
+  });
+
+  app.post('/api/ai/talent-search/feedback', (req, res) => {
+    const {
+      queryKey,
+      queryText,
+      candidateId,
+      candidateName,
+      verdict,
+      reason,
+      rankPosition,
+      matchScore,
+      reviewerName,
+      reviewerRole,
+    } = req.body || {};
+
+    if (
+      typeof queryKey !== 'string' ||
+      !queryKey.trim() ||
+      typeof candidateId !== 'string' ||
+      !candidateId.trim() ||
+      (verdict !== 'relevant' && verdict !== 'irrelevant')
+    ) {
+      res.status(400).json({ error: 'queryKey, candidateId, and verdict (relevant/irrelevant) are required.' });
+      return;
+    }
+
+    const saved = recordTalentSearchFeedback({
+      queryKey: queryKey.trim().slice(0, 64),
+      queryText: typeof queryText === 'string' ? queryText.trim().slice(0, 400) : '',
+      candidateId: candidateId.trim().slice(0, 64),
+      candidateName: typeof candidateName === 'string' ? candidateName.trim().slice(0, 120) : candidateId,
+      verdict,
+      reason: typeof reason === 'string' ? reason.trim().slice(0, 240) : undefined,
+      rankPosition: typeof rankPosition === 'number' ? rankPosition : undefined,
+      matchScore: typeof matchScore === 'number' ? matchScore : undefined,
+      reviewerName: typeof reviewerName === 'string' && reviewerName.trim() ? reviewerName.trim().slice(0, 100) : 'Recruiter',
+      reviewerRole: typeof reviewerRole === 'string' && reviewerRole.trim() ? reviewerRole.trim().slice(0, 40) : 'recruiter',
+    });
+
+    void recordServerRouteAudit(req, {
+      category: 'candidate_decision',
+      action: `Recorded search relevance feedback (${verdict}) for ${saved.candidateName}`,
+      subject: saved.candidateId,
+    });
+
+    res.json({ feedback: saved });
+  });
+
+  app.post('/api/ai/talent-search/evaluate', async (req, res) => {
+    try {
+      const { candidates, brief } = req.body || {};
+      if (!Array.isArray(candidates)) {
+        res.status(400).json({ error: 'candidates array is required to run evaluation framework.' });
+        return;
+      }
+      const report = await runTalentEvaluationFramework({
+        candidates,
+        brief: brief || null,
+      });
+      res.json(report);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/talent-search/evaluate',
+        error,
+        'Failed to run talent evaluation framework.'
       );
     }
   });

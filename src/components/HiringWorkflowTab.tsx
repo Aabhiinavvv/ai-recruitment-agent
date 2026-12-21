@@ -110,10 +110,31 @@ import {
   ListOrdered,
   Globe,
   Code2,
+  Columns2,
+  ArrowRight,
+  Clock,
+  Bot,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { BulkResumeShortlistPanel } from './BulkResumeShortlistPanel';
 import { PublicApplyLinkPanel } from './PublicApplyLinkPanel';
 import type { PublicJobApplication, PublicJobPosting } from '../services/publicJobApplyService';
+import { ATSStageFunnelBar } from './ATSStageFunnelBar';
+import {
+  HIRING_STAGE_BLUEPRINTS,
+  STAGE_BLUEPRINT_MAP,
+  loadStageBlueprintConfig,
+  saveStageBlueprintConfig,
+  getNextProgressionStage,
+  getStageSlaMetrics,
+  type StageBlueprintConfig,
+} from '../services/stageAutomationBlueprint';
+import {
+  extractExperienceYearsFromResume,
+  extractResumeEvidenceClaims,
+  upsertCandidateWithVersioning,
+} from '../services/evidenceTaxonomyEngine';
 
 interface HiringWorkflowTabProps {
   brief: HiringBrief | null;
@@ -173,6 +194,11 @@ interface HiringWorkflowTabProps {
   onPreviewPublicJobLink?: (companyId: string, jobSlug: string) => void;
   problemBankCount?: number;
   onOpenProblemBank?: () => void;
+  externalStageFilter?: HiringStage | 'all';
+  onExternalStageFilterChange?: (stage: HiringStage | 'all') => void;
+  onOpenTalentSearch?: () => void;
+  onApprovePendingStage?: (candidateId: string) => void;
+  onDismissPendingStage?: (candidateId: string) => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -248,6 +274,11 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   onPreviewPublicJobLink,
   problemBankCount = 0,
   onOpenProblemBank,
+  externalStageFilter,
+  onExternalStageFilterChange,
+  onOpenTalentSearch,
+  onApprovePendingStage,
+  onDismissPendingStage,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
   const { checkQuota, recordUsageMetric } = useCompany();
@@ -336,13 +367,49 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [selectedCustomTag, setSelectedCustomTag] = useState<string | null>(null);
 
   // Pipeline View Mode & Intake Mode
-  const [pipelineViewMode, setPipelineViewMode] = useState<'list' | 'shortlist' | 'kanban' | 'heatmap' | 'compare'>('list');
+  const [pipelineViewMode, setPipelineViewMode] = useState<'split' | 'kanban' | 'list' | 'shortlist' | 'heatmap' | 'compare'>('split');
+  const [blueprintConfig, setBlueprintConfig] = useState<StageBlueprintConfig>(() =>
+    loadStageBlueprintConfig()
+  );
+  const [lastAgentStageEvent, setLastAgentStageEvent] = useState<{
+    candidateName: string;
+    stage: HiringStage;
+    summary: string;
+  } | null>(null);
   const [intakeMode, setIntakeMode] = useState<'bulk' | 'single'>('bulk');
   const [lastBulkBatchIds, setLastBulkBatchIds] = useState<string[]>([]);
   const quickResumeInputRef = useRef<HTMLInputElement | null>(null);
   const singleQuickResumeInputRef = useRef<HTMLInputElement | null>(null);
   const singleFormFileInputRef = useRef<HTMLInputElement | null>(null);
   const resumeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (externalStageFilter === undefined) return;
+    setStatusFilter(externalStageFilter);
+    if (externalStageFilter !== 'all') {
+      setWorkspaceSection('pipeline');
+    }
+  }, [externalStageFilter]);
+
+  const handleStageFilterChange = (nextFilter: string) => {
+    setStatusFilter(nextFilter);
+    if (
+      onExternalStageFilterChange &&
+      (nextFilter === 'all' ||
+        nextFilter === 'Screening' ||
+        nextFilter === 'Technical' ||
+        nextFilter === 'Interview' ||
+        nextFilter === 'Offered' ||
+        nextFilter === 'Rejected')
+    ) {
+      onExternalStageFilterChange(nextFilter);
+    }
+  };
+
+  const handleUpdateBlueprintConfig = (next: StageBlueprintConfig) => {
+    setBlueprintConfig(next);
+    saveStageBlueprintConfig(next);
+  };
 
   // Overflow menus & tag input
   const [openMoreMenuId, setOpenMoreMenuId] = useState<string | null>(null);
@@ -507,7 +574,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       return;
     }
 
-    let advancedCount = 0;
+    let recommendedCount = 0;
     let guestLinksMinted = 0;
     let draftsQueued = 0;
 
@@ -515,22 +582,38 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       const atsScore =
         cand.ats_score ?? getCandidateATSScore(cand, activeBrief).overall_ats_score;
       const topScore = Math.max(cand.overall_score, atsScore);
+      const currentStage = getCandidateStage(cand);
 
       if (topScore >= cutoffScore) {
-        advancedCount += 1;
+        recommendedCount += 1;
         const challenge =
           cand.rounds?.coding?.challenge ||
           recruitmentAgent.generateCodingChallenge(activeBrief.job_title, 'Medium');
 
+        // Human decision gate: queue stage move recommendation instead of advancing automatically.
         setCandidates((prev) =>
           prev.map((c) => {
             if (c.candidate_id !== cand.candidate_id) return c;
             return {
               ...c,
-              stage: 'Technical',
-              recruiter_decision: 'advance',
-              decision_status: 'Advanced by recruiter',
-              current_round: 'coding',
+              pending_stage_recommendation:
+                currentStage !== 'Technical'
+                  ? {
+                      id: `rec-intake-${Date.now()}-${cand.candidate_id}`,
+                      recommendedStage: 'Technical',
+                      recommendedDecisionStatus: 'Advanced by recruiter',
+                      recommendedRound: 'coding',
+                      source: 'autopilot_intake',
+                      sourceLabel: 'Auto-Triage Intake',
+                      rationale: `Score ${topScore}% meets ${cutoffScore}% cutoff. Click Approve to move from ${currentStage} to Technical.`,
+                      verdict: 'Advance',
+                      createdAt: new Date().toISOString(),
+                    }
+                  : c.pending_stage_recommendation || null,
+              human_approval:
+                currentStage !== 'Technical'
+                  ? { status: 'pending_approval' }
+                  : c.human_approval,
               rounds: {
                 ...c.rounds,
                 coding: {
@@ -572,7 +655,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               `${cand.name} (${cand.candidate_id})`
             );
           } catch {
-            // Do not fail intake if GEMINI_API_KEY is absent; continue stage progression cleanly
+            // Do not fail intake if GEMINI_API_KEY is absent; continue queueing recommendation cleanly
           }
         }
 
@@ -592,8 +675,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             ? `${emailRes.body}\n\nDirect Guest Interview Room Link (valid 48h):\n${guestPortalUrl}`
             : emailRes.body;
 
-          await dispatchDraftOrSendGmail(
-            cand,
+          // Keep as draft until recruiter approves stage move
+          setOutreachQueue((prev) => [
             {
               id: `draft-auto-${Date.now()}-${cand.candidate_id}`,
               type: 'progress',
@@ -612,19 +695,35 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               status: 'Draft — not sent or scheduled',
               delivery_channel: 'queue',
             },
-            'autopilot_shortlist'
-          );
+            ...prev,
+          ]);
           draftsQueued += 1;
         }
       } else if (cand.overall_score < Math.max(40, cutoffScore - 15) && atsScore < cutoffScore) {
+        recommendedCount += 1;
+        // Human decision gate: never reject automatically; queue pending recommendation.
         setCandidates((prev) =>
           prev.map((c) => {
             if (c.candidate_id !== cand.candidate_id) return c;
             return {
               ...c,
-              stage: 'Rejected',
-              recruiter_decision: 'reject',
-              decision_status: 'Not proceeding (recruiter decision)',
+              pending_stage_recommendation:
+                currentStage !== 'Rejected'
+                  ? {
+                      id: `rec-intake-rej-${Date.now()}-${cand.candidate_id}`,
+                      recommendedStage: 'Rejected',
+                      recommendedDecisionStatus: 'Not proceeding (recruiter decision)',
+                      source: 'autopilot_intake',
+                      sourceLabel: 'Auto-Triage Cutoff Review',
+                      rationale: `Match ${cand.overall_score}% and ATS ${atsScore}% are below ${cutoffScore}% cutoff. Click Approve to reject or Keep to review manually.`,
+                      verdict: 'Reject',
+                      createdAt: new Date().toISOString(),
+                    }
+                  : c.pending_stage_recommendation || null,
+              human_approval:
+                currentStage !== 'Rejected'
+                  ? { status: 'pending_approval' }
+                  : c.human_approval,
             };
           })
         );
@@ -638,8 +737,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             tone: 'constructive',
             includeTalentPoolNote: true,
           });
-          await dispatchDraftOrSendGmail(
-            cand,
+          setOutreachQueue((prev) => [
             {
               id: `draft-auto-rej-${Date.now()}-${cand.candidate_id}`,
               type: 'rejection',
@@ -654,18 +752,18 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               status: 'Draft — not sent or scheduled',
               delivery_channel: 'queue',
             },
-            'autopilot_cutoff_filter'
-          );
+            ...prev,
+          ]);
           draftsQueued += 1;
         }
       }
     }
 
-    const totalActions = advancedCount + guestLinksMinted + draftsQueued;
+    const totalActions = recommendedCount + guestLinksMinted + draftsQueued;
     if (totalActions > 0) {
       onIncrementAutopilotActions?.(totalActions);
       setRecentAutoActionsNotice(
-        `Autopilot processed ${newCandidates.length} new candidate(s): ${advancedCount} advanced to Technical, ${guestLinksMinted} live Guest Portal link(s) minted, ${draftsQueued} outreach item(s) prepared.`
+        `Autopilot reviewed ${newCandidates.length} candidate(s): ${recommendedCount} stage recommendation(s) queued for recruiter click, ${guestLinksMinted} Guest Portal link(s) minted, ${draftsQueued} draft(s) saved.`
       );
       setTimeout(() => setRecentAutoActionsNotice(null), 9000);
     }
@@ -726,34 +824,38 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       const executionLogs: ExecutedDirectiveLogItem[] = [];
       let actionsAppliedCount = 0;
 
-      // 2. Apply candidate stage transitions & coding challenge assignments cleanly
+      // 2. Queue candidate stage recommendations & assign coding challenge drafts (no silent stage moves)
+      const prevStageMap = new Map<string, HiringStage>();
+      const codingAssignedMap = new Map<string, boolean>();
+      candidates.forEach((c) => prevStageMap.set(c.candidate_id, getCandidateStage(c)));
+
       setCandidates((prev) =>
         prev.map((c) => {
           const dir = directiveMap.get(c.candidate_id);
           if (!dir) return c;
           const prevStage = getCandidateStage(c);
-          let nextDecisionStatus = c.decision_status;
-          let nextRecruiterDecision = c.recruiter_decision;
-          let nextRound = c.current_round;
-
-          if (dir.targetStage === 'Offered') {
-            nextDecisionStatus = 'Hired by recruiter';
-            nextRecruiterDecision = 'advance';
-          } else if (dir.targetStage === 'Rejected') {
-            nextDecisionStatus = 'Not proceeding (recruiter decision)';
-            nextRecruiterDecision = 'reject';
-          } else if (dir.targetStage === 'Technical') {
-            nextDecisionStatus = 'Advanced by recruiter';
-            nextRecruiterDecision = 'advance';
-            nextRound = 'coding';
-          } else if (dir.targetStage === 'Interview') {
-            nextDecisionStatus = 'Advanced by recruiter';
-            nextRecruiterDecision = 'advance';
-            nextRound = 'technical';
-          }
+          const stageChangePending = prevStage !== dir.targetStage;
+          const targetDecisionStatus: Candidate['decision_status'] =
+            dir.targetStage === 'Offered'
+              ? 'Hired by recruiter'
+              : dir.targetStage === 'Rejected'
+                ? 'Not proceeding (recruiter decision)'
+                : 'Advanced by recruiter';
+          const targetRound: Candidate['current_round'] | undefined =
+            dir.targetStage === 'Technical'
+              ? 'coding'
+              : dir.targetStage === 'Interview'
+                ? 'technical'
+                : dir.targetStage === 'Offered'
+                  ? 'hr'
+                  : undefined;
 
           let updatedRounds = c.rounds;
-          if (dir.assignCodingChallenge && !c.rounds?.coding?.challenge) {
+          const shouldAssignChallenge = Boolean(
+            dir.assignCodingChallenge && !c.rounds?.coding?.challenge
+          );
+          codingAssignedMap.set(c.candidate_id, shouldAssignChallenge);
+          if (shouldAssignChallenge) {
             const challenge = recruitmentAgent.generateCodingChallenge(
               activeBrief.job_title,
               'Medium'
@@ -770,17 +872,30 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             };
           }
 
-          if (prevStage !== dir.targetStage || (dir.assignCodingChallenge && !c.rounds?.coding?.challenge)) {
+          if (stageChangePending || shouldAssignChallenge) {
             actionsAppliedCount += 1;
           }
 
           return {
             ...c,
-            stage: dir.targetStage,
-            decision_status: nextDecisionStatus,
-            recruiter_decision: nextRecruiterDecision,
-            current_round: nextRound,
+            stage: prevStage,
             rounds: updatedRounds,
+            pending_stage_recommendation: stageChangePending
+              ? {
+                  id: `rec-orch-${Date.now()}-${c.candidate_id}`,
+                  recommendedStage: dir.targetStage,
+                  recommendedDecisionStatus: targetDecisionStatus,
+                  recommendedRound: targetRound,
+                  source: 'orchestrator',
+                  sourceLabel: 'Multi-Agent Orchestrator',
+                  rationale: dir.rationale,
+                  verdict: dir.action,
+                  createdAt: new Date().toISOString(),
+                }
+              : c.pending_stage_recommendation || null,
+            human_approval: stageChangePending
+              ? { status: 'pending_approval' }
+              : c.human_approval,
           };
         })
       );
@@ -870,26 +985,33 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             delivery_channel: 'queue',
           };
 
-          gmailSent = await dispatchDraftOrSendGmail(
-            cand,
-            draftObj,
-            `orchestrator_${dir.action}`
-          );
+          if (fromStage !== dir.targetStage) {
+            setOutreachQueue((prev) => [draftObj, ...prev]);
+          } else {
+            gmailSent = await dispatchDraftOrSendGmail(
+              cand,
+              draftObj,
+              `orchestrator_${dir.action}`
+            );
+          }
           outreachQueued = true;
           actionsAppliedCount += 1;
         }
 
+        const isPendingStageMove = (prevStageMap.get(cand.candidate_id) || fromStage) !== dir.targetStage;
         executionLogs.push({
           candidateId: cand.candidate_id,
           candidateName: cand.name,
-          fromStage,
+          fromStage: prevStageMap.get(cand.candidate_id) || fromStage,
           toStage: dir.targetStage,
           action: dir.action,
           rationale: dir.rationale,
-          codingAssigned: Boolean(dir.assignCodingChallenge && !cand.rounds?.coding?.challenge),
+          codingAssigned: Boolean(codingAssignedMap.get(cand.candidate_id)),
           guestLinkUrl: mintedUrl,
           outreachQueued,
           gmailSent,
+          pendingHumanApproval: isPendingStageMove,
+          approvalState: isPendingStageMove ? 'pending' : undefined,
         });
       }
 
@@ -898,7 +1020,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       onIncrementAutopilotActions?.(Math.max(1, actionsAppliedCount));
       appendAudit(
         'Multi-Agent Orchestrator',
-        `Executed full-system pipeline run (${executionLogs.length} candidates evaluated, ${executionLogs.filter((l) => l.guestLinkUrl).length} guest links active)`,
+        `Evaluated ${executionLogs.length} candidate(s) (${executionLogs.filter((l) => l.pendingHumanApproval).length} stage move(s) awaiting recruiter approval, ${executionLogs.filter((l) => l.guestLinkUrl).length} guest links active)`,
         activeBrief.job_title
       );
     } catch (err: unknown) {
@@ -1171,7 +1293,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     selectCandidate(candidateId);
     setSelectedDetailTab('overview');
     setWorkspaceSection('pipeline');
-    setPipelineViewMode('list');
+    if (pipelineViewMode === 'compare' || pipelineViewMode === 'heatmap' || pipelineViewMode === 'shortlist') {
+      setPipelineViewMode('split');
+    }
     setTimeout(() => {
       document
         .getElementById('selected-candidate-panel')
@@ -1292,22 +1416,39 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         retention_expires_at: computeRetentionExpiryIso(consentNowIso, retentionDays),
       };
 
-      setCandidates((prev) => [screenedCandidate, ...prev]);
+      const expInfo = extractExperienceYearsFromResume(
+        screenedCandidate.resume_text,
+        screenedCandidate.experience_years
+      );
+      const uploaderLabel = user?.displayName || user?.email || 'Recruiter';
+      const upsertResult = upsertCandidateWithVersioning(
+        candidates,
+        {
+          ...screenedCandidate,
+          experience_years_num: expInfo.years,
+        },
+        { sourceChannel: 'upload', uploadedBy: uploaderLabel }
+      );
+      const finalCandidate = upsertResult.targetCandidate;
+
+      setCandidates(upsertResult.nextCandidates);
       setStatusFilter('all');
       setSearchQuery('');
       setSelectedSkillTag(null);
       setSelectedCustomTag(null);
-      setJustUploadedCandidateId(screenedCandidate.candidate_id);
-      focusSelectedCandidateDetails(screenedCandidate.candidate_id);
+      setJustUploadedCandidateId(finalCandidate.candidate_id);
+      focusSelectedCandidateDetails(finalCandidate.candidate_id);
 
       appendAudit(
-        'AI Screener',
-        `Uploaded & evaluated ${extracted.fileType} resume "${file.name}" (Match: ${screenedCandidate.overall_score}%, ATS: ${screenedCandidate.ats_score ?? getCandidateATSScore(screenedCandidate, activeBrief).overall_ats_score}%)`,
-        `${screenedCandidate.role}: ${screenedCandidate.name} (${screenedCandidate.candidate_id})`
+        upsertResult.mergedIntoExisting ? 'Deduplication & Versioning' : 'AI Screener',
+        upsertResult.mergedIntoExisting
+          ? `${upsertResult.duplicateReason || `Updated resume to v${upsertResult.versionNumber}`} (Match: ${finalCandidate.overall_score}%)`
+          : `Uploaded & evaluated ${extracted.fileType} resume "${file.name}" (Match: ${finalCandidate.overall_score}%, ATS: ${finalCandidate.ats_score ?? getCandidateATSScore(finalCandidate, activeBrief).overall_ats_score}%)`,
+        `${finalCandidate.role}: ${finalCandidate.name} (${finalCandidate.candidate_id})`
       );
 
-      void runResumeAIAnalysis(screenedCandidate, true);
-      void runAutonomousIntakeChain([screenedCandidate], activeBrief);
+      void runResumeAIAnalysis(finalCandidate, true);
+      void runAutonomousIntakeChain([finalCandidate], activeBrief);
       void recordUsageMetric({ resumesScreened: 1 });
     } finally {
       setIsReadingResumeFile(false);
@@ -1322,12 +1463,35 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     if (newCandidates.length === 0) return;
     void recordUsageMetric({ resumesScreened: newCandidates.length, bulkBatchesRun: 1 });
 
-    const sortedNew = [...newCandidates].sort(
+    const uploaderLabel = user?.displayName || user?.email || 'Recruiter';
+    let workingList = [...candidates];
+    const resolvedBatch: Candidate[] = [];
+    let mergedDuplicatesCount = 0;
+
+    for (const incoming of newCandidates) {
+      const expInfo = extractExperienceYearsFromResume(
+        incoming.resume_text,
+        incoming.experience_years
+      );
+      const upsertRes = upsertCandidateWithVersioning(
+        workingList,
+        {
+          ...incoming,
+          experience_years_num: expInfo.years,
+        },
+        { sourceChannel: 'bulk', uploadedBy: uploaderLabel }
+      );
+      workingList = upsertRes.nextCandidates;
+      resolvedBatch.push(upsertRes.targetCandidate);
+      if (upsertRes.mergedIntoExisting) mergedDuplicatesCount += 1;
+    }
+
+    const sortedNew = [...resolvedBatch].sort(
       (a, b) => (Number(b.overall_score) || 0) - (Number(a.overall_score) || 0)
     );
     const topCand = sortedNew[0];
 
-    setCandidates((prev) => [...sortedNew, ...prev]);
+    setCandidates(workingList);
     setLastBulkBatchIds(sortedNew.map((c) => c.candidate_id));
     setStatusFilter('all');
     setSearchQuery('');
@@ -2126,28 +2290,45 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       retention_expires_at: computeRetentionExpiryIso(consentNowIso, retentionDays),
     };
 
-    setCandidates((prev) => [screenedCandidate, ...prev]);
+    const expInfo = extractExperienceYearsFromResume(
+      screenedCandidate.resume_text,
+      screenedCandidate.experience_years
+    );
+    const uploaderLabel = user?.displayName || user?.email || 'Recruiter';
+    const upsertResult = upsertCandidateWithVersioning(
+      candidates,
+      {
+        ...screenedCandidate,
+        experience_years_num: expInfo.years,
+      },
+      { sourceChannel: 'paste', uploadedBy: uploaderLabel }
+    );
+    const finalCandidate = upsertResult.targetCandidate;
+
+    setCandidates(upsertResult.nextCandidates);
     setStatusFilter('all');
     setSearchQuery('');
     setSelectedSkillTag(null);
     setSelectedCustomTag(null);
-    setJustUploadedCandidateId(screenedCandidate.candidate_id);
-    focusSelectedCandidateDetails(screenedCandidate.candidate_id);
+    setJustUploadedCandidateId(finalCandidate.candidate_id);
+    focusSelectedCandidateDetails(finalCandidate.candidate_id);
 
     appendAudit(
-      'AI Screener',
-      `Screened resume (Match: ${screenedCandidate.overall_score}%, ATS: ${screenedCandidate.ats_score ?? getCandidateATSScore(screenedCandidate, activeBrief).overall_ats_score}%)`,
-      `${activeBrief.job_title}: ${screenedCandidate.name} (${screenedCandidate.candidate_id})`
+      upsertResult.mergedIntoExisting ? 'Deduplication & Versioning' : 'AI Screener',
+      upsertResult.mergedIntoExisting
+        ? `${upsertResult.duplicateReason || `Updated resume to v${upsertResult.versionNumber}`} (Match: ${finalCandidate.overall_score}%)`
+        : `Screened resume (Match: ${finalCandidate.overall_score}%, ATS: ${finalCandidate.ats_score ?? getCandidateATSScore(finalCandidate, activeBrief).overall_ats_score}%)`,
+      `${activeBrief.job_title}: ${finalCandidate.name} (${finalCandidate.candidate_id})`
     );
 
-    void runResumeAIAnalysis(screenedCandidate, true);
-    void runAutonomousIntakeChain([screenedCandidate], activeBrief);
+    void runResumeAIAnalysis(finalCandidate, true);
+    void runAutonomousIntakeChain([finalCandidate], activeBrief);
     void recordUsageMetric({ resumesScreened: 1 });
 
     handleClearScreeningForm();
 
     if (openSchedulerAfter) {
-      handleOpenScheduler(screenedCandidate);
+      handleOpenScheduler(finalCandidate);
     }
   };
 
@@ -2162,6 +2343,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           ...c,
           recruiter_decision: decision,
           decision_status: status,
+          pending_stage_recommendation: null,
         };
       })
     );
@@ -2208,11 +2390,302 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     }
   };
 
+  const runStageEntryAgentPlaybook = async (
+    candidate: Candidate,
+    newStage: HiringStage,
+    activeBrief: HiringBrief
+  ) => {
+    if (!effectiveSystemAutopilot || !blueprintConfig.autoExecuteOnTransition[newStage]) {
+      return;
+    }
+
+    const actionsSummary: string[] = [];
+
+    if (newStage === 'Screening') {
+      if (!candidate.ai_insights) {
+        void runResumeAIAnalysis(candidate, false);
+        actionsSummary.push('Triggered Resume Insights & ATS audit');
+      }
+    } else if (newStage === 'Technical') {
+      const challenge =
+        candidate.rounds?.coding?.challenge ||
+        recruitmentAgent.generateCodingChallenge(activeBrief.job_title, 'Medium');
+
+      if (!candidate.rounds?.coding?.challenge) {
+        setCandidates((prev) =>
+          prev.map((c) => {
+            if (c.candidate_id !== candidate.candidate_id) return c;
+            return {
+              ...c,
+              rounds: {
+                ...c.rounds,
+                coding: {
+                  ...c.rounds.coding,
+                  challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+                  challenge,
+                  candidate_submission:
+                    c.rounds.coding?.candidate_submission || challenge.starter_code,
+                },
+              },
+            };
+          })
+        );
+        actionsSummary.push(`Assigned coding challenge "${challenge.title}"`);
+      }
+
+      let guestPortalUrl =
+        effectiveGuestInvites.find(
+          (inv) => inv.candidateId === candidate.candidate_id && inv.status === 'active'
+        )?.portalUrl || '';
+
+      if (
+        !guestPortalUrl &&
+        blueprintConfig.autoMintGuestOnTechnical &&
+        effectivePolicy.autoIssueGuestLinks
+      ) {
+        try {
+          const created = await createGuestInviteApi(
+            {
+              candidateId: candidate.candidate_id,
+              candidateName: candidate.name,
+              candidateEmail: candidate.email,
+              companyName: activeBrief.company_name,
+              targetRole: activeBrief.job_title,
+              roundType: 'technical',
+              resumeSummary: candidate.ai_insights?.briefSummary,
+              candidateSkills:
+                candidate.extracted_skills || Object.keys(candidate.skill_scores || {}),
+              missingSkills: candidate.missing_skills,
+            },
+            idToken
+          );
+          registerGuestInvite(created.invite);
+          guestPortalUrl = created.invite.portalUrl;
+          actionsSummary.push('Minted 48h Guest Portal invite');
+        } catch {
+          // Proceed cleanly without blocking stage move if guest API is offline
+        }
+      }
+
+      if (blueprintConfig.autoDraftOutreachOnMove && canSendOutreach) {
+        const alreadyQueued = outreachQueue.some(
+          (d) =>
+            d.candidate_id === candidate.candidate_id &&
+            (d.round_name === 'technical' || d.round_name === 'coding')
+        );
+        if (!alreadyQueued) {
+          const emailRes = recruitmentAgent.draftFollowUpEmail({
+            candidate,
+            jobTitle: activeBrief.job_title,
+            companyName: activeBrief.company_name,
+            emailType: 'progress',
+            reasonCategory: 'technical_excellence',
+            tone: 'warm',
+            nextRoundName: 'Technical Coding Assessment',
+            schedulingLink: guestPortalUrl || 'https://calendar.google.com/calendar/u/0/r',
+            includeNextSteps: true,
+          });
+          const bodyWithPortal = guestPortalUrl
+            ? `${emailRes.body}\n\nDirect Candidate Assessment Portal (48h validity):\n${guestPortalUrl}`
+            : emailRes.body;
+
+          await dispatchDraftOrSendGmail(
+            candidate,
+            {
+              id: `draft-stage-tech-${Date.now()}-${candidate.candidate_id}`,
+              type: 'progress',
+              candidate_id: candidate.candidate_id,
+              candidate_name: candidate.name,
+              candidate_email: candidate.email,
+              candidate_phone: candidate.phone,
+              round_name: 'technical',
+              interview_format: guestPortalUrl
+                ? 'Locked AI Guest Portal + Coding'
+                : 'Technical Assessment',
+              subject: emailRes.subject,
+              body: bodyWithPortal,
+              call_script: emailRes.call_script,
+              availability: 'Self-serve 48-hour AI Guest Portal',
+              status: 'Draft — not sent or scheduled',
+              delivery_channel: 'queue',
+            },
+            'stage_blueprint_technical'
+          );
+          actionsSummary.push('Prepared technical round outreach');
+        }
+      }
+    } else if (newStage === 'Interview') {
+      if (!candidate.rounds?.technical?.questions) {
+        const questions = recruitmentAgent.generateRoundQuestions(
+          'technical',
+          activeBrief.job_title
+        );
+        setCandidates((prev) =>
+          prev.map((c) => {
+            if (c.candidate_id !== candidate.candidate_id) return c;
+            return {
+              ...c,
+              rounds: {
+                ...c.rounds,
+                technical: {
+                  ...c.rounds.technical,
+                  questions,
+                  answers: questions.map(() => ''),
+                },
+              },
+            };
+          })
+        );
+        actionsSummary.push('Prepared panel interview questions');
+      }
+
+      if (blueprintConfig.autoDraftOutreachOnMove && canSendOutreach) {
+        const alreadyQueued = outreachQueue.some(
+          (d) => d.candidate_id === candidate.candidate_id && d.round_name === 'hr'
+        );
+        if (!alreadyQueued) {
+          const emailRes = recruitmentAgent.draftFollowUpEmail({
+            candidate,
+            jobTitle: activeBrief.job_title,
+            companyName: activeBrief.company_name,
+            emailType: 'progress',
+            reasonCategory: 'interview_progression',
+            tone: 'warm',
+            nextRoundName: 'Panel Interview Round',
+            schedulingLink: 'https://calendar.google.com/calendar/u/0/r',
+            includeNextSteps: true,
+          });
+          await dispatchDraftOrSendGmail(
+            candidate,
+            {
+              id: `draft-stage-int-${Date.now()}-${candidate.candidate_id}`,
+              type: 'round',
+              candidate_id: candidate.candidate_id,
+              candidate_name: candidate.name,
+              candidate_email: candidate.email,
+              candidate_phone: candidate.phone,
+              round_name: 'hr',
+              interview_format: 'Structured Panel Interview',
+              subject: emailRes.subject,
+              body: emailRes.body,
+              call_script: emailRes.call_script,
+              availability: 'Upcoming weekdays, 10:00 AM – 4:00 PM',
+              status: 'Draft — not sent or scheduled',
+              delivery_channel: 'queue',
+            },
+            'stage_blueprint_interview'
+          );
+          actionsSummary.push('Prepared panel scheduling draft');
+        }
+      }
+    } else if (newStage === 'Offered') {
+      setCandidates((prev) =>
+        prev.map((c) => {
+          if (c.candidate_id !== candidate.candidate_id) return c;
+          const nextChecks = { ...c.verification_checks };
+          Object.keys(nextChecks).forEach((k) => {
+            if (nextChecks[k] === 'pending') nextChecks[k] = 'in_progress';
+          });
+          return {
+            ...c,
+            verification_checks: nextChecks,
+            onboarding: {
+              status: 'Offer extended — preboarding ready',
+              tasks: c.onboarding?.tasks || {},
+            },
+          };
+        })
+      );
+      actionsSummary.push('Initialized preboarding verification checks');
+
+      if (blueprintConfig.autoDraftOutreachOnMove && canSendOutreach) {
+        const emailRes = recruitmentAgent.draftFollowUpEmail({
+          candidate,
+          jobTitle: activeBrief.job_title,
+          companyName: activeBrief.company_name,
+          emailType: 'progress',
+          reasonCategory: 'offer_extended',
+          tone: 'warm',
+          nextRoundName: 'Formal Offer & Onboarding Alignment',
+          includeNextSteps: true,
+        });
+        await dispatchDraftOrSendGmail(
+          candidate,
+          {
+            id: `draft-stage-offer-${Date.now()}-${candidate.candidate_id}`,
+            type: 'progress',
+            candidate_id: candidate.candidate_id,
+            candidate_name: candidate.name,
+            candidate_email: candidate.email,
+            candidate_phone: candidate.phone,
+            interview_format: 'Formal Offer Discussion',
+            subject: emailRes.subject,
+            body: emailRes.body,
+            call_script: emailRes.call_script,
+            availability: 'Recruiter direct follow-up',
+            status: 'Draft — not sent or scheduled',
+            delivery_channel: 'queue',
+          },
+          'stage_blueprint_offer'
+        );
+        actionsSummary.push('Drafted formal offer outreach');
+      }
+    } else if (newStage === 'Rejected') {
+      if (blueprintConfig.autoDraftOutreachOnMove && canSendOutreach) {
+        const rejectRes = recruitmentAgent.draftFollowUpEmail({
+          candidate,
+          jobTitle: activeBrief.job_title,
+          companyName: activeBrief.company_name,
+          emailType: 'rejection',
+          reasonCategory: 'rubric_score_threshold',
+          tone: 'constructive',
+          includeTalentPoolNote: Boolean(candidate.consent_scope?.talentPoolRetention),
+        });
+        await dispatchDraftOrSendGmail(
+          candidate,
+          {
+            id: `draft-stage-rej-${Date.now()}-${candidate.candidate_id}`,
+            type: 'rejection',
+            candidate_id: candidate.candidate_id,
+            candidate_name: candidate.name,
+            candidate_email: candidate.email,
+            candidate_phone: candidate.phone,
+            subject: rejectRes.subject,
+            body: rejectRes.body,
+            call_script: rejectRes.call_script,
+            availability: 'N/A',
+            status: 'Draft — not sent or scheduled',
+            delivery_channel: 'queue',
+          },
+          'stage_blueprint_rejected'
+        );
+        actionsSummary.push('Prepared constructive closure draft');
+      }
+    }
+
+    if (actionsSummary.length > 0) {
+      const summaryText = actionsSummary.join(' · ');
+      const bp = STAGE_BLUEPRINT_MAP[newStage];
+      setLastAgentStageEvent({
+        candidateName: candidate.name,
+        stage: newStage,
+        summary: summaryText,
+      });
+      onIncrementAutopilotActions?.(actionsSummary.length);
+      appendAudit(
+        bp.agentName,
+        summaryText,
+        `${candidate.name} (${candidate.candidate_id})`
+      );
+    }
+  };
+
   const handleStageChange = (candidateId: string, newStage: HiringStage) => {
     const candidate = candidates.find((c) => c.candidate_id === candidateId);
     if (!candidate) return;
     const previousStage = getCandidateStage(candidate);
     if (previousStage === newStage) return;
+    const nowIso = new Date().toISOString();
 
     setCandidates((prev) =>
       prev.map((c) => {
@@ -2243,11 +2716,21 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         return {
           ...c,
           stage: newStage,
+          stage_entered_at: nowIso,
           decision_status,
           recruiter_decision,
           current_round,
+          pending_stage_recommendation: null,
         };
       })
+    );
+
+    setExecutedDirectives((prev) =>
+      prev.map((d) =>
+        d.candidateId === candidateId
+          ? { ...d, pendingHumanApproval: false, approvalState: 'approved' }
+          : d
+      )
     );
 
     appendAudit(
@@ -2255,6 +2738,19 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       `Moved stage from "${previousStage}" to "${newStage}"`,
       `${candidate.name} (${candidateId})`
     );
+
+    const activeBrief: HiringBrief = brief || {
+      company_name: companyName,
+      job_title: jobTitle,
+      location,
+      headcount,
+      salary_budget: salaryBudget,
+      timeline,
+      requirements: requirementsText,
+      jd: '',
+      status: 'Approved by recruiter — publishing integration required',
+    };
+    void runStageEntryAgentPlaybook(candidate, newStage, activeBrief);
   };
 
   const handleSaveCandidateNotes = (candidateId: string, notes: string) => {
@@ -2420,27 +2916,27 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   );
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6">
-      {/* Role Header & Action Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 space-y-3.5">
+    <div className="max-w-[1380px] mx-auto space-y-5">
+      {/* Requisition Header & Primary ATS Toolbar */}
+      <div className="bg-white border border-slate-200 rounded-lg px-5 py-4 space-y-3.5">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-              <h1 className="text-xl font-bold text-slate-900 tracking-tight">
+              <h1 className="text-lg font-bold text-slate-900 tracking-tight">
                 {brief?.job_title || jobTitle}
               </h1>
               <span className="text-slate-300 select-none">·</span>
-              <span className="text-sm font-medium text-slate-700">
+              <span className="text-sm font-medium text-slate-600">
                 {brief?.company_name || companyName}
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 mt-1.5">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 mt-1">
               <span>{brief?.location || location}</span>
               <span className="text-slate-300 select-none">·</span>
               <span>{brief?.salary_budget || salaryBudget}</span>
               <span className="text-slate-300 select-none">·</span>
               <span>
-                Cutoff{' '}
+                Shortlist cutoff{' '}
                 <span className="font-mono font-semibold text-slate-800 tabular-nums">
                   {cutoffScore}%
                 </span>
@@ -2448,14 +2944,14 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             </div>
           </div>
 
-          <div className="shrink-0 flex items-center">
+          <div className="shrink-0 flex items-center gap-2">
             {isJdApproved ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800 whitespace-nowrap">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                <span>JD Approved</span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-emerald-200 bg-emerald-50 text-xs font-semibold text-[#0D7A5F] whitespace-nowrap">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Requisition Open</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-800 whitespace-nowrap">
+              <span className="inline-flex items-center gap-2 px-2.5 py-1 rounded border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-800 whitespace-nowrap">
                 <span>Draft JD</span>
                 {brief && (
                   <button
@@ -2463,7 +2959,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                     onClick={handleApproveJd}
                     className="underline font-bold hover:text-amber-950 cursor-pointer"
                   >
-                    Approve now
+                    Approve &amp; Open
                   </button>
                 )}
               </span>
@@ -2475,7 +2971,6 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {canManageCandidates && (
               <>
-                {/* Direct 1-Click Upload Resume */}
                 <input
                   ref={quickResumeInputRef}
                   type="file"
@@ -2487,27 +2982,27 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   type="button"
                   disabled={isReadingResumeFile}
                   onClick={() => quickResumeInputRef.current?.click()}
-                  className="px-3.5 py-1.5 bg-[#6743ee] hover:bg-[#5637d2] text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  className="px-3.5 py-1.5 bg-[#0D7A5F] hover:bg-[#095E49] text-white text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
                   title="Upload a PDF, DOCX, TXT, or Markdown resume to immediately evaluate and view candidate details"
                 >
                   <Upload className="w-3.5 h-3.5 shrink-0" />
-                  <span>{isReadingResumeFile ? 'Reading Resume...' : 'Upload Resume'}</span>
+                  <span>{isReadingResumeFile ? 'Reading Resume...' : 'Add Candidate'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => openResumeIntakeSection('bulk')}
-                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   title="Upload multiple resumes or ZIP archives and rank a candidate shortlist"
                 >
-                  <ListOrdered className="w-3.5 h-3.5 text-[#6743ee] shrink-0" />
-                  <span>Bulk &amp; Shortlist</span>
+                  <ListOrdered className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0" />
+                  <span>Bulk Intake</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => openResumeIntakeSection('single')}
-                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                   <span>Paste Resume</span>
@@ -2517,11 +3012,22 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {(onOpenTalentSearch || onOpenOrchestraHub) && (
+              <button
+                type="button"
+                onClick={onOpenTalentSearch || onOpenOrchestraHub}
+                className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                title="Open hybrid 7-agent natural-language talent search with mandatory filtering and evidence ranking"
+              >
+                <Search className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0" />
+                <span>7-Agent Talent Search</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleOpenScheduler()}
               disabled={candidates.length === 0}
-              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
             >
               <Calendar className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span>Schedule</span>
@@ -2537,12 +3043,12 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                     ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                 }, 80);
               }}
-              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               title="Publish, copy, or inspect external public job apply links and inbound applications"
             >
-              <Globe className="w-3.5 h-3.5 text-[#6743ee] shrink-0" />
+              <Globe className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0" />
               <span>
-                Public Apply Link
+                Job Board Link
                 {publishedPublicJobs.some((j) => j.isActive)
                   ? ` (${publishedPublicJobs.filter((j) => j.isActive).length})`
                   : ''}
@@ -2552,15 +3058,30 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             <button
               type="button"
               onClick={() => setShowExportModal(true)}
-              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-2xs"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               title="Export candidate evaluation summaries and recruitment workflow audit logs as formatted PDF or CSV report"
             >
-              <Download className="w-3.5 h-3.5 text-[#6743ee] shrink-0" />
-              <span>Export HR Report</span>
+              <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>Export Report</span>
             </button>
           </div>
         </div>
       </div>
+
+      {/* Greenhouse / Workable Horizontal Stage Funnel & Zoho Blueprint Triggers */}
+      <ATSStageFunnelBar
+        candidates={visibleRoleCandidates}
+        activeStageFilter={statusFilter}
+        onSelectStageFilter={(st) => {
+          setWorkspaceSection('pipeline');
+          handleStageFilterChange(st);
+        }}
+        getCandidateStageFn={getCandidateStage}
+        blueprintConfig={blueprintConfig}
+        onUpdateBlueprintConfig={handleUpdateBlueprintConfig}
+        isSystemAutopilot={effectiveSystemAutopilot}
+        lastAgentStageEvent={lastAgentStageEvent}
+      />
 
       {/* Multi-Agent Autonomous Pipeline Command Center */}
       <AutonomousCommandCenter
@@ -2584,6 +3105,40 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         onTestAllAgents={onRunAgentsTest}
         masterReport={masterOrchestraReportExternal}
         onOpenOrchestraHub={onOpenOrchestraHub}
+        canManageCandidates={canManageCandidates}
+        pendingRecommendationsCount={
+          candidates.filter((c) => Boolean(c.pending_stage_recommendation)).length
+        }
+        onApprovePendingStage={(candidateId) => {
+          if (onApprovePendingStage) {
+            onApprovePendingStage(candidateId);
+            return;
+          }
+          const target = candidates.find((c) => c.candidate_id === candidateId);
+          if (target?.pending_stage_recommendation) {
+            handleStageChange(candidateId, target.pending_stage_recommendation.recommendedStage);
+          }
+        }}
+        onDismissPendingStage={(candidateId) => {
+          if (onDismissPendingStage) {
+            onDismissPendingStage(candidateId);
+            return;
+          }
+          setCandidates((prev) =>
+            prev.map((c) =>
+              c.candidate_id === candidateId
+                ? { ...c, pending_stage_recommendation: null, human_approval: { status: 'held' } }
+                : c
+            )
+          );
+          setExecutedDirectives((prev) =>
+            prev.map((d) =>
+              d.candidateId === candidateId
+                ? { ...d, pendingHumanApproval: false, approvalState: 'dismissed' }
+                : d
+            )
+          );
+        }}
       />
 
       {userRole === 'interviewer' && (
@@ -2651,14 +3206,14 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         {[
           {
             id: 'pipeline' as const,
-            label: 'Candidates & Details',
+            label: 'Candidates & Pipeline',
             count: visibleRoleCandidates.length,
           },
           ...(canManageCandidates
             ? [
                 {
                   id: 'intake' as const,
-                  label: 'Upload / Paste Resume',
+                  label: 'Add / Bulk Intake',
                 },
               ]
             : []),
@@ -2681,16 +3236,18 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               onClick={() => setWorkspaceSection(tab.id)}
               className={`pb-3 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 isActive
-                  ? 'border-[#6743ee] text-[#6743ee]'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
+                  ? 'border-[#0D7A5F] text-[#0D7A5F]'
+                  : 'border-transparent text-slate-500 hover:text-slate-900'
               }`}
             >
               <span>{tab.label}</span>
               {tab.count !== undefined && (
-                <span className="text-slate-400 font-normal tabular-nums">({tab.count})</span>
+                <span className="text-slate-400 font-mono font-normal tabular-nums">
+                  ({tab.count})
+                </span>
               )}
               {tab.overdueAlert ? (
-                <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
                   {tab.overdueAlert} follow-up due
                 </span>
               ) : null}
@@ -2700,24 +3257,27 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       </nav>
 
       {/* ================================================================= */}
-      {/* TAB 1: CANDIDATE PIPELINE, SELECTED CANDIDATE DETAILS & SKILLS GAP */}
+      {/* TAB 1: CANDIDATE PIPELINE, SPLIT REVIEW & SELECTED CANDIDATE DOSSIER */}
       {/* ================================================================= */}
       {workspaceSection === 'pipeline' && (
-        <div className="space-y-6">
-          {/* 1. Candidate Pipeline List */}
-          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="space-y-5">
+          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             {/* Pipeline Header & View Switcher */}
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Candidate Pipeline{' '}
-                  <span className="text-slate-400 font-normal tabular-nums">
+                <h2 className="text-sm font-bold text-slate-900">
+                  {statusFilter === 'all'
+                    ? 'All Requisition Candidates'
+                    : `Stage: ${
+                        STAGE_BLUEPRINT_MAP[statusFilter as HiringStage]?.atsLabel || statusFilter
+                      }`}{' '}
+                  <span className="text-slate-400 font-mono font-normal tabular-nums">
                     ({sortedCandidates.length}
-                    {sortedCandidates.length !== candidates.length ? ` of ${candidates.length}` : ''})
+                    {sortedCandidates.length !== candidates.length ? ` / ${candidates.length}` : ''})
                   </span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Click any candidate to view their full profile below, or upload a resume to evaluate a new applicant.
+                  Triage applicants side-by-side, drag across Kanban stages to trigger AI agents, or inspect full scorecards.
                 </p>
               </div>
 
@@ -2726,11 +3286,11 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   <button
                     type="button"
                     onClick={() => handleOpenScheduler(activeCandidate)}
-                    className="px-3 py-1.5 bg-[#2d8cff] hover:bg-[#1a7ae8] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
-                    title={`Schedule Zoom online interview for ${activeCandidate.name}`}
+                    className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    title={`Schedule interview for ${activeCandidate.name}`}
                   >
-                    <Calendar className="w-3.5 h-3.5" />
-                    <span>Schedule Zoom: {activeCandidate.name.split(' ')[0]}</span>
+                    <Calendar className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                    <span>Schedule: {activeCandidate.name.split(' ')[0]}</span>
                   </button>
                 )}
 
@@ -2741,39 +3301,24 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                       .getElementById('candidate-score-trajectory-section')
                       ?.scrollIntoView({ behavior: 'smooth' });
                   }}
-                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   title="View overall score distribution & intake trajectory line chart"
                 >
-                  <TrendingUp className="w-3.5 h-3.5 text-[#6743ee]" />
-                  <span>Score Trajectory</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleLaunchCompare()}
-                  disabled={candidates.length < 2}
-                  className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
-                >
-                  <Scale className="w-3.5 h-3.5 text-slate-500" />
-                  <span>
-                    {selectedCompareIds.length === 2
-                      ? 'Compare Selected (2)'
-                      : selectedCompareIds.length === 1
-                      ? 'Compare (1 selected)'
-                      : 'Compare'}
-                  </span>
+                  <TrendingUp className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Trajectory</span>
                 </button>
 
                 <div
                   role="group"
                   aria-label="Pipeline view mode"
-                  className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200"
+                  className="inline-flex bg-slate-100 p-0.5 rounded-md border border-slate-200 flex-wrap"
                 >
                   {[
+                    { id: 'split' as const, label: 'Split Review', icon: Columns2 },
+                    { id: 'kanban' as const, label: 'Board', icon: Kanban },
                     { id: 'list' as const, label: 'List', icon: ListFilter },
                     { id: 'shortlist' as const, label: 'Shortlist', icon: ListOrdered },
-                    { id: 'kanban' as const, label: 'Board', icon: Kanban },
-                    { id: 'heatmap' as const, label: 'Heatmap', icon: Flame },
+                    { id: 'heatmap' as const, label: 'SLA Heatmap', icon: Flame },
                     { id: 'compare' as const, label: 'Compare', icon: Scale },
                   ].map((mode) => {
                     const Icon = mode.icon;
@@ -2783,7 +3328,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                         key={mode.id}
                         type="button"
                         onClick={() => setPipelineViewMode(mode.id)}
-                        className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           active
                             ? 'bg-white text-slate-900 shadow-2xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -2798,7 +3343,470 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               </div>
             </div>
 
-            {pipelineViewMode === 'shortlist' ? (
+            {pipelineViewMode === 'split' ? (
+              <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[680px]">
+                {/* Left Column: Workable / Greenhouse Triage Queue */}
+                <div className="lg:col-span-4 xl:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/50 flex flex-col">
+                  <div className="p-3 border-b border-slate-200 space-y-2 bg-white">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search queue by name or skill..."
+                        className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-[#0D7A5F] focus:bg-white"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <select
+                        aria-label="Filter queue by stage"
+                        value={statusFilter}
+                        onChange={(e) => handleStageFilterChange(e.target.value)}
+                        className="flex-1 px-2 py-1 bg-white border border-slate-200 rounded text-[11px] font-medium text-slate-700 focus:outline-none focus:border-[#0D7A5F]"
+                      >
+                        <option value="all">All Stages ({visibleRoleCandidates.length})</option>
+                        {HIRING_STAGE_BLUEPRINTS.map((bp) => (
+                          <option key={bp.stage} value={bp.stage}>
+                            {bp.atsLabel}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        aria-label="Sort queue"
+                        value={sortField}
+                        onChange={(e) =>
+                          setSortField(
+                            e.target.value as 'score' | 'ats' | 'technical' | 'experience' | 'name'
+                          )
+                        }
+                        className="px-2 py-1 bg-white border border-slate-200 rounded text-[11px] font-medium text-slate-700 focus:outline-none focus:border-[#0D7A5F]"
+                      >
+                        <option value="score">Match %</option>
+                        <option value="ats">ATS %</option>
+                        <option value="technical">Tech %</option>
+                        <option value="name">Name</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-slate-200 overflow-y-auto max-h-[820px] flex-1">
+                    {sortedCandidates.length === 0 ? (
+                      <div className="p-8 text-center space-y-2">
+                        <p className="text-xs text-slate-500">
+                          No candidates match the current filter.
+                        </p>
+                        {hasActiveFilters && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleStageFilterChange('all');
+                              setSearchQuery('');
+                              setSelectedSkillTag(null);
+                              setSelectedCustomTag(null);
+                            }}
+                            className="text-xs font-semibold text-[#0D7A5F] hover:underline cursor-pointer"
+                          >
+                            Reset filters
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      sortedCandidates.map((cand) => {
+                        const isSelected = activeCandidate?.candidate_id === cand.candidate_id;
+                        const stage = getCandidateStage(cand);
+                        const bp = STAGE_BLUEPRINT_MAP[stage];
+                        const ats = getCandidateATSScore(cand, brief);
+                        const sla = getStageSlaMetrics(cand, stage);
+                        const topSkills = Object.entries(cand.skill_scores || {})
+                          .sort((a, b) => b[1] - a[1])
+                          .slice(0, 2);
+
+                        return (
+                          <button
+                            key={cand.candidate_id}
+                            type="button"
+                            onClick={() => selectCandidate(cand.candidate_id)}
+                            className={`w-full text-left px-4 py-3 transition-colors cursor-pointer block ${
+                              isSelected
+                                ? 'bg-emerald-50/70 ring-1 ring-inset ring-[#0D7A5F]/35'
+                                : 'bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`w-2 h-2 rounded-xs shrink-0 ${bp.topBarClass}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span
+                                    className={`text-xs font-bold truncate ${
+                                      isSelected ? 'text-[#0D7A5F]' : 'text-slate-900'
+                                    }`}
+                                  >
+                                    {cand.name}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                                  {cand.detected_title || cand.role}
+                                </div>
+                              </div>
+
+                              <div className="text-right shrink-0">
+                                <div className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                                  {cand.overall_score}%
+                                </div>
+                                <div className="text-[10px] font-mono tabular-nums text-slate-400">
+                                  ATS {ats.overall_ats_score}%
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="mt-2 flex items-center justify-between gap-2 text-[10px]">
+                              <span className="font-semibold text-slate-600 truncate">
+                                {bp.shortLabel}
+                                {topSkills.length > 0
+                                  ? ` · ${topSkills.map(([s]) => s).join(', ')}`
+                                  : ''}
+                              </span>
+                              <span
+                                className={`font-mono tabular-nums shrink-0 ${
+                                  sla.isOverdue ? 'text-amber-700 font-semibold' : 'text-slate-400'
+                                }`}
+                              >
+                                {sla.label}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Right Column: Sticky Candidate Review Workbench */}
+                <div className="lg:col-span-8 xl:col-span-8 bg-white flex flex-col min-w-0">
+                  {activeCandidate ? (
+                    (() => {
+                      const currentIdx = sortedCandidates.findIndex(
+                        (c) => c.candidate_id === activeCandidate.candidate_id
+                      );
+                      const prevCand = currentIdx > 0 ? sortedCandidates[currentIdx - 1] : null;
+                      const nextCand =
+                        currentIdx >= 0 && currentIdx < sortedCandidates.length - 1
+                          ? sortedCandidates[currentIdx + 1]
+                          : null;
+                      const currentStage = getCandidateStage(activeCandidate);
+                      const nextStage = getNextProgressionStage(currentStage);
+                      const sla = getStageSlaMetrics(activeCandidate, currentStage);
+
+                      return (
+                        <div className="flex-1 flex flex-col">
+                          {/* Workable / Greenhouse Decision & Stage Stepper Ribbon */}
+                          <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-2">
+                              <div className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden">
+                                <button
+                                  type="button"
+                                  disabled={!prevCand}
+                                  onClick={() => prevCand && selectCandidate(prevCand.candidate_id)}
+                                  className="px-2 py-1 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
+                                  title="Previous candidate"
+                                >
+                                  <ChevronLeft className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="px-2.5 py-1 text-[11px] font-mono tabular-nums text-slate-600 border-x border-slate-200">
+                                  {currentIdx >= 0
+                                    ? `${currentIdx + 1} / ${sortedCandidates.length}`
+                                    : `1 / ${sortedCandidates.length}`}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!nextCand}
+                                  onClick={() => nextCand && selectCandidate(nextCand.candidate_id)}
+                                  className="px-2 py-1 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
+                                  title="Next candidate"
+                                >
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              <span className="text-[11px] text-slate-500 flex items-center gap-1 font-mono tabular-nums">
+                                <Clock className="w-3 h-3 text-slate-400" />
+                                {sla.label}
+                              </span>
+                            </div>
+
+                            {/* Direct Stage Progression Stepper */}
+                            {canManageCandidates && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {HIRING_STAGE_BLUEPRINTS.filter((b) => b.stage !== 'Rejected').map(
+                                  (bp) => {
+                                    const isCurr = currentStage === bp.stage;
+                                    return (
+                                      <button
+                                        key={bp.stage}
+                                        type="button"
+                                        onClick={() =>
+                                          handleStageChange(activeCandidate.candidate_id, bp.stage)
+                                        }
+                                        className={`px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                          isCurr
+                                            ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                                            : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900'
+                                        }`}
+                                      >
+                                        {bp.shortLabel}
+                                      </button>
+                                    );
+                                  }
+                                )}
+
+                                {nextStage && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleStageChange(activeCandidate.candidate_id, nextStage)
+                                    }
+                                    className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <span>Move to {nextStage}</span>
+                                    <ArrowRight className="w-3 h-3" />
+                                  </button>
+                                )}
+
+                                {currentStage !== 'Rejected' && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleStageChange(activeCandidate.candidate_id, 'Rejected')
+                                    }
+                                    className="px-2 py-1 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Decline
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <h3 className="text-base font-bold text-slate-900">
+                                  {activeCandidate.name}
+                                </h3>
+                                <span className="font-mono text-[11px] text-slate-400">
+                                  {activeCandidate.candidate_id}
+                                </span>
+                                {activeCandidate.persona && (
+                                  <span className="text-xs font-medium text-[#0D7A5F]">
+                                    · {activeCandidate.persona.archetype}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2">
+                                <span>{activeCandidate.detected_title || activeCandidate.role}</span>
+                                <span>·</span>
+                                <span>{activeCandidate.email || 'No email listed'}</span>
+                                {activeCandidate.location && (
+                                  <>
+                                    <span>·</span>
+                                    <span>{activeCandidate.location}</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenFeedbackModal(activeCandidate)}
+                                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <ClipboardCheck className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                                <span>Scorecard</span>
+                              </button>
+                              {canScheduleInterviews && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenScheduler(activeCandidate)}
+                                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                                  <span>Schedule</span>
+                                </button>
+                              )}
+                              {canSendOutreach && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEmailDraftModal(activeCandidate)}
+                                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Mail className="w-3.5 h-3.5 text-slate-500" />
+                                  <span>Email</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="p-4 text-xs text-slate-500 bg-emerald-50/40 border-b border-slate-200 flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 font-medium text-slate-700">
+                              <Bot className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                              <span>
+                                Stage Agent ({STAGE_BLUEPRINT_MAP[currentStage].agentName}):{' '}
+                                {STAGE_BLUEPRINT_MAP[currentStage].agentPlaybookSummary}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                document
+                                  .getElementById('selected-candidate-panel')
+                                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                              }}
+                              className="text-[11px] font-bold text-[#0D7A5F] hover:underline shrink-0 cursor-pointer"
+                            >
+                              Jump to Full Dossier ↓
+                            </button>
+                          </div>
+
+                          {/* Compact Executive Evaluation Snapshot Right in Split Pane */}
+                          <div className="p-5 space-y-4 overflow-y-auto max-h-[610px]">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                              <div className="p-3 rounded-md border border-slate-200 bg-slate-50/60">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                  Role Match
+                                </div>
+                                <div className="text-xl font-bold font-mono tabular-nums text-[#0D7A5F] mt-1">
+                                  {activeCandidate.overall_score}%
+                                </div>
+                              </div>
+                              <div className="p-3 rounded-md border border-slate-200 bg-slate-50/60">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                  ATS Score
+                                </div>
+                                <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                                  {getCandidateATSScore(activeCandidate, brief).overall_ats_score}%
+                                </div>
+                              </div>
+                              <div className="p-3 rounded-md border border-slate-200 bg-slate-50/60">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                  Technical Fit
+                                </div>
+                                <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                                  {activeCandidate.dimension_scores.technical}%
+                                </div>
+                              </div>
+                              <div className="p-3 rounded-md border border-slate-200 bg-slate-50/60">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                  Feedback Reports
+                                </div>
+                                <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                                  {activeCandidate.interview_feedback_reports?.length || 0}
+                                </div>
+                              </div>
+                            </div>
+
+                            <CandidateResumeInsightsPanel
+                              candidate={activeCandidate}
+                              isAnalyzing={Boolean(
+                                analyzingInsightIds[activeCandidate.candidate_id]
+                              )}
+                              errorMessage={insightErrors[activeCandidate.candidate_id] || null}
+                              onAnalyze={(force = true) =>
+                                void runResumeAIAnalysis(activeCandidate, force)
+                              }
+                            />
+
+                            {/* 6-Dimension Scores & Missing Gaps Quick Review */}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                              <div className="p-4 border border-slate-200 rounded-md space-y-2.5">
+                                <h4 className="text-xs font-bold text-slate-900">
+                                  6-Dimension Rubric Summary
+                                </h4>
+                                <div className="space-y-2">
+                                  {Object.entries(activeCandidate.dimension_scores).map(
+                                    ([dim, val]) => (
+                                      <div key={dim} className="space-y-1">
+                                        <div className="flex items-center justify-between text-[11px]">
+                                          <span className="capitalize font-medium text-slate-700">
+                                            {dim}
+                                          </span>
+                                          <span className="font-mono font-bold tabular-nums text-slate-900">
+                                            {val}%
+                                          </span>
+                                        </div>
+                                        <div className="w-full h-1.5 bg-slate-100 rounded-xs overflow-hidden">
+                                          <div
+                                            className={`h-full ${
+                                              val >= cutoffScore ? 'bg-[#0D7A5F]' : 'bg-slate-400'
+                                            }`}
+                                            style={{ width: `${val}%` }}
+                                          />
+                                        </div>
+                                      </div>
+                                    )
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="p-4 border border-slate-200 rounded-md space-y-2.5">
+                                <h4 className="text-xs font-bold text-slate-900">
+                                  Interview Probe &amp; Skill Gaps
+                                </h4>
+                                {activeCandidate.missing_skills.length > 0 ? (
+                                  <ul className="space-y-1.5 text-[11px] text-slate-600">
+                                    {activeCandidate.missing_skills.slice(0, 4).map((sk, idx) => (
+                                      <li key={idx} className="flex items-start gap-1.5">
+                                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                                        <span>
+                                          <strong className="text-slate-800">{sk}:</strong> Probe
+                                          applied production experience in panel.
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <p className="text-[11px] text-[#0D7A5F] font-medium">
+                                    All core role requirements are evidenced in the resume.
+                                  </p>
+                                )}
+
+                                {Object.keys(activeCandidate.skill_scores || {}).length > 0 && (
+                                  <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-1.5">
+                                    {Object.entries(activeCandidate.skill_scores)
+                                      .sort((a, b) => b[1] - a[1])
+                                      .slice(0, 6)
+                                      .map(([sk, sc]) => (
+                                        <span
+                                          key={sk}
+                                          className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-medium"
+                                        >
+                                          {sk}{' '}
+                                          <strong className="font-mono text-slate-900">
+                                            {sc}/10
+                                          </strong>
+                                        </span>
+                                      ))}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="p-12 text-center text-xs text-slate-500">
+                      Select a candidate from the queue to inspect their evaluation dossier.
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : pipelineViewMode === 'shortlist' ? (
               <div className="p-5">
                 <BulkResumeShortlistPanel
                   mode="pipeline"
@@ -2870,7 +3878,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                 onOpenScheduler={handleOpenScheduler}
                 onOpenPersona={handleOpenPersona}
                 onAdvanceCandidate={(id) => handleRecruiterDecision(id, 'advance')}
-                onBackToList={() => setPipelineViewMode('list')}
+                onBackToList={() => setPipelineViewMode('split')}
               />
             ) : (
               <>
@@ -2883,15 +3891,15 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="Search name, skill, or label..."
-                      className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-[#6743ee]"
+                      className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-[#0D7A5F]"
                     />
                   </div>
 
                   <select
                     aria-label="Filter by stage"
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value)}
-                    className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none focus:border-[#6743ee]"
+                    onChange={(e) => handleStageFilterChange(e.target.value)}
+                    className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none focus:border-[#0D7A5F]"
                   >
                     <option value="all">All Stages</option>
                     <option value="Screening">Stage: Screening</option>
@@ -3581,6 +4589,68 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                       );
                     })()}
                   </div>
+
+                  {activeCandidate.pending_stage_recommendation && (
+                    <div className="mt-2.5 p-3 bg-amber-50 border border-amber-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-semibold text-amber-950">
+                          Human decision required: move {getCandidateStage(activeCandidate)} →{' '}
+                          {activeCandidate.pending_stage_recommendation.recommendedStage}
+                        </div>
+                        <p className="text-amber-900/90">
+                          {activeCandidate.pending_stage_recommendation.sourceLabel}:{' '}
+                          {activeCandidate.pending_stage_recommendation.rationale}
+                        </p>
+                      </div>
+                      {canManageCandidates ? (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onApprovePendingStage) {
+                                onApprovePendingStage(activeCandidate.candidate_id);
+                              } else if (activeCandidate.pending_stage_recommendation) {
+                                handleStageChange(
+                                  activeCandidate.candidate_id,
+                                  activeCandidate.pending_stage_recommendation.recommendedStage
+                                );
+                              }
+                            }}
+                            className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded-md text-xs font-semibold whitespace-nowrap cursor-pointer"
+                          >
+                            Approve Move
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onDismissPendingStage) {
+                                onDismissPendingStage(activeCandidate.candidate_id);
+                              } else {
+                                setCandidates((prev) =>
+                                  prev.map((c) =>
+                                    c.candidate_id === activeCandidate.candidate_id
+                                      ? {
+                                          ...c,
+                                          pending_stage_recommendation: null,
+                                          human_approval: { status: 'held' },
+                                        }
+                                      : c
+                                  )
+                                );
+                              }
+                            }}
+                            className="px-3 py-1.5 bg-white hover:bg-amber-100/60 text-amber-950 border border-amber-300 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
+                          >
+                            Keep in {getCandidateStage(activeCandidate)}
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-medium text-amber-900 whitespace-nowrap">
+                          Recruiter click required
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Right: Candidate Switcher, Overall Score & Actions */}
@@ -4346,22 +5416,119 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   </div>
                 )}
 
-                {selectedDetailTab === 'resume' && (
+                {selectedDetailTab === 'resume' && (() => {
+                  const versions = activeCandidate.resume_versions || [];
+                  const evidenceClaims =
+                    activeCandidate.evidence_claims && activeCandidate.evidence_claims.length > 0
+                      ? activeCandidate.evidence_claims
+                      : extractResumeEvidenceClaims(
+                          activeCandidate.resume_text || activeCandidate.resume_profile || ''
+                        );
+                  return (
                   <div className="space-y-4">
                     {/* Uploaded / Parsed Resume Text Viewer */}
                     <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
                         <h4 className="font-semibold text-slate-900 flex items-center gap-1.5">
-                          <FileText className="w-4 h-4 text-[#6743ee]" />
+                          <FileText className="w-4 h-4 text-[#0D7A5F]" />
                           <span>Resume Document Content</span>
                         </h4>
-                        <span className="text-[11px] text-slate-500">
-                          {activeCandidate.document_validation?.resume?.label || 'Resume Profile'}
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {activeCandidate.document_validation?.resume?.label || 'Resume Profile'} · v{Math.max(1, versions.length)}
                         </span>
                       </div>
                       <pre className="whitespace-pre-wrap font-sans text-xs text-slate-700 bg-white p-3.5 border border-slate-200 rounded-lg max-h-72 overflow-y-auto leading-relaxed">
                         {activeCandidate.resume_text || activeCandidate.resume_profile}
                       </pre>
+                    </div>
+
+                    {/* Extracted Evidence Spans & Line Citations */}
+                    <div className="p-4 bg-white border border-slate-200 rounded-lg space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="font-semibold text-slate-900 text-xs">
+                          Extracted Resume Evidence &amp; Line Citations ({evidenceClaims.length})
+                        </h4>
+                        <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                          Verbatim Grounding
+                        </span>
+                      </div>
+                      {evidenceClaims.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No structured skill or experience claims detected in resume text.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-slate-100 border border-slate-100 rounded-md max-h-56 overflow-y-auto">
+                          {evidenceClaims.slice(0, 14).map((claim) => (
+                            <div key={claim.claimId} className="px-3 py-2 text-xs flex flex-col gap-0.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-800">
+                                  {claim.canonicalValue}
+                                </span>
+                                <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                                  L{claim.lineNumber} · {claim.section} · {Math.round(claim.confidence * 100)}%
+                                </span>
+                              </div>
+                              <p className="text-slate-600 line-clamp-2">&ldquo;{claim.quote}&rdquo;</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Resume Version History */}
+                    <div className="p-4 bg-white border border-slate-200 rounded-lg space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="font-semibold text-slate-900 text-xs">
+                          Resume Version History ({Math.max(1, versions.length)})
+                        </h4>
+                        <span className="text-[11px] text-slate-500">
+                          Deduplication preserves prior assessments
+                        </span>
+                      </div>
+                      {versions.length === 0 ? (
+                        <div className="text-xs text-slate-600 flex items-center justify-between py-1">
+                          <span>v1 · Baseline profile snapshot</span>
+                          <span className="font-mono tabular-nums text-slate-500">
+                            {activeCandidate.overall_score}% score
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-100 border border-slate-100 rounded-md">
+                          {[...versions].reverse().map((ver) => (
+                            <div key={`${ver.version}-${ver.sha256}`} className="px-3 py-2 text-xs space-y-1">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="font-semibold text-slate-900 font-mono tabular-nums">
+                                  v{ver.version} · {ver.fileName || 'resume.txt'}
+                                </span>
+                                <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                  {ver.sourceChannel} · {ver.overallScore}% · #{ver.sha256.slice(0, 8)}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-2">
+                                <span>Uploaded by {ver.uploadedBy}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{new Date(ver.uploadedAt).toLocaleDateString()}</span>
+                                {ver.addedSkills.length > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-[#0D7A5F]">
+                                      +{ver.addedSkills.slice(0, 4).join(', ')}
+                                    </span>
+                                  </>
+                                )}
+                                {ver.removedSkills.length > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-rose-700">
+                                      -{ver.removedSkills.slice(0, 3).join(', ')}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {/* Custom Labels / Tags Manager */}
@@ -4457,7 +5624,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                       </div>
                     </div>
                   </div>
-                )}
+                  );
+                })()}
               </div>
             </section>
           )}
