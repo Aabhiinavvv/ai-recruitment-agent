@@ -487,6 +487,104 @@ export interface TalentSearchFeedbackItem {
   createdAt: string;
 }
 
+export type EvolutionMode = 'human_gated' | 'adaptive_auto';
+
+export interface RankingWeightVector {
+  requiredSkills: number;
+  experienceDepth: number;
+  semanticSimilarity: number;
+  keywordMatch: number;
+}
+
+export interface LearnedSkillAlias {
+  alias: string;
+  canonical: string;
+  confidence: number;
+  evidenceCount: number;
+  status: 'pending' | 'approved' | 'rejected';
+  discoveredAt: string;
+  reviewedBy?: string;
+  sourceNote: string;
+}
+
+export interface EvolutionShadowMetrics {
+  precisionAtKPercent: number | null;
+  meanReciprocalRank: number | null;
+  ndcgAtK: number | null;
+  separationGapPoints: number;
+  mandatoryCompliancePercent: number;
+  biasSwapMaxDelta: number;
+  biasSwapPassed: boolean;
+  sampleCount: number;
+  positiveCount: number;
+  negativeCount: number;
+}
+
+export interface EvolutionGenerationRecord {
+  generation: number;
+  versionLabel: string;
+  parentGeneration: number | null;
+  status: 'active' | 'candidate' | 'superseded' | 'rejected' | 'rolled_back';
+  createdAt: string;
+  createdBy: string;
+  promotedAt?: string;
+  promotedBy?: string;
+  synthesisEngine: string;
+  summary: string;
+  rankingWeights: RankingWeightVector;
+  weightDeltas: RankingWeightVector;
+  stageRecommendationThreshold: number;
+  thresholdDelta: number;
+  experienceCurveBoost: number;
+  evolvedPromptDirectives: string[];
+  learnedAliasesAdded: string[];
+  shadowMetrics: EvolutionShadowMetrics;
+  baselineMetrics: EvolutionShadowMetrics;
+  gateDecision: 'passed_auto_promoted' | 'passed_awaiting_approval' | 'blocked_regression' | 'blocked_bias';
+  gateNotes: string[];
+  signalBreakdown: {
+    feedbackRelevant: number;
+    feedbackIrrelevant: number;
+    humanApprovedOrAdvanced: number;
+    humanRejectedOrDismissed: number;
+    disagreementsObserved: number;
+  };
+}
+
+export interface EvolutionOutcomeEvent {
+  eventId: string;
+  candidateId: string;
+  candidateName: string;
+  source: 'search_feedback' | 'human_approval' | 'stage_decision';
+  label: 0 | 1;
+  createdAt: string;
+  actor: string;
+  note: string;
+  features: {
+    requiredSkillsScore: number;
+    experienceDepthScore: number;
+    semanticSimilarityScore: number;
+    keywordMatchScore: number;
+  };
+}
+
+export interface AgentEvolutionState {
+  companyId: string;
+  mode: EvolutionMode;
+  activeGeneration: number;
+  activeWeights: RankingWeightVector;
+  stageRecommendationThreshold: number;
+  experienceCurveBoost: number;
+  evolvedPromptDirectives: string[];
+  learnedSkillAliases: LearnedSkillAlias[];
+  generations: EvolutionGenerationRecord[];
+  outcomeSignalsCount: number;
+  lastEvolvedAt: string | null;
+  lastAutoTriggeredAt: string | null;
+  totalCyclesRun: number;
+  updatedAt: string;
+}
+
 export type ATSTier = 'Excellent' | 'Strong' | 'Moderate' | 'Needs Optimization';
 
 export interface ResumeATSBreakdown {

@@ -1149,6 +1149,84 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AgentEvolutionPolicy": {
+      "title": "AgentEvolutionPolicy",
+      "description": "Persisted self-adapting and evolving agent genome, learned skill aliases, prompt directives, and generation lineage per company workspace.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["human_gated", "adaptive_auto"]
+        },
+        "activeGeneration": {
+          "type": "number",
+          "description": "Currently active evolved policy generation (>= 1)"
+        },
+        "activeWeights": {
+          "type": "object",
+          "description": "Normalized bounded ranking weight vector summing to 1.0"
+        },
+        "stageRecommendationThreshold": {
+          "type": "number",
+          "description": "Calibrated score threshold (58-90) for proposing human-gated stage recommendations"
+        },
+        "experienceCurveBoost": {
+          "type": "number",
+          "description": "Bounded experience depth multiplier (0.5-2.0)"
+        },
+        "evolvedPromptDirectives": {
+          "type": "array",
+          "description": "Neutral skill-focused hiring directives injected into Job Analysis Agent (<= 10)"
+        },
+        "learnedSkillAliases": {
+          "type": "array",
+          "description": "Discovered non-demographic domain skill aliases and approval status (<= 25)"
+        },
+        "generations": {
+          "type": "array",
+          "description": "Versioned evolution lineage with shadow metrics and rollback checkpoints (<= 20)"
+        },
+        "outcomeSignalsCount": {
+          "type": "number"
+        },
+        "totalCyclesRun": {
+          "type": "number"
+        },
+        "lastEvolvedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "companyId",
+        "mode",
+        "activeGeneration",
+        "activeWeights",
+        "stageRecommendationThreshold",
+        "experienceCurveBoost",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1211,6 +1289,10 @@
     "/companies/{companyId}/problemBank/{problemId}": {
       "schema": { "$ref": "#/entities/CompanyCustomProblem" },
       "description": "Proprietary company coding and Data Science problem bank with custom hidden edge-case tests per job brief."
+    },
+    "/companies/{companyId}/agentEvolution/{policyDocId}": {
+      "schema": { "$ref": "#/entities/AgentEvolutionPolicy" },
+      "description": "Persisted self-adapting agent policy genome, learned skill aliases, and generation lineage per company workspace."
     }
   }
 }

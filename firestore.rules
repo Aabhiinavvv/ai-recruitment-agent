@@ -577,6 +577,51 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAgentEvolutionPolicy(data, companyId) {
+      return data.keys().hasAll([
+          'companyId', 'mode', 'activeGeneration', 'activeWeights',
+          'stageRecommendationThreshold', 'experienceCurveBoost',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'companyId', 'mode', 'activeGeneration', 'activeWeights',
+          'stageRecommendationThreshold', 'experienceCurveBoost',
+          'evolvedPromptDirectives', 'learnedSkillAliases', 'generations',
+          'outcomeSignalsCount', 'totalCyclesRun', 'lastEvolvedAt',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.companyId)
+        && data.companyId == companyId
+        && data.mode in ['human_gated', 'adaptive_auto']
+        && data.activeGeneration is number && data.activeGeneration >= 1 && data.activeGeneration <= 10000
+        && data.activeWeights is map
+        && data.stageRecommendationThreshold is number
+        && data.stageRecommendationThreshold >= 58 && data.stageRecommendationThreshold <= 90
+        && data.experienceCurveBoost is number
+        && data.experienceCurveBoost >= 0.5 && data.experienceCurveBoost <= 2.0
+        && (!('evolvedPromptDirectives' in data) || (
+          data.evolvedPromptDirectives is list
+          && data.evolvedPromptDirectives.size() <= 10
+          && (data.evolvedPromptDirectives.size() == 0 || data.evolvedPromptDirectives[0] is string)
+        ))
+        && (!('learnedSkillAliases' in data) || (
+          data.learnedSkillAliases is list
+          && data.learnedSkillAliases.size() <= 25
+          && (data.learnedSkillAliases.size() == 0 || data.learnedSkillAliases[0] is map)
+        ))
+        && (!('generations' in data) || (
+          data.generations is list
+          && data.generations.size() <= 20
+          && (data.generations.size() == 0 || data.generations[0] is map)
+        ))
+        && (!('outcomeSignalsCount' in data) || (data.outcomeSignalsCount is number && data.outcomeSignalsCount >= 0 && data.outcomeSignalsCount <= 100000))
+        && (!('totalCyclesRun' in data) || (data.totalCyclesRun is number && data.totalCyclesRun >= 0 && data.totalCyclesRun <= 100000))
+        && (!('lastEvolvedAt' in data) || data.lastEvolvedAt == null || (data.lastEvolvedAt is string && data.lastEvolvedAt.size() <= 40))
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Startup Connection Check Document (Authenticated single-doc read only)
     // -------------------------------------------------------------------------
@@ -1161,6 +1206,43 @@ service cloud.firestore {
           && isValidId(problemId)
           && isVerifiedUser()
           && isCompanyRecruiterOrAdmin(companyId);
+      }
+
+      // Self-Adapting & Evolving Agent Policy Genome (Readable by active members; writable by Recruiters/Admins)
+      match /agentEvolution/{policyDocId} {
+        allow get: if isValidId(companyId)
+          && policyDocId == 'current'
+          && (isActiveCompanyMember(companyId) || isBootstrappedAdmin());
+        allow list: if false;
+
+        allow create: if isValidId(companyId)
+          && policyDocId == 'current'
+          && isVerifiedUser()
+          && isValidAgentEvolutionPolicy(incoming(), companyId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && exists(companyPath(companyId))
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId)
+          && policyDocId == 'current'
+          && isVerifiedUser()
+          && isValidAgentEvolutionPolicy(incoming(), companyId)
+          && isCompanyRecruiterOrAdmin(companyId)
+          && incoming().companyId == existing().companyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'mode', 'activeGeneration', 'activeWeights',
+            'stageRecommendationThreshold', 'experienceCurveBoost',
+            'evolvedPromptDirectives', 'learnedSkillAliases', 'generations',
+            'outcomeSignalsCount', 'totalCyclesRun', 'lastEvolvedAt',
+            'updatedByUid', 'updatedAt'
+          ]);
+
+        allow delete: if false;
       }
     }
   }

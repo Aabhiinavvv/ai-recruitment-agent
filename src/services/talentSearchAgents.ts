@@ -18,6 +18,11 @@ import {
   getSkillSearchAliases,
 } from './evidenceTaxonomyEngine.ts';
 import { isSqlAvailable } from '../db/index.ts';
+import {
+  formatFormulaFromWeights,
+  getActiveEvolutionPolicy,
+} from './agentEvolutionEngine.ts';
+import type { EvolutionMode, RankingWeightVector } from '../types/index.ts';
 
 export interface ParsedSearchQuerySpec {
   rawQuery: string;
@@ -128,6 +133,16 @@ export interface TalentSearchRunResponse {
     fairnessProtectedAttributesExcluded: boolean;
     pendingHumanApprovals: number;
     flags: string[];
+  };
+  evolutionMeta: {
+    generation: number;
+    versionLabel: string;
+    mode: EvolutionMode;
+    weights: RankingWeightVector;
+    stageRecommendationThreshold: number;
+    evolvedPromptDirectivesCount: number;
+    approvedAliasesCount: number;
+    formulaText: string;
   };
 }
 
@@ -312,6 +327,7 @@ async function runJobAnalysisAgent(params: {
   explicitTopK?: number;
   explicitMinYears?: number;
   explicitRequiredSkills?: string[];
+  evolvedPromptDirectives?: string[];
 }): Promise<ParsedSearchQuerySpec> {
   const rawQuery = (params.queryText || '').trim() ||
     `Find 10 candidates for ${params.brief?.job_title || 'AI/ML Engineer'} matching ${params.brief?.requirements || 'Python, AWS'}`;
@@ -375,7 +391,10 @@ async function runJobAnalysisAgent(params: {
         model: 'gemini-4-hydrogen',
         store: false,
         system_instruction:
-          'You are the Job Analysis Agent. Parse the recruiter search query into structured hiring filters and canonical skill names. Return strict JSON only.',
+          'You are the Job Analysis Agent. Parse the recruiter search query into structured hiring filters and canonical skill names. Return strict JSON only.' +
+          (params.evolvedPromptDirectives && params.evolvedPromptDirectives.length > 0
+            ? `\nEvolved neutral hiring directives:\n- ${params.evolvedPromptDirectives.join('\n- ')}`
+            : ''),
         input: `Query: "${rawQuery}"\nActive Brief Role: "${params.brief?.job_title || ''}"\nActive Brief Requirements: "${params.brief?.requirements || ''}"`,
         response_format: {
           type: 'text',
@@ -537,12 +556,14 @@ export async function executeSevenAgentTalentSearch(params: {
   queryText: string;
   candidates: Candidate[];
   brief?: HiringBrief | null;
+  companyId?: string | null;
   explicitTopK?: number;
   explicitMinYears?: number;
   explicitRequiredSkills?: string[];
   strictMandatoryFilter?: boolean;
 }): Promise<TalentSearchRunResponse> {
   loadPersistedFeedbackOnce();
+  const activeEvolution = getActiveEvolutionPolicy(params.companyId);
   const runStart = Date.now();
   const runId = `tsearch-${Date.now()}`;
   const strictFilter = params.strictMandatoryFilter !== false;
@@ -563,6 +584,7 @@ export async function executeSevenAgentTalentSearch(params: {
     explicitTopK: params.explicitTopK,
     explicitMinYears: params.explicitMinYears,
     explicitRequiredSkills: params.explicitRequiredSkills,
+    evolvedPromptDirectives: activeEvolution.evolvedPromptDirectives,
   });
   agentLogs.push({
     stepNumber: 2,
@@ -741,7 +763,11 @@ export async function executeSevenAgentTalentSearch(params: {
     for (const reqSkill of parsedQuery.requiredSkills) {
       const reqCan = canonicalizeSkill(reqSkill);
       const hasCanonical = candCanonicalLower.has(reqCan.toLowerCase());
-      const hasAliasInText = getSkillSearchAliases(reqSkill).some((alias) =>
+      const evolvedAliases = activeEvolution.approvedAliases
+        .filter((a) => a.canonical.toLowerCase() === reqCan.toLowerCase())
+        .map((a) => a.alias);
+      const allAliases = [...getSkillSearchAliases(reqSkill), ...evolvedAliases];
+      const hasAliasInText = allAliases.some((alias) =>
         rawResumeLower.includes(alias)
       );
       if (hasCanonical || hasAliasInText) {
@@ -820,19 +846,26 @@ export async function executeSevenAgentTalentSearch(params: {
 
     const targetExpDenominator = Math.max(3, parsedQuery.minExperienceYears || 3);
     const experienceDepthScore = Math.round(
-      Math.min(100, Math.max(25, (item.experienceYears / targetExpDenominator) * 80 + 18))
+      Math.min(
+        100,
+        Math.max(
+          25,
+          ((item.experienceYears / targetExpDenominator) * 80 * activeEvolution.experienceCurveBoost) + 18
+        )
+      )
     );
 
+    const w = activeEvolution.weights;
     const mandatoryPenalty = evalInfo.mandatoryPassed ? 0 : 28;
     const weightedTotal = Math.max(
       0,
       Math.min(
         100,
         Math.round(
-          requiredSkillsScore * 0.35 +
-            experienceDepthScore * 0.25 +
-            sem.semanticSimilarityScore * 0.25 +
-            sem.keywordMatchScore * 0.15 -
+          requiredSkillsScore * w.requiredSkills +
+            experienceDepthScore * w.experienceDepth +
+            sem.semanticSimilarityScore * w.semanticSimilarity +
+            sem.keywordMatchScore * w.keywordMatch -
             mandatoryPenalty
         )
       )
@@ -886,7 +919,7 @@ export async function executeSevenAgentTalentSearch(params: {
         semanticSimilarityScore: sem.semanticSimilarityScore,
         keywordMatchScore: sem.keywordMatchScore,
         weightedTotal,
-        formulaText: `0.35×Skills(${requiredSkillsScore}) + 0.25×Exp(${experienceDepthScore}) + 0.25×Vector(${sem.semanticSimilarityScore}) + 0.15×Keyword(${sem.keywordMatchScore})`,
+        formulaText: `${activeEvolution.weights.requiredSkills.toFixed(2)}×Skills(${requiredSkillsScore}) + ${activeEvolution.weights.experienceDepth.toFixed(2)}×Exp(${experienceDepthScore}) + ${activeEvolution.weights.semanticSimilarity.toFixed(2)}×Vector(${sem.semanticSimilarityScore}) + ${activeEvolution.weights.keywordMatch.toFixed(2)}×Keyword(${sem.keywordMatchScore})`,
       },
       supportingEvidence: prioritizedSkillEvidence,
       experienceEvidence: item.experienceEvidence.slice(0, 4),
@@ -915,8 +948,8 @@ export async function executeSevenAgentTalentSearch(params: {
     stepNumber: 6,
     agentId: 'ranking',
     agentName: 'Ranking Agent',
-    responsibility: 'Computes transparent weighted match scores and returns Top-N with evidence',
-    technology: 'Transparent Scoring Engine (35% Skills · 25% Exp · 25% Vector · 15% Keyword)',
+    responsibility: 'Computes transparent weighted match scores using active evolved policy and returns Top-N with evidence',
+    technology: `Evolved Scoring Engine (${activeEvolution.versionLabel}: ${formatFormulaFromWeights(activeEvolution.weights)})`,
     status: 'completed',
     durationMs: Math.max(1, Date.now() - a6Start),
     inputSummary: `${scoredMatches.length} screened candidates`,
@@ -1029,6 +1062,16 @@ export async function executeSevenAgentTalentSearch(params: {
       fairnessProtectedAttributesExcluded: true,
       pendingHumanApprovals,
       flags: auditFlags,
+    },
+    evolutionMeta: {
+      generation: activeEvolution.generation,
+      versionLabel: activeEvolution.versionLabel,
+      mode: activeEvolution.mode,
+      weights: activeEvolution.weights,
+      stageRecommendationThreshold: activeEvolution.stageRecommendationThreshold,
+      evolvedPromptDirectivesCount: activeEvolution.evolvedPromptDirectives.length,
+      approvedAliasesCount: activeEvolution.approvedAliases.length,
+      formulaText: formatFormulaFromWeights(activeEvolution.weights),
     },
   };
 }

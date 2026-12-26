@@ -74,6 +74,18 @@ import {
   detectCandidateAdaptiveDomain,
 } from './src/services/codingRankingService.ts';
 import {
+  getAgentEvolutionState,
+  hydrateAgentEvolutionState,
+  listEvolutionOutcomeEvents,
+  promoteEvolutionGeneration,
+  recordEvolutionOutcomeEvent,
+  resetAgentEvolutionToBaseline,
+  rollbackEvolutionGeneration,
+  runAgentEvolutionCycle,
+  setAgentEvolutionMode,
+  updateLearnedSkillAliasStatus,
+} from './src/services/agentEvolutionEngine.ts';
+import {
   runFollowUpEmailAgentWithGemini,
   runSideBySideComparisonAgentWithGemini,
 } from './src/services/geminiDebriefFollowUpAgent.ts';
@@ -1002,10 +1014,14 @@ async function startServer() {
         return;
       }
 
+      const headerCompanyId =
+        typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null;
+
       const result = await executeSevenAgentTalentSearch({
         queryText: typeof queryText === 'string' ? queryText.slice(0, 800) : '',
         candidates,
         brief: brief || null,
+        companyId: headerCompanyId,
         explicitTopK:
           typeof explicitTopK === 'number' && Number.isFinite(explicitTopK)
             ? Math.max(1, Math.min(50, explicitTopK))
@@ -1091,6 +1107,23 @@ async function startServer() {
       reviewerRole: typeof reviewerRole === 'string' && reviewerRole.trim() ? reviewerRole.trim().slice(0, 40) : 'recruiter',
     });
 
+    const headerCompanyId =
+      typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null;
+    recordEvolutionOutcomeEvent(headerCompanyId, {
+      candidateId: saved.candidateId,
+      candidateName: saved.candidateName,
+      source: 'search_feedback',
+      label: verdict === 'relevant' ? 1 : 0,
+      actor: saved.reviewerName,
+      note: `Marked search result ${verdict}${typeof saved.rankPosition === 'number' ? ` at rank #${saved.rankPosition}` : ''}`,
+      features: {
+        requiredSkillsScore: saved.matchScore ?? (verdict === 'relevant' ? 84 : 52),
+        experienceDepthScore: saved.matchScore ?? (verdict === 'relevant' ? 80 : 54),
+        semanticSimilarityScore: saved.matchScore ?? (verdict === 'relevant' ? 82 : 55),
+        keywordMatchScore: saved.matchScore ?? (verdict === 'relevant' ? 78 : 50),
+      },
+    });
+
     void recordServerRouteAudit(req, {
       category: 'candidate_decision',
       action: `Recorded search relevance feedback (${verdict}) for ${saved.candidateName}`,
@@ -1120,6 +1153,207 @@ async function startServer() {
         'Failed to run talent evaluation framework.'
       );
     }
+  });
+
+  // Self-Adapting & Evolving Agent Routes
+  app.get('/api/ai/agent-evolution', (req, res) => {
+    const companyId =
+      (typeof req.query?.companyId === 'string' ? req.query.companyId : null) ||
+      (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+    res.json({
+      state: getAgentEvolutionState(companyId),
+      events: listEvolutionOutcomeEvents(companyId).slice(0, 60),
+    });
+  });
+
+  app.post('/api/ai/agent-evolution/evolve', async (req, res) => {
+    try {
+      const { companyId, candidates, brief, actorName, triggerType } = req.body || {};
+      const resolvedCompanyId =
+        (typeof companyId === 'string' ? companyId : null) ||
+        (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+      if (!Array.isArray(candidates)) {
+        res.status(400).json({ error: 'candidates array is required to run an evolution cycle.' });
+        return;
+      }
+      const feedback = listTalentSearchFeedback();
+      const result = await runAgentEvolutionCycle({
+        companyId: resolvedCompanyId,
+        candidates,
+        feedback,
+        brief: brief || null,
+        actorName: typeof actorName === 'string' ? actorName.slice(0, 100) : undefined,
+        triggerType: triggerType === 'auto_feedback' ? 'auto_feedback' : 'manual',
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `Agent Evolution Cycle ${result.newGeneration.versionLabel} (${result.newGeneration.gateDecision})`,
+        subject: `Gen v${result.newGeneration.generation}`,
+        metadata: {
+          mode: result.state.mode,
+          activeGeneration: result.state.activeGeneration,
+          biasDelta: result.newGeneration.shadowMetrics.biasSwapMaxDelta,
+        },
+      });
+
+      res.json({
+        state: result.state,
+        newGeneration: result.newGeneration,
+        events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60),
+      });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/agent-evolution/evolve',
+        error,
+        'Failed to run agent evolution cycle.'
+      );
+    }
+  });
+
+  app.post('/api/ai/agent-evolution/promote', (req, res) => {
+    try {
+      const { companyId, generation, reviewerName } = req.body || {};
+      const resolvedCompanyId =
+        (typeof companyId === 'string' ? companyId : null) ||
+        (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+      const genNum = Number(generation);
+      if (!Number.isInteger(genNum) || genNum < 1) {
+        res.status(400).json({ error: 'Valid generation integer is required.' });
+        return;
+      }
+      const state = promoteEvolutionGeneration(
+        resolvedCompanyId,
+        genNum,
+        typeof reviewerName === 'string' ? reviewerName.slice(0, 100) : 'Recruiter'
+      );
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `Promoted evolved agent generation v${genNum}`,
+        subject: `Gen v${genNum}`,
+      });
+      res.json({ state, events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60) });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to promote generation.' });
+    }
+  });
+
+  app.post('/api/ai/agent-evolution/rollback', (req, res) => {
+    try {
+      const { companyId, generation, reviewerName } = req.body || {};
+      const resolvedCompanyId =
+        (typeof companyId === 'string' ? companyId : null) ||
+        (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+      const genNum = Number(generation);
+      if (!Number.isInteger(genNum) || genNum < 1) {
+        res.status(400).json({ error: 'Valid generation integer is required.' });
+        return;
+      }
+      const state = rollbackEvolutionGeneration(
+        resolvedCompanyId,
+        genNum,
+        typeof reviewerName === 'string' ? reviewerName.slice(0, 100) : 'Recruiter'
+      );
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `Rolled back evolved agent to generation v${genNum}`,
+        subject: `Gen v${genNum}`,
+      });
+      res.json({ state, events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60) });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to roll back generation.' });
+    }
+  });
+
+  app.post('/api/ai/agent-evolution/mode', (req, res) => {
+    const { companyId, mode } = req.body || {};
+    const resolvedCompanyId =
+      (typeof companyId === 'string' ? companyId : null) ||
+      (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+    if (mode !== 'human_gated' && mode !== 'adaptive_auto') {
+      res.status(400).json({ error: 'mode must be human_gated or adaptive_auto.' });
+      return;
+    }
+    const state = setAgentEvolutionMode(resolvedCompanyId, mode);
+    void recordServerRouteAudit(req, {
+      category: 'system_ai',
+      action: `Switched agent evolution mode to ${mode}`,
+      subject: 'Agent Evolution Policy',
+    });
+    res.json({ state, events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60) });
+  });
+
+  app.post('/api/ai/agent-evolution/alias', (req, res) => {
+    const { companyId, alias, status, reviewerName } = req.body || {};
+    const resolvedCompanyId =
+      (typeof companyId === 'string' ? companyId : null) ||
+      (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+    if (typeof alias !== 'string' || !alias.trim() || (status !== 'approved' && status !== 'rejected')) {
+      res.status(400).json({ error: 'alias and status (approved/rejected) are required.' });
+      return;
+    }
+    const state = updateLearnedSkillAliasStatus(
+      resolvedCompanyId,
+      alias.trim().slice(0, 40),
+      status,
+      typeof reviewerName === 'string' ? reviewerName.slice(0, 100) : 'Recruiter'
+    );
+    res.json({ state, events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60) });
+  });
+
+  app.post('/api/ai/agent-evolution/outcome', (req, res) => {
+    const { companyId, candidateId, candidateName, source, label, actor, note, features } = req.body || {};
+    const resolvedCompanyId =
+      (typeof companyId === 'string' ? companyId : null) ||
+      (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+    if (
+      typeof candidateId !== 'string' ||
+      !candidateId.trim() ||
+      (label !== 0 && label !== 1)
+    ) {
+      res.status(400).json({ error: 'candidateId and binary label (0 or 1) are required.' });
+      return;
+    }
+    const safeSource =
+      source === 'search_feedback' || source === 'human_approval' ? source : 'stage_decision';
+    const state = recordEvolutionOutcomeEvent(resolvedCompanyId, {
+      candidateId: candidateId.trim().slice(0, 64),
+      candidateName: typeof candidateName === 'string' ? candidateName.slice(0, 120) : candidateId,
+      source: safeSource,
+      label,
+      actor: typeof actor === 'string' ? actor.slice(0, 100) : 'Recruiter',
+      note: typeof note === 'string' ? note.slice(0, 220) : '',
+      features: {
+        requiredSkillsScore: Number(features?.requiredSkillsScore) || (label === 1 ? 80 : 50),
+        experienceDepthScore: Number(features?.experienceDepthScore) || (label === 1 ? 78 : 52),
+        semanticSimilarityScore: Number(features?.semanticSimilarityScore) || (label === 1 ? 80 : 54),
+        keywordMatchScore: Number(features?.keywordMatchScore) || (label === 1 ? 75 : 48),
+      },
+    });
+    res.json({ state, events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60) });
+  });
+
+  app.post('/api/ai/agent-evolution/reset', (req, res) => {
+    const { companyId } = req.body || {};
+    const resolvedCompanyId =
+      (typeof companyId === 'string' ? companyId : null) ||
+      (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+    const state = resetAgentEvolutionToBaseline(resolvedCompanyId);
+    res.json({ state, events: [] });
+  });
+
+  app.post('/api/ai/agent-evolution/hydrate', (req, res) => {
+    const { companyId, remoteState } = req.body || {};
+    const resolvedCompanyId =
+      (typeof companyId === 'string' ? companyId : null) ||
+      (typeof req.headers['x-company-id'] === 'string' ? req.headers['x-company-id'] : null);
+    if (!resolvedCompanyId || !remoteState || typeof remoteState !== 'object') {
+      res.status(400).json({ error: 'companyId and remoteState are required.' });
+      return;
+    }
+    const state = hydrateAgentEvolutionState(resolvedCompanyId, remoteState);
+    res.json({ state, events: listEvolutionOutcomeEvents(resolvedCompanyId).slice(0, 60) });
   });
 
   app.post('/api/ai/voice-notes-safety-agent', async (req, res) => {

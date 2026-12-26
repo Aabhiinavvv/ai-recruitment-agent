@@ -67,6 +67,7 @@ import {
   type MasterOrchestraRunReport,
 } from './services/masterOrchestraApi';
 import type { ExecutedDirectiveLogItem } from './components/AutonomousCommandCenter';
+import { recordEvolutionOutcomeApi } from './services/agentEvolutionApi';
 import {
   fetchWorkspaceRecords,
   saveAuditEventApi,
@@ -2259,6 +2260,25 @@ function AppContent() {
       `Human Approval Gate: ${status.toUpperCase()} candidate${rationale ? ` — ${rationale.slice(0, 80)}` : ''}`,
       `${target.name} (${target.candidate_id})`
     );
+
+    if (status === 'approved' || status === 'rejected') {
+      void recordEvolutionOutcomeApi({
+        companyId: activeCompany?.companyId || null,
+        idToken,
+        candidateId: target.candidate_id,
+        candidateName: target.name,
+        source: 'human_approval',
+        label: status === 'approved' ? 1 : 0,
+        actor: reviewerLabel,
+        note: `Human Approval Gate: ${status}${rationale ? ` — ${rationale.slice(0, 80)}` : ''}`,
+        features: {
+          requiredSkillsScore: target.dimension_scores?.technical ?? target.overall_score ?? 70,
+          experienceDepthScore: target.dimension_scores?.experience ?? target.overall_score ?? 68,
+          semanticSimilarityScore: target.ats_score ?? target.overall_score ?? 70,
+          keywordMatchScore: target.overall_score ?? 68,
+        },
+      }).catch(() => {});
+    }
   };
 
   const handleApprovePendingStage = (candidateId: string) => {
@@ -2312,6 +2332,23 @@ function AppContent() {
       `Approved AI stage move: "${prevStage}" → "${rec.recommendedStage}" (${rec.sourceLabel})`,
       `${target.name} (${candidateId})`
     );
+
+    void recordEvolutionOutcomeApi({
+      companyId: activeCompany?.companyId || null,
+      idToken,
+      candidateId: target.candidate_id,
+      candidateName: target.name,
+      source: 'stage_decision',
+      label: rec.recommendedStage === 'Rejected' ? 0 : 1,
+      actor: reviewerLabel,
+      note: `Approved ${rec.sourceLabel} move: ${prevStage} → ${rec.recommendedStage}`,
+      features: {
+        requiredSkillsScore: target.dimension_scores?.technical ?? target.overall_score ?? 70,
+        experienceDepthScore: target.dimension_scores?.experience ?? target.overall_score ?? 68,
+        semanticSimilarityScore: target.ats_score ?? target.overall_score ?? 70,
+        keywordMatchScore: target.overall_score ?? 68,
+      },
+    }).catch(() => {});
   };
 
   const handleDismissPendingStage = (candidateId: string) => {
@@ -3168,6 +3205,7 @@ function AppContent() {
               reviewerName={
                 activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter'
               }
+              userUid={user?.uid || null}
               idToken={idToken}
               companyId={activeCompany?.companyId || null}
               onHumanApprovalDecision={handleHumanApprovalDecision}

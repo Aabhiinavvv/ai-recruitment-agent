@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Activity, ArrowLeft, Layers, Play, Search } from 'lucide-react';
+import { Activity, ArrowLeft, GitBranch, Layers, Play, Search } from 'lucide-react';
+import { AgentEvolutionPanel } from '../components/AgentEvolutionPanel';
 import { ArchitectureTab } from '../components/ArchitectureTab';
 import { PageWorkspaceHeader } from '../components/PageWorkspaceHeader';
 import { TalentSearchWorkbench } from '../components/TalentSearchWorkbench';
@@ -14,6 +15,7 @@ export interface AgentsPageProps extends ArchitectureProps {
   userRole: CompanyRole;
   canManageCandidates: boolean;
   reviewerName: string;
+  userUid?: string | null;
   idToken?: string | null;
   companyId?: string | null;
   onHumanApprovalDecision: (
@@ -31,6 +33,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
   userRole,
   canManageCandidates,
   reviewerName,
+  userUid,
   idToken,
   companyId,
   onHumanApprovalDecision,
@@ -38,9 +41,9 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
   onAppendAudit,
   ...archProps
 }) => {
-  const [agentsViewMode, setAgentsViewMode] = useState<'talent_search' | 'orchestra'>(
-    'talent_search'
-  );
+  const [agentsViewMode, setAgentsViewMode] = useState<
+    'talent_search' | 'evolution' | 'orchestra'
+  >('talent_search');
 
   const healthyCount =
     archProps.healthReport?.agents.filter((a) => a.status === 'healthy').length ?? 0;
@@ -92,9 +95,9 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
         }
       />
 
-      {/* Mode Switcher: 7-Agent Talent Search & Evaluation vs Orchestra Diagnostics */}
+      {/* Mode Switcher: 7-Agent Talent Search, Self-Evolving Agent, Orchestra Diagnostics */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
           <button
             type="button"
             onClick={() => setAgentsViewMode('talent_search')}
@@ -106,6 +109,18 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
           >
             <Search className="w-3.5 h-3.5 text-[#0D7A5F]" />
             <span>7-Agent Talent Search &amp; Evaluation</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAgentsViewMode('evolution')}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              agentsViewMode === 'evolution'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5 text-[#0D7A5F]" />
+            <span>Self-Evolving Agent</span>
           </button>
           <button
             type="button"
@@ -133,6 +148,19 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
           companyId={companyId}
           onHumanApprovalDecision={onHumanApprovalDecision}
           onSelectCandidateForReview={onSelectCandidateForReview}
+          onAppendAudit={onAppendAudit}
+          onOpenEvolution={() => setAgentsViewMode('evolution')}
+        />
+      ) : agentsViewMode === 'evolution' ? (
+        <AgentEvolutionPanel
+          candidates={archProps.candidates}
+          brief={archProps.brief}
+          userRole={userRole}
+          canManageCandidates={canManageCandidates}
+          reviewerName={reviewerName}
+          userUid={userUid}
+          idToken={idToken}
+          companyId={companyId}
           onAppendAudit={onAppendAudit}
         />
       ) : (

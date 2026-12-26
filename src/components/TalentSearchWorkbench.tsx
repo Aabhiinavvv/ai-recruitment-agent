@@ -42,6 +42,7 @@ export interface TalentSearchWorkbenchProps {
   ) => void;
   onSelectCandidateForReview?: (candidateId: string) => void;
   onAppendAudit?: (actor: string, action: string, subject: string) => void;
+  onOpenEvolution?: () => void;
 }
 
 const DEFAULT_QUERY =
@@ -80,6 +81,7 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
   onHumanApprovalDecision,
   onSelectCandidateForReview,
   onAppendAudit,
+  onOpenEvolution,
 }) => {
   const [queryText, setQueryText] = useState<string>(DEFAULT_QUERY);
   const [explicitMinYears, setExplicitMinYears] = useState<string>('');
@@ -550,8 +552,21 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
               </button>
             </div>
 
-            <div className="text-xs text-slate-500 font-mono tabular-nums">
-              Scoring Formula: 35% Required Skills · 25% Experience Depth · 25% Vector Similarity · 15% Keyword Match
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono tabular-nums">
+              <span>
+                {searchResult.evolutionMeta
+                  ? `${searchResult.evolutionMeta.versionLabel}: ${searchResult.evolutionMeta.formulaText}`
+                  : 'Scoring Formula: 35% Required Skills · 25% Experience Depth · 25% Vector Similarity · 15% Keyword Match'}
+              </span>
+              {onOpenEvolution && (
+                <button
+                  type="button"
+                  onClick={onOpenEvolution}
+                  className="font-sans font-semibold text-[#0D7A5F] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Evolve Policy
+                </button>
+              )}
             </div>
           </div>
 
