@@ -23,6 +23,7 @@ export async function runSevenAgentTalentSearchApi(params: {
   brief?: HiringBrief | null;
   explicitTopK?: number;
   explicitMinYears?: number;
+  explicitMaxYears?: number | null;
   explicitRequiredSkills?: string[];
   strictMandatoryFilter?: boolean;
   idToken?: string | null;
@@ -41,6 +42,7 @@ export async function runSevenAgentTalentSearchApi(params: {
       brief: params.brief || null,
       explicitTopK: params.explicitTopK,
       explicitMinYears: params.explicitMinYears,
+      explicitMaxYears: params.explicitMaxYears,
       explicitRequiredSkills: params.explicitRequiredSkills,
       strictMandatoryFilter: params.strictMandatoryFilter,
     }),

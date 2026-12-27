@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Candidate,
+  CandidateDigitalProfileReport,
   HiringBrief,
   OutreachDraft,
   AuditEvent,
@@ -52,6 +53,7 @@ import type {
   MasterOrchestraRunReport,
 } from '../services/masterOrchestraApi';
 import { CandidateResumeInsightsPanel } from './CandidateResumeInsightsPanel';
+import { CandidateProfileInspectorPanel } from './CandidateProfileInspectorPanel';
 import { CandidateATSScorePanel } from './CandidateATSScorePanel';
 import { TeamSkillsGapAnalysis } from './TeamSkillsGapAnalysis';
 import { SkillRadarChart } from './SkillRadarChart';
@@ -199,6 +201,12 @@ interface HiringWorkflowTabProps {
   onOpenTalentSearch?: () => void;
   onApprovePendingStage?: (candidateId: string) => void;
   onDismissPendingStage?: (candidateId: string) => void;
+  profileJumpRequest?: { candidateId: string; nonce: number } | null;
+  onSaveProfileReport?: (
+    candidateId: string,
+    report: CandidateDigitalProfileReport,
+    updatedUrls: { githubUrl?: string; linkedinUrl?: string }
+  ) => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -279,6 +287,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   onOpenTalentSearch,
   onApprovePendingStage,
   onDismissPendingStage,
+  profileJumpRequest,
+  onSaveProfileReport,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
   const { checkQuota, recordUsageMetric } = useCompany();
@@ -328,6 +338,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [showRadarInDetail, setShowRadarInDetail] = useState<boolean>(false);
   const [rubricViewMode, setRubricViewMode] = useState<'radar' | 'grid'>('radar');
   const [confirmDeleteCandidateId, setConfirmDeleteCandidateId] = useState<string | null>(null);
+  const [highlightedCandidateId, setHighlightedCandidateId] = useState<string | null>(null);
 
   // Job Brief state
   const [selectedRolePreset, setSelectedRolePreset] = useState<string>(brief?.job_title || 'AI/ML Engineer');
@@ -390,6 +401,39 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
       setWorkspaceSection('pipeline');
     }
   }, [externalStageFilter]);
+
+  useEffect(() => {
+    if (!profileJumpRequest) return;
+    const targetId = profileJumpRequest.candidateId;
+    setWorkspaceSection('pipeline');
+    setStatusFilter('all');
+    setSearchQuery('');
+    setSelectedSkillTag(null);
+    setSelectedCustomTag(null);
+    setPipelineViewMode((prev) =>
+      prev === 'compare' || prev === 'heatmap' || prev === 'shortlist' ? 'split' : prev
+    );
+    selectCandidate(targetId);
+    setSelectedDetailTab('overview');
+    setHighlightedCandidateId(targetId);
+
+    const scrollTimer = window.setTimeout(() => {
+      window.requestAnimationFrame(() => {
+        document
+          .getElementById('selected-candidate-panel')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }, 120);
+
+    const highlightTimer = window.setTimeout(() => {
+      setHighlightedCandidateId((prev) => (prev === targetId ? null : prev));
+    }, 2800);
+
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(highlightTimer);
+    };
+  }, [profileJumpRequest?.nonce]);
 
   const handleStageFilterChange = (nextFilter: string) => {
     setStatusFilter(nextFilter);
@@ -4435,7 +4479,11 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             <section
               id="selected-candidate-panel"
               aria-label="Selected Candidate Details"
-              className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+              className={`bg-white border rounded-xl overflow-hidden scroll-mt-6 transition-all duration-300 ${
+                highlightedCandidateId === activeCandidate.candidate_id
+                  ? 'border-[#0D7A5F] ring-2 ring-[#0D7A5F]/40 shadow-md'
+                  : 'border-slate-200'
+              }`}
             >
               {/* Newly Uploaded Resume Confirmation Strip */}
               {justUploadedCandidateId === activeCandidate.candidate_id && (
@@ -4651,6 +4699,71 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                       )}
                     </div>
                   )}
+
+                  {activeCandidate.human_approval?.rationale && (() => {
+                    const hrNote = activeCandidate.human_approval;
+                    const matchedOutreach = outreachQueue.find(
+                      (d) =>
+                        d.candidate_id === activeCandidate.candidate_id &&
+                        d.interview_format === 'HR Review Note'
+                    );
+                    const wasSent = matchedOutreach?.delivery_channel === 'gmail';
+                    const isRejected = hrNote.status === 'rejected';
+                    const isHeld = hrNote.status === 'held';
+                    return (
+                      <div
+                        className={`mt-2.5 p-3 border rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs ${
+                          isRejected
+                            ? 'bg-rose-50/80 border-rose-200 text-rose-950'
+                            : isHeld
+                              ? 'bg-amber-50/80 border-amber-200 text-amber-950'
+                              : 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                        }`}
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-semibold flex flex-wrap items-center gap-2">
+                            <span>
+                              HR Review ({hrNote.status === 'approved' ? 'Approved & Advanced' : hrNote.status === 'held' ? 'Held for Review' : 'Rejected'})
+                              {hrNote.reviewerName ? ` · ${hrNote.reviewerName}` : ''}
+                            </span>
+                            {matchedOutreach && (
+                              <span
+                                className={`text-[11px] font-medium px-1.5 py-0.5 rounded border ${
+                                  wasSent
+                                    ? 'bg-white/80 border-emerald-300 text-emerald-800'
+                                    : 'bg-white/80 border-slate-300 text-slate-700'
+                                }`}
+                              >
+                                {wasSent ? 'Sent via Gmail' : 'Queued in Outreach Drafts'}
+                              </span>
+                            )}
+                          </div>
+                          <p className="opacity-90 break-words">&ldquo;{hrNote.rationale}&rdquo;</p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {matchedOutreach && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setWorkspaceSection('activity');
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-md text-[11px] font-semibold whitespace-nowrap cursor-pointer"
+                            >
+                              {wasSent ? 'View Sent Email' : 'Open Draft to Send'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedDetailTab('resume')}
+                            className="px-2.5 py-1 bg-white/80 hover:bg-white text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                          >
+                            View Notes
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Right: Candidate Switcher, Overall Score & Actions */}
@@ -4799,6 +4912,33 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                       isAnalyzing={Boolean(analyzingInsightIds[activeCandidate.candidate_id])}
                       errorMessage={insightErrors[activeCandidate.candidate_id] || null}
                       onAnalyze={(force = true) => void runResumeAIAnalysis(activeCandidate, force)}
+                    />
+
+                    {/* Live GitHub & LinkedIn Profile Inspector Agent */}
+                    <CandidateProfileInspectorPanel
+                      candidate={activeCandidate}
+                      brief={brief}
+                      canManageCandidates={canManageCandidates}
+                      idToken={idToken}
+                      companyId={companyId}
+                      onSaveProfileReport={(candidateId, report, updatedUrls) => {
+                        if (onSaveProfileReport) {
+                          onSaveProfileReport(candidateId, report, updatedUrls);
+                        } else {
+                          setCandidates((prev) =>
+                            prev.map((c) =>
+                              c.candidate_id === candidateId
+                                ? { ...c, digital_profile_report: report }
+                                : c
+                            )
+                          );
+                        }
+                        appendAudit(
+                          'Profile Inspector Agent',
+                          `Judged profile as ${report.verdict} (${report.profileScore}/100, ${report.consistencySignals.cadence})`,
+                          `${activeCandidate.name} (${candidateId})`
+                        );
+                      }}
                     />
 
                     {/* Resume ATS Score & Parseability Breakdown */}

@@ -68,6 +68,75 @@ export const CANONICAL_SKILL_TAXONOMY: SkillTaxonomyEntry[] = [
     category: 'ai_ml',
     aliases: ['llm', 'llms', 'rag', 'langchain', 'langgraph', 'llamaindex', 'hugging face', 'vllm', 'rlhf', 'fine-tuning'],
   },
+  {
+    canonical: 'Agentic AI',
+    category: 'ai_ml',
+    aliases: [
+      'agentic ai',
+      'agentic eng',
+      'agentic engineer',
+      'agentic engineering',
+      'agentic systems',
+      'agentic workflows',
+      'agentic',
+      'ai agent',
+      'ai agents',
+      'multi-agent',
+      'multi agent',
+      'autonomous agent',
+      'autonomous agents',
+      'llm agent',
+      'llm agents',
+      'agent orchestration',
+      'crewai',
+      'autogen',
+      'tool calling',
+      'function calling',
+      'mcp',
+      'model context protocol',
+      'react agent',
+    ],
+  },
+  {
+    canonical: 'Generative AI',
+    category: 'ai_ml',
+    aliases: [
+      'generative ai',
+      'genai',
+      'gen ai',
+      'foundation models',
+      'prompt engineering',
+      'openai',
+      'anthropic',
+      'claude',
+      'gemini',
+    ],
+  },
+  {
+    canonical: 'Backend',
+    category: 'backend',
+    aliases: ['backend', 'back-end', 'backend engineer', 'backend engineering', 'server-side', 'api development'],
+  },
+  {
+    canonical: 'Frontend',
+    category: 'frontend',
+    aliases: ['frontend', 'front-end', 'frontend engineer', 'frontend engineering', 'ui engineer', 'web development'],
+  },
+  {
+    canonical: 'Full Stack',
+    category: 'backend',
+    aliases: ['full stack', 'full-stack', 'fullstack', 'full stack engineer', 'full stack engineering'],
+  },
+  {
+    canonical: 'Data Engineering',
+    category: 'data',
+    aliases: ['data engineering', 'data engineer', 'etl', 'elt', 'data pipeline', 'data pipelines'],
+  },
+  {
+    canonical: 'Data Science',
+    category: 'data',
+    aliases: ['data science', 'data scientist', 'statistical modeling', 'a/b testing', 'experimentation'],
+  },
   { canonical: 'MLOps', category: 'ai_ml', aliases: ['mlops', 'kubeflow', 'mlflow', 'triton', 'model deployment', 'model serving', 'ray'] },
   { canonical: 'Pandas', category: 'data', aliases: ['pandas', 'numpy', 'data analysis'] },
   { canonical: 'React', category: 'frontend', aliases: ['react', 'next.js', 'nextjs', 'redux'] },
@@ -84,19 +153,45 @@ for (const entry of CANONICAL_SKILL_TAXONOMY) {
   }
 }
 
+const ABBREVIATION_EXPANSIONS: Array<[RegExp, string]> = [
+  [/\beng\b/g, 'engineer'],
+  [/\bengr\b/g, 'engineer'],
+  [/\bengs\b/g, 'engineers'],
+  [/\bdev\b/g, 'developer'],
+  [/\bdevs\b/g, 'developers'],
+  [/\bfe\b/g, 'frontend'],
+  [/\bbe\b/g, 'backend'],
+  [/\bds\b/g, 'data science'],
+  [/\bde\b/g, 'data engineering'],
+  [/\bpg\b/g, 'postgresql'],
+];
+
+export function normalizeSkillPhrase(raw: string): string {
+  let clean = (raw || '').trim().toLowerCase().replace(/[_]+/g, ' ').replace(/\s+/g, ' ');
+  for (const [pattern, replacement] of ABBREVIATION_EXPANSIONS) {
+    clean = clean.replace(pattern, replacement);
+  }
+  return clean;
+}
+
 export function canonicalizeSkill(rawSkill: string): string {
   const clean = rawSkill.trim();
   if (!clean) return '';
   const lower = clean.toLowerCase();
+  const normalized = normalizeSkillPhrase(clean);
   if (ALIAS_TO_CANONICAL.has(lower)) {
     return ALIAS_TO_CANONICAL.get(lower)!;
   }
+  if (ALIAS_TO_CANONICAL.has(normalized)) {
+    return ALIAS_TO_CANONICAL.get(normalized)!;
+  }
   for (const entry of CANONICAL_SKILL_TAXONOMY) {
-    if (lower.includes(entry.canonical.toLowerCase())) {
+    const canLower = entry.canonical.toLowerCase();
+    if (lower.includes(canLower) || normalized.includes(canLower)) {
       return entry.canonical;
     }
     for (const alias of entry.aliases) {
-      if (alias.length >= 3 && lower.includes(alias)) {
+      if (alias.length >= 3 && (lower.includes(alias) || normalized.includes(alias))) {
         return entry.canonical;
       }
     }
@@ -106,12 +201,20 @@ export function canonicalizeSkill(rawSkill: string): string {
 
 export function getSkillSearchAliases(skill: string): string[] {
   const canonical = canonicalizeSkill(skill);
-  const aliases = new Set<string>([skill.trim().toLowerCase(), canonical.toLowerCase()]);
+  const rawLower = skill.trim().toLowerCase();
+  const normalized = normalizeSkillPhrase(skill);
+  const aliases = new Set<string>([rawLower, normalized, canonical.toLowerCase()]);
   const entry = CANONICAL_SKILL_TAXONOMY.find(
     (e) => e.canonical.toLowerCase() === canonical.toLowerCase()
   );
   if (entry) {
     for (const a of entry.aliases) aliases.add(a.toLowerCase());
+  }
+  // Cross-link Agentic AI searches to core agent orchestration frameworks
+  if (canonical === 'Agentic AI') {
+    for (const extra of ['langgraph', 'langchain', 'llamaindex', 'agent', 'agents', 'agentic', 'ai agent', 'multi-agent', 'tool calling', 'function calling', 'crewai', 'autogen', 'mcp']) {
+      aliases.add(extra);
+    }
   }
   return Array.from(aliases).filter((a) => a.length >= 2);
 }

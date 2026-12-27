@@ -20,6 +20,7 @@ import { PublicJobApplyPage } from './components/PublicJobApplyPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   Candidate,
+  CandidateDigitalProfileReport,
   CodingArenaSummary,
   CompanyCustomProblem,
   HiringBrief,
@@ -323,7 +324,7 @@ function AppContent() {
   const navigateToPage = React.useCallback(
     (
       nextPage: AppPageId,
-      options?: { stageFilter?: HiringStage | 'all'; replace?: boolean }
+      options?: { stageFilter?: HiringStage | 'all'; replace?: boolean; skipScrollTop?: boolean }
     ) => {
       const resolvedPage: AppPageId =
         effectiveRole === 'interviewer' && nextPage === 'architecture' ? 'workflow' : nextPage;
@@ -351,7 +352,9 @@ function AppContent() {
           }
         }
         document.title = APP_ROUTES[resolvedPage].title;
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        if (!options?.skipScrollTop) {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
       }
     },
     [effectiveRole, pipelineStageFilter]
@@ -426,6 +429,10 @@ function AppContent() {
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
     SAMPLE_CANDIDATES[2]?.candidate_id || SAMPLE_CANDIDATES[0]?.candidate_id || null
   );
+  const [profileJumpRequest, setProfileJumpRequest] = useState<{
+    candidateId: string;
+    nonce: number;
+  } | null>(null);
   const selectedCandidate =
     candidates.find((c) => c.candidate_id === selectedCandidateId) || candidates[0] || null;
   const stageCounts = React.useMemo(() => {
@@ -2200,17 +2207,41 @@ function AppContent() {
     }
   };
 
-  const handleHumanApprovalDecision = (
+  const handleHumanApprovalDecision = async (
     candidateId: string,
     status: 'approved' | 'held' | 'rejected',
-    rationale?: string
-  ) => {
-    if (!permissions.canManageCandidates) return;
+    rationale?: string,
+    options?: { sendNoteToCandidate?: boolean }
+  ): Promise<{ noteSaved: boolean; emailSent: boolean; outreachQueued: boolean; message: string }> => {
+    if (!permissions.canManageCandidates) {
+      return {
+        noteSaved: false,
+        emailSent: false,
+        outreachQueued: false,
+        message: 'Recruiter or Admin permissions are required.',
+      };
+    }
     const reviewerLabel =
       activeMembership?.displayName || user?.displayName || user?.email || 'Recruiter';
     const reviewedAt = new Date().toISOString();
+    const formattedTime = new Date(reviewedAt).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
     const target = candidates.find((c) => c.candidate_id === candidateId);
-    if (!target) return;
+    if (!target) {
+      return {
+        noteSaved: false,
+        emailSent: false,
+        outreachQueued: false,
+        message: 'Candidate record not found.',
+      };
+    }
+
+    const trimmedNote = (rationale || '').trim();
+    const shouldSendToCandidate = Boolean(trimmedNote) && (options?.sendNoteToCandidate ?? true);
+    const statusLabel =
+      status === 'approved' ? 'APPROVED & ADVANCED' : status === 'held' ? 'HELD FOR REVIEW' : 'REJECTED';
 
     setCandidates((prev) =>
       prev.map((c) => {
@@ -2238,26 +2269,128 @@ function AppContent() {
           nextStage = 'Rejected';
         }
 
+        const existingNotes = (c.private_notes || '').trim();
+        const noteEntry = trimmedNote
+          ? `[HR Review — ${statusLabel} · Today at ${formattedTime} · ${reviewerLabel}]\n${trimmedNote}`
+          : '';
+        const mergedNotes = noteEntry
+          ? existingNotes
+            ? `${noteEntry}\n\n${existingNotes}`
+            : noteEntry
+          : c.private_notes;
+
         return {
           ...c,
           stage: nextStage,
           recruiter_decision: nextRecruiterDecision,
           decision_status: nextDecisionStatus,
           recommendation: nextRecommendation,
+          private_notes: mergedNotes,
+          notes_updated_at: noteEntry ? `Today at ${formattedTime}` : c.notes_updated_at,
           human_approval: {
             status,
             reviewerName: reviewerLabel,
             reviewerRole: effectiveRole,
             reviewedAt,
-            rationale,
+            rationale: trimmedNote || undefined,
           },
         };
       })
     );
 
+    let emailSent = false;
+    let outreachQueued = false;
+    let gmailErrorNotice = '';
+
+    if (shouldSendToCandidate) {
+      const companyLabel = activeCompany?.name || brief?.company_name || 'Our Hiring Team';
+      const roleLabel = brief?.job_title || target.role || 'Open Role';
+      const decisionHeadline =
+        status === 'approved'
+          ? 'Your application is moving forward'
+          : status === 'held'
+            ? 'Update on your application review'
+            : 'Update regarding your application';
+      const draftSubject = `${decisionHeadline} — ${roleLabel} at ${companyLabel}`;
+      const draftBody = [
+        `Hi ${target.name},`,
+        '',
+        status === 'approved'
+          ? `Thank you for your interest in the ${roleLabel} position at ${companyLabel}. Our hiring team has reviewed your profile and would like to move you forward to the next stage.`
+          : status === 'held'
+            ? `Thank you for your interest in the ${roleLabel} position at ${companyLabel}. Your profile is currently being reviewed by our hiring team.`
+            : `Thank you for your interest in the ${roleLabel} position at ${companyLabel}. After careful review, we will not be moving forward at this stage.`,
+        '',
+        `Note from ${reviewerLabel}:`,
+        `"${trimmedNote}"`,
+        '',
+        `Best regards,`,
+        `${reviewerLabel}`,
+        companyLabel,
+      ].join('\n');
+
+      let draftObj: OutreachDraft = {
+        id: `draft-hr-note-${Date.now()}-${target.candidate_id}`,
+        type: status === 'rejected' ? 'rejection' : 'progress',
+        candidate_id: target.candidate_id,
+        candidate_name: target.name,
+        candidate_email: target.email,
+        candidate_phone: target.phone,
+        round_name: status === 'approved' ? 'technical' : status === 'held' ? 'hr' : undefined,
+        interview_format: 'HR Review Note',
+        subject: draftSubject,
+        body: draftBody,
+        call_script: `Hi ${target.name}, calling from ${companyLabel} to share an update from ${reviewerLabel}: ${trimmedNote}`,
+        availability: status === 'approved' ? 'Upcoming weekdays' : 'N/A',
+        status: 'Draft — not sent or scheduled',
+        delivery_channel: 'queue',
+      };
+
+      if (gmailAccessToken && isValidEmailAddress(target.email)) {
+        try {
+          const sentRes = await sendCandidateEmailViaGmail({
+            to: target.email,
+            subject: draftObj.subject,
+            body: draftObj.body,
+            accessToken: gmailAccessToken,
+          });
+          emailSent = true;
+          draftObj = {
+            ...draftObj,
+            status: 'Sent / Dispatched',
+            sent_at: reviewedAt,
+            reminder_days: status === 'approved' ? 3 : 0,
+            response_status: status === 'approved' ? 'waiting' : undefined,
+            delivery_channel: 'gmail',
+            gmail_message_id: sentRes.id,
+          };
+        } catch (gmailErr) {
+          if (gmailErr instanceof GmailAuthError) {
+            clearGmailAccessToken();
+            gmailErrorNotice = ' (Gmail session expired — saved in Outreach Drafts)';
+          } else {
+            gmailErrorNotice = ' (Gmail send failed — saved in Outreach Drafts)';
+          }
+        }
+      }
+
+      setOutreachQueue((prev) => [draftObj, ...prev]);
+      outreachQueued = true;
+    }
+
+    const deliverySummary = shouldSendToCandidate
+      ? emailSent
+        ? `note saved to profile and emailed to ${target.email}`
+        : outreachQueued
+          ? `note saved to profile and queued in Outreach Drafts${gmailErrorNotice}`
+          : 'note saved to profile'
+      : trimmedNote
+        ? 'internal rationale saved to profile'
+        : 'no HR note provided';
+
     appendAudit(
       reviewerLabel,
-      `Human Approval Gate: ${status.toUpperCase()} candidate${rationale ? ` — ${rationale.slice(0, 80)}` : ''}`,
+      `Human Approval Gate: ${status.toUpperCase()} candidate (${deliverySummary})${trimmedNote ? ` — ${trimmedNote.slice(0, 80)}` : ''}`,
       `${target.name} (${target.candidate_id})`
     );
 
@@ -2270,7 +2403,7 @@ function AppContent() {
         source: 'human_approval',
         label: status === 'approved' ? 1 : 0,
         actor: reviewerLabel,
-        note: `Human Approval Gate: ${status}${rationale ? ` — ${rationale.slice(0, 80)}` : ''}`,
+        note: `Human Approval Gate: ${status}${trimmedNote ? ` — ${trimmedNote.slice(0, 80)}` : ''}`,
         features: {
           requiredSkillsScore: target.dimension_scores?.technical ?? target.overall_score ?? 70,
           experienceDepthScore: target.dimension_scores?.experience ?? target.overall_score ?? 68,
@@ -2279,6 +2412,25 @@ function AppContent() {
         },
       }).catch(() => {});
     }
+
+    return {
+      noteSaved: Boolean(trimmedNote),
+      emailSent,
+      outreachQueued,
+      message: shouldSendToCandidate
+        ? emailSent
+          ? `Decision saved. HR note saved to profile and sent to ${target.email} via Gmail.`
+          : `Decision saved. HR note saved to profile and queued in Outreach Drafts${
+              !isValidEmailAddress(target.email)
+                ? ' (add a valid email on the profile to send via Gmail).'
+                : !gmailAccessToken
+                  ? ' — connect Gmail to send immediately.'
+                  : `${gmailErrorNotice}.`
+            }`
+        : trimmedNote
+          ? `Decision saved (${statusLabel.toLowerCase()}) and internal rationale recorded on profile.`
+          : `Decision saved (${statusLabel.toLowerCase()}).`,
+    };
   };
 
   const handleApprovePendingStage = (candidateId: string) => {
@@ -2349,6 +2501,47 @@ function AppContent() {
         keywordMatchScore: target.overall_score ?? 68,
       },
     }).catch(() => {});
+  };
+
+  const handleSaveDigitalProfileReport = (
+    candidateId: string,
+    report: CandidateDigitalProfileReport,
+    updatedUrls: { githubUrl?: string; linkedinUrl?: string }
+  ) => {
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        const nextSources = [...(c.digital_profile_sources || [])];
+        const upsertSource = (sourceType: string, url?: string) => {
+          const clean = (url || '').trim();
+          if (!clean) return;
+          const idx = nextSources.findIndex(
+            (s) => s.source_type?.toLowerCase() === sourceType.toLowerCase()
+          );
+          const entry = {
+            source_type: sourceType,
+            source_ref: clean,
+            source_location: clean,
+            content: `${sourceType} profile inspected (${report.verdict}, ${report.profileScore}/100)`,
+            collected_at: report.inspectedAt,
+            verification_note: `Inspected by Profile Inspector Agent (${report.verdict})`,
+          };
+          if (idx >= 0) {
+            nextSources[idx] = { ...nextSources[idx], ...entry };
+          } else {
+            nextSources.push(entry);
+          }
+        };
+        upsertSource('GitHub', updatedUrls.githubUrl || report.githubUrl || undefined);
+        upsertSource('LinkedIn', updatedUrls.linkedinUrl || report.linkedinUrl || undefined);
+
+        return {
+          ...c,
+          digital_profile_sources: nextSources,
+          digital_profile_report: report,
+        };
+      })
+    );
   };
 
   const handleDismissPendingStage = (candidateId: string) => {
@@ -3139,6 +3332,8 @@ function AppContent() {
               externalStageFilter={pipelineStageFilter}
               onExternalStageFilterChange={handlePipelineStageChange}
               onOpenTalentSearch={() => navigateToPage('architecture')}
+              profileJumpRequest={profileJumpRequest}
+              onSaveProfileReport={handleSaveDigitalProfileReport}
             />
           )}
 
@@ -3211,9 +3406,11 @@ function AppContent() {
               onHumanApprovalDecision={handleHumanApprovalDecision}
               onSelectCandidateForReview={(candId) => {
                 setSelectedCandidateId(candId);
-                navigateToPage('workflow');
+                setProfileJumpRequest({ candidateId: candId, nonce: Date.now() });
+                navigateToPage('workflow', { stageFilter: 'all', skipScrollTop: true });
               }}
               onAppendAudit={appendAudit}
+              onSaveProfileReport={handleSaveDigitalProfileReport}
             />
           )}
 

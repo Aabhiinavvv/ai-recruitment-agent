@@ -404,6 +404,77 @@ export interface Candidate {
   evidence_claims?: ResumeEvidenceClaim[];
   human_approval?: HumanApprovalRecord;
   pending_stage_recommendation?: PendingStageRecommendation | null;
+  digital_profile_report?: CandidateDigitalProfileReport | null;
+}
+
+export interface InspectedRepoSummary {
+  name: string;
+  url: string;
+  description: string;
+  language: string | null;
+  stars: number;
+  forks: number;
+  isFork: boolean;
+  updatedAt: string;
+  topics: string[];
+}
+
+export type ProfileActivityCadence =
+  | 'Very Active (Weekly+)'
+  | 'Regular (Monthly)'
+  | 'Sporadic'
+  | 'Dormant'
+  | 'No Public Data';
+
+export type ProfileJudgeVerdict =
+  | 'Strong Builder'
+  | 'Solid Contributor'
+  | 'Developing Builder'
+  | 'Low Public Signal'
+  | 'Needs Manual Review';
+
+export interface CandidateDigitalProfileReport {
+  candidateId: string;
+  githubUrl?: string | null;
+  githubUsername?: string | null;
+  linkedinUrl?: string | null;
+  profileScore: number; // 0-100
+  verdict: ProfileJudgeVerdict;
+  regularityVerdict: string;
+  summary: string;
+  whatTheyBuilt: string[];
+  pros: string[];
+  cons: string[];
+  consistencySignals: {
+    cadence: ProfileActivityCadence;
+    isRegular: boolean;
+    publicRepos: number;
+    originalReposAnalyzed: number;
+    forkedReposAnalyzed: number;
+    originalBuildRatioPercent: number;
+    totalStars: number;
+    followers: number;
+    accountAgeYears: number;
+    pushEventsRecent: number;
+    activeDaysRecent: number;
+    daysSinceLastPush: number | null;
+    topLanguages: Array<{ language: string; repoCount: number }>;
+  };
+  recentRepos: InspectedRepoSummary[];
+  claimVerification: {
+    verifiedSkills: string[];
+    bonusRepoSkills: string[];
+    unverifiedResumeSkills: string[];
+  };
+  suggestedInterviewQuestions: string[];
+  dataSourceStatus: {
+    githubStatus: 'live_fetched' | 'not_found' | 'rate_limited' | 'error' | 'not_provided';
+    githubNote: string;
+    linkedinStatus: 'parsed_text' | 'url_only' | 'not_provided';
+    linkedinNote: string;
+    analysisEngine: string;
+  };
+  inspectedAt: string;
 }
 
 export interface PendingStageRecommendation {

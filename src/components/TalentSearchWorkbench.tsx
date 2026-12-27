@@ -8,11 +8,13 @@ import {
   Filter,
   FlaskConical,
   Lock,
+  RotateCcw,
   Search,
   ShieldCheck,
   ThumbsDown,
   ThumbsUp,
   UserCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { Candidate, HiringBrief, TalentSearchFeedbackItem } from '../types';
@@ -38,8 +40,14 @@ export interface TalentSearchWorkbenchProps {
   onHumanApprovalDecision: (
     candidateId: string,
     status: 'approved' | 'held' | 'rejected',
-    rationale?: string
-  ) => void;
+    rationale?: string,
+    options?: { sendNoteToCandidate?: boolean }
+  ) => Promise<{
+    noteSaved: boolean;
+    emailSent: boolean;
+    outreachQueued: boolean;
+    message: string;
+  } | void> | void;
   onSelectCandidateForReview?: (candidateId: string) => void;
   onAppendAudit?: (actor: string, action: string, subject: string) => void;
   onOpenEvolution?: () => void;
@@ -69,6 +77,69 @@ const PRESET_QUERIES: Array<{ label: string; query: string }> = [
 
 type WorkbenchSubView = 'results' | 'logs' | 'evaluation';
 type PoolFilterMode = 'eligible' | 'filtered_out';
+
+interface ParsedExperienceOverride {
+  min?: number;
+  max?: number | null;
+  valid: boolean;
+  label: string | null;
+}
+
+function parseExperienceOverride(raw: string): ParsedExperienceOverride {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return { min: undefined, max: undefined, valid: true, label: null };
+  }
+
+  // Range: "0-1", "0 - 1 yrs", "1 to 3", "0–2"
+  const rangeMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*(?:[-–—]|to)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)?$/i);
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1]);
+    const b = Number(rangeMatch[2]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a >= 0 && b >= 0 && a <= 40 && b <= 40) {
+      const min = Math.min(a, b);
+      const max = Math.max(a, b);
+      return { min, max, valid: true, label: `${min}–${max} yrs` };
+    }
+  }
+
+  // Upper bound: "< 2", "<= 2", "under 2", "up to 2", "max 2"
+  const upperMatch = trimmed.match(/^(?:<=|<|under|less\s+than|up\s+to|max)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)?$/i);
+  if (upperMatch) {
+    const max = Number(upperMatch[1]);
+    if (Number.isFinite(max) && max >= 0 && max <= 40) {
+      return { min: 0, max, valid: true, label: `0–${max} yrs` };
+    }
+  }
+
+  // Fresher / entry level keywords
+  if (/^(?:fresher|freshers|entry[\s-]?level|entry|new\s+grad|graduate|intern|internship)$/.test(trimmed)) {
+    return { min: 0, max: 1, valid: true, label: '0–1 yrs (entry level)' };
+  }
+
+  // Single number or "3+", "2+ yrs"
+  const singleMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*(\+)?\s*(?:years?|yrs?)?$/i);
+  if (singleMatch) {
+    const min = Number(singleMatch[1]);
+    if (Number.isFinite(min) && min >= 0 && min <= 40) {
+      return { min, max: null, valid: true, label: `${min}+ yrs` };
+    }
+  }
+
+  return {
+    min: undefined,
+    max: undefined,
+    valid: false,
+    label: 'Invalid format — try 0-1, 2+, <2, or fresher',
+  };
+}
+
+function formatExperienceLabel(minYears: number, maxYears?: number | null): string {
+  if (maxYears !== null && maxYears !== undefined) {
+    return `${minYears}–${maxYears} yrs`;
+  }
+  return `${minYears}+ yrs`;
+}
 
 export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
   candidates,
@@ -105,7 +176,33 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
   const [evaluationError, setEvaluationError] = useState<string | null>(null);
 
   const [approvalRationales, setApprovalRationales] = useState<Record<string, string>>({});
+  const [submittingApprovalId, setSubmittingApprovalId] = useState<string | null>(null);
+  const [approvalFeedbackById, setApprovalFeedbackById] = useState<
+    Record<string, { status: 'approved' | 'held' | 'rejected'; message: string; emailSent: boolean }>
+  >({});
+  const [lastRunSignature, setLastRunSignature] = useState<string | null>(null);
   const autoRanRef = useRef<boolean>(false);
+
+  const parsedExpOverride = useMemo(
+    () => parseExperienceOverride(explicitMinYears),
+    [explicitMinYears]
+  );
+
+  const hasAnyOverride =
+    explicitSkillsInput.trim() !== '' ||
+    explicitMinYears.trim() !== '' ||
+    explicitTopK.trim() !== '';
+
+  const currentFormSignature = JSON.stringify({
+    q: queryText.trim(),
+    s: explicitSkillsInput.trim(),
+    e: explicitMinYears.trim(),
+    k: explicitTopK.trim(),
+    strict: strictMandatoryFilter,
+  });
+
+  const hasUnappliedChanges =
+    lastRunSignature !== null && lastRunSignature !== currentFormSignature;
 
   const candidateById = useMemo(() => {
     const map = new Map<string, Candidate>();
@@ -126,50 +223,92 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
     return map;
   }, [feedbackList, searchResult?.parsedQuery.normalizedQueryKey]);
 
-  const executeSearch = async (overrideQuery?: string) => {
-    const activeQuery = (overrideQuery ?? queryText).trim();
-    if (!activeQuery || candidates.length === 0) return;
+  const executeSearch = async (
+    overrideQuery?: string,
+    overrideOptions?: {
+      clearOverrides?: boolean;
+      strictMandatoryFilter?: boolean;
+      skillsInput?: string;
+      expInput?: string;
+      topKInput?: string;
+    }
+  ) => {
+    if (candidates.length === 0) return;
+
+    const useClear = Boolean(overrideOptions?.clearOverrides);
+    const activeSkillsRaw = useClear ? '' : (overrideOptions?.skillsInput ?? explicitSkillsInput);
+    const activeExpRaw = useClear ? '' : (overrideOptions?.expInput ?? explicitMinYears);
+    const activeTopKRaw = useClear ? '' : (overrideOptions?.topKInput ?? explicitTopK);
+    const activeStrict = overrideOptions?.strictMandatoryFilter ?? strictMandatoryFilter;
+
+    const parsedSkills = activeSkillsRaw
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const expParsed = parseExperienceOverride(activeExpRaw);
+    if (!expParsed.valid) {
+      setSearchError('Experience override could not be parsed. Try formats like "0-1", "1-3", "2+", "<2", or "fresher".');
+      return;
+    }
+
+    const parsedTopK =
+      activeTopKRaw.trim() !== '' && Number.isFinite(Number(activeTopKRaw))
+        ? Math.max(1, Math.min(50, Math.round(Number(activeTopKRaw))))
+        : undefined;
+
+    let activeQuery = (overrideQuery ?? queryText).trim();
+    if (!activeQuery) {
+      const hasOverrideValues =
+        parsedSkills.length > 0 || expParsed.min !== undefined || parsedTopK !== undefined;
+      if (!hasOverrideValues) return;
+      const parts: string[] = [];
+      if (parsedSkills.length > 0) parts.push(parsedSkills.join(', '));
+      if (expParsed.label) parts.push(`${expParsed.label} experience`);
+      activeQuery = `Find ${parsedTopK ?? 10} candidates with ${parts.join(' and ')}`;
+    }
 
     setIsSearching(true);
     setSearchError(null);
     try {
-      const parsedMinYears =
-        explicitMinYears.trim() !== '' && Number.isFinite(Number(explicitMinYears))
-          ? Number(explicitMinYears)
-          : undefined;
-      const parsedTopK =
-        explicitTopK.trim() !== '' && Number.isFinite(Number(explicitTopK))
-          ? Math.max(1, Math.min(25, Math.round(Number(explicitTopK))))
-          : undefined;
-      const parsedSkills = explicitSkillsInput
-        .split(/[,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
       const response = await runSevenAgentTalentSearchApi({
         queryText: activeQuery,
         candidates,
         brief,
-        explicitMinYears: parsedMinYears,
+        explicitMinYears: expParsed.min,
+        explicitMaxYears: expParsed.max,
         explicitTopK: parsedTopK,
         explicitRequiredSkills: parsedSkills.length > 0 ? parsedSkills : undefined,
-        strictMandatoryFilter,
+        strictMandatoryFilter: activeStrict,
         idToken,
         companyId,
       });
 
       setSearchResult(response);
       setPoolFilterMode('eligible');
+      setLastRunSignature(
+        JSON.stringify({
+          q: (overrideQuery ?? queryText).trim(),
+          s: activeSkillsRaw.trim(),
+          e: activeExpRaw.trim(),
+          k: activeTopKRaw.trim(),
+          strict: activeStrict,
+        })
+      );
 
       const existingFeedback = await fetchTalentSearchFeedbackApi(
         response.parsedQuery.normalizedQueryKey
       ).catch(() => []);
       setFeedbackList(existingFeedback);
 
+      const expLabel = formatExperienceLabel(
+        response.parsedQuery.minExperienceYears,
+        response.parsedQuery.maxExperienceYears
+      );
       onAppendAudit?.(
         '7-Agent Talent Search',
         `Executed hybrid search (${response.returnedCount}/${response.eligibleCount} eligible from ${response.totalPoolCount} pool) for "${activeQuery.slice(0, 72)}"`,
-        `${response.parsedQuery.requiredSkills.join(', ') || 'General'} · ${response.parsedQuery.minExperienceYears}+ yrs`
+        `${response.parsedQuery.requiredSkills.join(', ') || 'General'} · ${expLabel}`
       );
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Unable to execute 7-agent search.');
@@ -181,7 +320,7 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
   useEffect(() => {
     if (!autoRanRef.current && candidates.length > 0) {
       autoRanRef.current = true;
-      void executeSearch(DEFAULT_QUERY);
+      void executeSearch(DEFAULT_QUERY, { clearOverrides: true });
     }
   }, [candidates.length]);
 
@@ -253,15 +392,40 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
     }
   }, [subView, candidates.length]);
 
-  const handleHumanApproval = (
+  const handleHumanApproval = async (
     match: RankedTalentMatch,
     decision: 'approved' | 'held' | 'rejected'
   ) => {
     if (!canManageCandidates) return;
+    const customNote = approvalRationales[match.candidateId]?.trim() || '';
     const rationale =
-      approvalRationales[match.candidateId]?.trim() ||
+      customNote ||
       `Verified rank #${match.rank} (${match.matchScore}% match) against ${searchResult?.parsedQuery.requiredSkills.join(', ') || 'role criteria'} with ${match.experienceYears} yrs experience.`;
-    onHumanApprovalDecision(match.candidateId, decision, rationale);
+
+    setSubmittingApprovalId(match.candidateId);
+    try {
+      const result = await onHumanApprovalDecision(match.candidateId, decision, rationale, {
+        sendNoteToCandidate: Boolean(customNote),
+      });
+      setApprovalRationales((prev) => ({
+        ...prev,
+        [match.candidateId]: '',
+      }));
+      setApprovalFeedbackById((prev) => ({
+        ...prev,
+        [match.candidateId]: {
+          status: decision,
+          emailSent: Boolean(result?.emailSent),
+          message:
+            result?.message ||
+            (customNote
+              ? 'Decision saved. HR note saved to profile and queued for candidate outreach.'
+              : 'Decision saved to candidate profile.'),
+        },
+      }));
+    } finally {
+      setSubmittingApprovalId(null);
+    }
   };
 
   const getLiveApprovalStatus = (match: RankedTalentMatch) => {
@@ -310,13 +474,23 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
               type="text"
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
-              placeholder="e.g. Find 10 candidates with Python, 3+ years of experience, and AWS knowledge"
-              className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]/20 focus:border-[#0D7A5F]"
+              placeholder="Type any requirement — e.g. Agentic AI engineer, 0-1 yrs, Python, LangGraph"
+              className="w-full pl-9 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]/20 focus:border-[#0D7A5F]"
             />
+            {queryText && (
+              <button
+                type="button"
+                aria-label="Clear search query"
+                onClick={() => setQueryText('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <button
             type="submit"
-            disabled={isSearching || candidates.length === 0 || !queryText.trim()}
+            disabled={isSearching || candidates.length === 0 || (!queryText.trim() && !hasAnyOverride)}
             className="px-4 py-2.5 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
           >
             <Search className="w-3.5 h-3.5" />
@@ -336,10 +510,14 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
                 setExplicitMinYears('');
                 setExplicitTopK('');
                 setExplicitSkillsInput('');
-                void executeSearch(preset.query);
+                setStrictMandatoryFilter(true);
+                void executeSearch(preset.query, {
+                  clearOverrides: true,
+                  strictMandatoryFilter: true,
+                });
               }}
               className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors whitespace-nowrap cursor-pointer ${
-                queryText.trim() === preset.query
+                queryText.trim() === preset.query && !hasAnyOverride
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
               }`}
@@ -351,59 +529,119 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
 
         {/* Optional Explicit Constraint Overrides */}
         {showAdvancedFilters && (
-          <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                Required Skills Override (comma-separated)
-              </label>
-              <input
-                type="text"
-                value={explicitSkillsInput}
-                onChange={(e) => setExplicitSkillsInput(e.target.value)}
-                placeholder="Python, AWS, FastAPI"
-                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-900"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                Min Experience (years)
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={30}
-                step={0.5}
-                value={explicitMinYears}
-                onChange={(e) => setExplicitMinYears(e.target.value)}
-                placeholder="Auto from query"
-                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs font-mono tabular-nums text-slate-900"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                Top N Limit
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={25}
-                value={explicitTopK}
-                onChange={(e) => setExplicitTopK(e.target.value)}
-                placeholder="Auto from query (e.g. 10)"
-                className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs font-mono tabular-nums text-slate-900"
-              />
-            </div>
-            <div className="flex items-end pb-1">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Required Skills Override (comma-separated)
+                </label>
                 <input
-                  type="checkbox"
-                  checked={strictMandatoryFilter}
-                  onChange={(e) => setStrictMandatoryFilter(e.target.checked)}
-                  className="rounded border-slate-300 text-[#0D7A5F] focus:ring-[#0D7A5F]"
+                  type="text"
+                  value={explicitSkillsInput}
+                  onChange={(e) => setExplicitSkillsInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void executeSearch();
+                    }
+                  }}
+                  placeholder="e.g. agentic eng, Python, AWS"
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-900"
                 />
-                <span>Enforce strict mandatory filters</span>
-              </label>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Experience Range (years)
+                </label>
+                <input
+                  type="text"
+                  value={explicitMinYears}
+                  onChange={(e) => setExplicitMinYears(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void executeSearch();
+                    }
+                  }}
+                  placeholder="e.g. 0-1, 2+, <2, fresher"
+                  className={`w-full px-2.5 py-1.5 bg-slate-50 border rounded-md text-xs font-mono tabular-nums text-slate-900 ${
+                    explicitMinYears.trim() && !parsedExpOverride.valid
+                      ? 'border-amber-400 focus:border-amber-500'
+                      : 'border-slate-200'
+                  }`}
+                />
+                {parsedExpOverride.label && (
+                  <p
+                    className={`mt-1 text-[10px] ${
+                      parsedExpOverride.valid ? 'text-[#0D7A5F]' : 'text-amber-700 font-medium'
+                    }`}
+                  >
+                    {parsedExpOverride.valid ? `Parsed: ${parsedExpOverride.label}` : parsedExpOverride.label}
+                  </p>
+                )}
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Top N Limit
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={explicitTopK}
+                  onChange={(e) => setExplicitTopK(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void executeSearch();
+                    }
+                  }}
+                  placeholder="Auto from query (e.g. 10)"
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs font-mono tabular-nums text-slate-900"
+                />
+              </div>
+              <div className="flex flex-col justify-end gap-2 pb-1">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={strictMandatoryFilter}
+                    onChange={(e) => setStrictMandatoryFilter(e.target.checked)}
+                    className="rounded border-slate-300 text-[#0D7A5F] focus:ring-[#0D7A5F]"
+                  />
+                  <span>Enforce strict mandatory filters</span>
+                </label>
+                {hasAnyOverride && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExplicitSkillsInput('');
+                      setExplicitMinYears('');
+                      setExplicitTopK('');
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer self-start"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset overrides</span>
+                  </button>
+                )}
+              </div>
             </div>
+
+            {hasUnappliedChanges && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900">
+                <span>
+                  Search parameters changed. Click <strong>Run 7-Agent Search</strong> (or press Enter) to refresh results.
+                </span>
+                <button
+                  type="button"
+                  disabled={isSearching}
+                  onClick={() => void executeSearch()}
+                  className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded text-[11px] font-semibold cursor-pointer whitespace-nowrap disabled:opacity-60"
+                >
+                  Apply &amp; Run Search
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -435,7 +673,13 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
-                Min Experience: <strong>{searchResult.parsedQuery.minExperienceYears}+ yrs</strong>
+                Experience:{' '}
+                <strong>
+                  {formatExperienceLabel(
+                    searchResult.parsedQuery.minExperienceYears,
+                    searchResult.parsedQuery.maxExperienceYears
+                  )}
+                </strong>
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
@@ -573,14 +817,36 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
           {poolFilterMode === 'eligible' && (
             <>
               {searchResult.topMatches.length === 0 ? (
-                <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+                <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
                   <FileSearch className="w-8 h-8 text-slate-400 mx-auto" />
                   <h3 className="text-sm font-semibold text-slate-900">
                     No candidates met all mandatory filter constraints
                   </h3>
                   <p className="text-xs text-slate-600 max-w-md mx-auto">
-                    Inspect the Filtered Out tab to view missing requirements, or uncheck Strict Mandatory Filter in Constraint Overrides to rank near-matches.
+                    Inspect the Filtered Out tab to see missing skills or experience gaps, or relax strict filtering to rank the closest matches by semantic similarity and skill overlap.
                   </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {strictMandatoryFilter && (
+                      <button
+                        type="button"
+                        disabled={isSearching}
+                        onClick={() => {
+                          setStrictMandatoryFilter(false);
+                          void executeSearch(undefined, { strictMandatoryFilter: false });
+                        }}
+                        className="px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        Show Closest Matches (Relax Strict Filter)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPoolFilterMode('filtered_out')}
+                      className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-medium cursor-pointer"
+                    >
+                      Inspect {searchResult.filteredOutCount} Filtered Out
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -753,86 +1019,111 @@ export const TalentSearchWorkbench: React.FC<TalentSearchWorkbenchProps> = ({
                         </div>
 
                         {/* Human Approval Gate & Profile Navigation */}
-                        <div className="pt-3 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <UserCheck className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                            <span className="font-medium text-slate-700">Human Approval Gate:</span>
-                            <span
-                              className={`font-semibold ${
-                                approval.status === 'approved'
-                                  ? 'text-[#0D7A5F]'
-                                  : approval.status === 'rejected'
-                                    ? 'text-rose-700'
-                                    : approval.status === 'held'
-                                      ? 'text-amber-700'
-                                      : 'text-slate-600'
+                        <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <UserCheck className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span className="font-medium text-slate-700">Human Approval Gate:</span>
+                              <span
+                                className={`font-semibold ${
+                                  approval.status === 'approved'
+                                    ? 'text-[#0D7A5F]'
+                                    : approval.status === 'rejected'
+                                      ? 'text-rose-700'
+                                      : approval.status === 'held'
+                                        ? 'text-amber-700'
+                                        : 'text-slate-600'
+                                }`}
+                              >
+                                {approval.status === 'approved'
+                                  ? `Approved & Advanced${approval.reviewerName ? ` by ${approval.reviewerName}` : ''}`
+                                  : approval.status === 'held'
+                                    ? `Held for Review${approval.reviewerName ? ` by ${approval.reviewerName}` : ''}`
+                                    : approval.status === 'rejected'
+                                      ? `Rejected${approval.reviewerName ? ` by ${approval.reviewerName}` : ''}`
+                                      : 'Pending Recruiter Decision'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              {canManageCandidates ? (
+                                <>
+                                  <input
+                                    type="text"
+                                    value={approvalRationales[match.candidateId] || ''}
+                                    onChange={(e) =>
+                                      setApprovalRationales((prev) => ({
+                                        ...prev,
+                                        [match.candidateId]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="HR note (saved & sent to candidate)..."
+                                    className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-md text-xs w-56 sm:w-64"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={submittingApprovalId === match.candidateId}
+                                    onClick={() => void handleHumanApproval(match, 'approved')}
+                                    className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded-md text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+                                  >
+                                    Approve &amp; Advance
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={submittingApprovalId === match.candidateId}
+                                    onClick={() => void handleHumanApproval(match, 'held')}
+                                    className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-60"
+                                  >
+                                    Hold
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={submittingApprovalId === match.candidateId}
+                                    onClick={() => void handleHumanApproval(match, 'rejected')}
+                                    className="px-2.5 py-1 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-60"
+                                  >
+                                    Reject
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                                  <Lock className="w-3.5 h-3.5" />
+                                  Recruiter or Admin role required for final stage transitions
+                                </span>
+                              )}
+
+                              {onSelectCandidateForReview && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectCandidateForReview(match.candidateId)}
+                                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-md text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                                >
+                                  <span>Inspect Profile</span>
+                                  <ArrowRight className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {approvalFeedbackById[match.candidateId] ? (
+                            <div
+                              className={`text-[11px] px-2.5 py-1.5 rounded-md border flex items-center gap-1.5 ${
+                                approvalFeedbackById[match.candidateId].emailSent
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                  : 'bg-slate-50 border-slate-200 text-slate-700'
                               }`}
                             >
-                              {approval.status === 'approved'
-                                ? `Approved & Advanced${approval.reviewerName ? ` by ${approval.reviewerName}` : ''}`
-                                : approval.status === 'held'
-                                  ? `Held for Review${approval.reviewerName ? ` by ${approval.reviewerName}` : ''}`
-                                  : approval.status === 'rejected'
-                                    ? `Rejected${approval.reviewerName ? ` by ${approval.reviewerName}` : ''}`
-                                    : 'Pending Recruiter Decision'}
-                            </span>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            {canManageCandidates ? (
-                              <>
-                                <input
-                                  type="text"
-                                  value={approvalRationales[match.candidateId] || ''}
-                                  onChange={(e) =>
-                                    setApprovalRationales((prev) => ({
-                                      ...prev,
-                                      [match.candidateId]: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="Optional approval note..."
-                                  className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-md text-xs w-44"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => handleHumanApproval(match, 'approved')}
-                                  className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#095E49] text-white rounded-md text-xs font-semibold whitespace-nowrap cursor-pointer"
-                                >
-                                  Approve &amp; Advance
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleHumanApproval(match, 'held')}
-                                  className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-                                >
-                                  Hold
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleHumanApproval(match, 'rejected')}
-                                  className="px-2.5 py-1 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-                                >
-                                  Reject
-                                </button>
-                              </>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-                                <Lock className="w-3.5 h-3.5" />
-                                Recruiter or Admin role required for final stage transitions
-                              </span>
-                            )}
-
-                            {onSelectCandidateForReview && (
-                              <button
-                                type="button"
-                                onClick={() => onSelectCandidateForReview(match.candidateId)}
-                                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-md text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                              >
-                                <span>Inspect Profile</span>
-                                <ArrowRight className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[#0D7A5F]" />
+                              <span>{approvalFeedbackById[match.candidateId].message}</span>
+                            </div>
+                          ) : (
+                            candidateById.get(match.candidateId)?.human_approval?.rationale && (
+                              <div className="text-[11px] px-2.5 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-slate-600">
+                                <span className="font-semibold text-slate-700">Latest HR note:</span>{' '}
+                                &ldquo;{candidateById.get(match.candidateId)?.human_approval?.rationale}&rdquo;
+                              </div>
+                            )
+                          )}
                         </div>
                       </article>
                     );

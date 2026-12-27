@@ -16,6 +16,7 @@ import {
   extractExperienceYearsFromResume,
   extractResumeEvidenceClaims,
   getSkillSearchAliases,
+  normalizeSkillPhrase,
 } from './evidenceTaxonomyEngine.ts';
 import { isSqlAvailable } from '../db/index.ts';
 import {
@@ -31,6 +32,7 @@ export interface ParsedSearchQuerySpec {
   requiredSkills: string[];
   preferredSkills: string[];
   minExperienceYears: number;
+  maxExperienceYears?: number | null;
   locationFilter: string | null;
   roleFocus: string;
   jobAnalysisEngine: string;
@@ -326,32 +328,79 @@ async function runJobAnalysisAgent(params: {
   brief?: HiringBrief | null;
   explicitTopK?: number;
   explicitMinYears?: number;
+  explicitMaxYears?: number | null;
   explicitRequiredSkills?: string[];
   evolvedPromptDirectives?: string[];
 }): Promise<ParsedSearchQuerySpec> {
-  const rawQuery = (params.queryText || '').trim() ||
-    `Find 10 candidates for ${params.brief?.job_title || 'AI/ML Engineer'} matching ${params.brief?.requirements || 'Python, AWS'}`;
+  const synthParts: string[] = [];
+  if (params.explicitRequiredSkills?.length) {
+    synthParts.push(params.explicitRequiredSkills.join(', '));
+  }
+  if (params.explicitMinYears !== undefined || params.explicitMaxYears != null) {
+    if (params.explicitMaxYears != null) {
+      synthParts.push(`${params.explicitMinYears ?? 0}-${params.explicitMaxYears} years experience`);
+    } else if (params.explicitMinYears !== undefined) {
+      synthParts.push(`${params.explicitMinYears}+ years experience`);
+    }
+  }
+  const rawQuery =
+    (params.queryText || '').trim() ||
+    (synthParts.length > 0
+      ? `Find ${params.explicitTopK ?? 10} candidates with ${synthParts.join(', ')}`
+      : `Find 10 candidates for ${params.brief?.job_title || 'AI/ML Engineer'} matching ${params.brief?.requirements || 'Python, AWS'}`);
   const lower = rawQuery.toLowerCase();
+  const normalizedQueryText = normalizeSkillPhrase(rawQuery);
 
-  // Extract topK ("10 candidates", "top 5", etc.)
-  let topK = params.explicitTopK ?? 10;
-  if (!params.explicitTopK) {
+  // Extract topK ("10 candidates", "top 5", etc.) — explicitTopK always wins
+  let topK =
+    params.explicitTopK !== undefined && Number.isFinite(params.explicitTopK)
+      ? Math.max(1, Math.min(50, Math.round(params.explicitTopK)))
+      : 10;
+  if (params.explicitTopK === undefined) {
     const kMatch =
       rawQuery.match(/\btop\s+(\d{1,2})\b/i) ||
-      rawQuery.match(/\b(\d{1,2})\s+(?:best\s+|top\s+)?candidates?\b/i);
+      rawQuery.match(/\b(\d{1,2})\s+(?:best\s+|top\s+)?(?:[a-z/+-]+\s+)?candidates?\b/i);
     if (kMatch) {
       topK = Math.max(1, Math.min(50, Number(kMatch[1])));
     }
   }
 
-  // Extract minExperienceYears ("3+ years", "at least 4 yrs")
-  let minExperienceYears = params.explicitMinYears ?? 0;
-  if (params.explicitMinYears === undefined) {
+  // Extract min/max experience years — explicit overrides (including 0) always win
+  let minExperienceYears =
+    params.explicitMinYears !== undefined && Number.isFinite(params.explicitMinYears)
+      ? Math.max(0, params.explicitMinYears)
+      : 0;
+  let maxExperienceYears: number | null =
+    params.explicitMaxYears !== undefined ? params.explicitMaxYears : null;
+
+  if (params.explicitMinYears === undefined && params.explicitMaxYears === undefined) {
+    const rangeMatch = rawQuery.match(
+      /(\d+(?:\.\d+)?)\s*(?:[-–—]|to)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i
+    );
+    const upperBoundMatch = rawQuery.match(
+      /(?:under|less\s+than|up\s+to|max|<=|<)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i
+    );
+    const fresherMatch = /\b(?:fresher|freshers|entry[\s-]?level|new\s+grad|graduate|intern|internship)\b/i.test(
+      rawQuery
+    );
     const yrMatch =
       rawQuery.match(/(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\s*(?:of\s+)?(?:experience|exp)?/i) ||
       rawQuery.match(/at\s+least\s+(\d+(?:\.\d+)?)\s*(?:years?|yrs?)/i);
-    if (yrMatch) {
+
+    if (rangeMatch) {
+      const a = Number(rangeMatch[1]);
+      const b = Number(rangeMatch[2]);
+      minExperienceYears = Math.min(a, b);
+      maxExperienceYears = Math.max(a, b);
+    } else if (upperBoundMatch) {
+      minExperienceYears = 0;
+      maxExperienceYears = Number(upperBoundMatch[1]);
+    } else if (fresherMatch && !yrMatch) {
+      minExperienceYears = 0;
+      maxExperienceYears = 1;
+    } else if (yrMatch) {
       minExperienceYears = Number(yrMatch[1]);
+      maxExperienceYears = null;
     }
   }
 
@@ -370,9 +419,10 @@ async function runJobAnalysisAgent(params: {
         }
         if (alias.length <= 4) {
           const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(lower);
+          const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+          return re.test(lower) || re.test(normalizedQueryText);
         }
-        return lower.includes(alias);
+        return lower.includes(alias) || normalizedQueryText.includes(alias);
       });
       if (matched) detectedSkillsSet.add(entry.canonical);
     }
@@ -423,13 +473,20 @@ async function runJobAnalysisAgent(params: {
           locationFilter?: string;
           roleFocus?: string;
         };
-        if (typeof parsed.topK === 'number' && parsed.topK >= 1 && parsed.topK <= 50 && !params.explicitTopK) {
-          topK = parsed.topK;
+        if (
+          typeof parsed.topK === 'number' &&
+          parsed.topK >= 1 &&
+          parsed.topK <= 50 &&
+          params.explicitTopK === undefined
+        ) {
+          topK = Math.round(parsed.topK);
         }
         if (
           typeof parsed.minExperienceYears === 'number' &&
           parsed.minExperienceYears >= 0 &&
-          params.explicitMinYears === undefined
+          params.explicitMinYears === undefined &&
+          params.explicitMaxYears === undefined &&
+          maxExperienceYears === null
         ) {
           minExperienceYears = Math.max(minExperienceYears, parsed.minExperienceYears);
         }
@@ -462,8 +519,10 @@ async function runJobAnalysisAgent(params: {
       JSON.stringify({
         skills: [...requiredSkills].sort(),
         minExp: minExperienceYears,
+        maxExp: maxExperienceYears,
         topK,
         loc: locationFilter || '',
+        raw: rawQuery.toLowerCase().slice(0, 120),
       })
     )
     .digest('hex')
@@ -476,6 +535,7 @@ async function runJobAnalysisAgent(params: {
     requiredSkills,
     preferredSkills: preferredSkills.filter((p) => !requiredSkills.includes(p)),
     minExperienceYears,
+    maxExperienceYears,
     locationFilter,
     roleFocus,
     jobAnalysisEngine,
@@ -497,23 +557,45 @@ function computeKeywordFullTextScore(
   cand: Candidate,
   querySpec: ParsedSearchQuerySpec
 ): number {
-  const docLower = [
-    cand.role,
-    cand.detected_title || '',
-    cand.resume_text || '',
-    cand.resume_profile || '',
-    ...(cand.extracted_skills || []),
-  ]
-    .join(' ')
-    .toLowerCase();
+  const docLower = normalizeSkillPhrase(
+    [
+      cand.role,
+      cand.detected_title || '',
+      cand.summary_excerpt || '',
+      cand.resume_text || '',
+      cand.resume_profile || '',
+      ...(cand.extracted_skills || []),
+    ].join(' ')
+  );
 
   const terms = Array.from(
     new Set([
       ...querySpec.requiredSkills.flatMap((s) => getSkillSearchAliases(s)),
-      ...querySpec.rawQuery
-        .toLowerCase()
+      ...normalizeSkillPhrase(querySpec.rawQuery)
         .split(/[^a-z0-9.+#-]+/)
-        .filter((t) => t.length >= 3 && !['candidates', 'candidate', 'with', 'years', 'year', 'experience', 'knowledge', 'find', 'asking', 'asks', 'for', 'and', 'the'].includes(t)),
+        .filter(
+          (t) =>
+            t.length >= 3 &&
+            ![
+              'candidates',
+              'candidate',
+              'with',
+              'years',
+              'year',
+              'experience',
+              'knowledge',
+              'find',
+              'asking',
+              'asks',
+              'for',
+              'and',
+              'the',
+              'top',
+              'need',
+              'want',
+              'looking',
+            ].includes(t)
+        ),
     ])
   );
 
@@ -559,6 +641,7 @@ export async function executeSevenAgentTalentSearch(params: {
   companyId?: string | null;
   explicitTopK?: number;
   explicitMinYears?: number;
+  explicitMaxYears?: number | null;
   explicitRequiredSkills?: string[];
   strictMandatoryFilter?: boolean;
 }): Promise<TalentSearchRunResponse> {
@@ -583,9 +666,14 @@ export async function executeSevenAgentTalentSearch(params: {
     brief: params.brief,
     explicitTopK: params.explicitTopK,
     explicitMinYears: params.explicitMinYears,
+    explicitMaxYears: params.explicitMaxYears,
     explicitRequiredSkills: params.explicitRequiredSkills,
     evolvedPromptDirectives: activeEvolution.evolvedPromptDirectives,
   });
+  const expSummaryLabel =
+    parsedQuery.maxExperienceYears !== null && parsedQuery.maxExperienceYears !== undefined
+      ? `${parsedQuery.minExperienceYears}–${parsedQuery.maxExperienceYears} yrs`
+      : `${parsedQuery.minExperienceYears}+ yrs`;
   agentLogs.push({
     stepNumber: 2,
     agentId: 'job_analysis',
@@ -595,7 +683,7 @@ export async function executeSevenAgentTalentSearch(params: {
     status: parsedQuery.jobAnalysisEngine.includes('Gemini') ? 'completed' : 'fallback_completed',
     durationMs: Math.max(1, Date.now() - a2Start),
     inputSummary: `"${parsedQuery.rawQuery.slice(0, 120)}"`,
-    outputSummary: `Top-${parsedQuery.topK} · MinExp ${parsedQuery.minExperienceYears} yrs · Required [${parsedQuery.requiredSkills.join(', ') || 'Role-based'}]`,
+    outputSummary: `Top-${parsedQuery.topK} · Exp ${expSummaryLabel} · Required [${parsedQuery.requiredSkills.join(', ') || 'Role-based'}]`,
     itemsIn: 1,
     itemsOut: parsedQuery.requiredSkills.length,
   });
@@ -646,7 +734,7 @@ export async function executeSevenAgentTalentSearch(params: {
     `Query: ${parsedQuery.rawQuery}`,
     `Role Focus: ${parsedQuery.roleFocus}`,
     `Mandatory Skills: ${parsedQuery.requiredSkills.join(', ')}`,
-    `Min Experience: ${parsedQuery.minExperienceYears}+ years`,
+    `Experience Target: ${expSummaryLabel}`,
     params.brief?.jd ? `Job Context: ${params.brief.jd.slice(0, 1200)}` : '',
   ]
     .filter(Boolean)
@@ -756,21 +844,65 @@ export async function executeSevenAgentTalentSearch(params: {
         `Experience ${item.experienceYears} yrs < required ${parsedQuery.minExperienceYears}+ yrs`
       );
     }
+    if (
+      parsedQuery.maxExperienceYears !== null &&
+      parsedQuery.maxExperienceYears !== undefined &&
+      item.experienceYears > parsedQuery.maxExperienceYears
+    ) {
+      failedRequirements.push(
+        `Experience ${item.experienceYears} yrs > max ${parsedQuery.maxExperienceYears} yrs`
+      );
+    }
 
     const candCanonicalLower = new Set(item.canonicalSkills.map((s) => s.toLowerCase()));
-    const rawResumeLower = (item.cand.resume_text || item.cand.resume_profile || '').toLowerCase();
+    const searchableTextRaw = [
+      item.cand.role || '',
+      item.cand.detected_title || '',
+      item.cand.summary_excerpt || '',
+      item.cand.resume_profile || '',
+      item.cand.resume_text || '',
+      ...(item.cand.extracted_skills || []),
+    ]
+      .join(' ')
+      .toLowerCase();
+    const searchableTextNorm = normalizeSkillPhrase(searchableTextRaw);
 
     for (const reqSkill of parsedQuery.requiredSkills) {
       const reqCan = canonicalizeSkill(reqSkill);
       const hasCanonical = candCanonicalLower.has(reqCan.toLowerCase());
       const evolvedAliases = activeEvolution.approvedAliases
         .filter((a) => a.canonical.toLowerCase() === reqCan.toLowerCase())
-        .map((a) => a.alias);
-      const allAliases = [...getSkillSearchAliases(reqSkill), ...evolvedAliases];
-      const hasAliasInText = allAliases.some((alias) =>
-        rawResumeLower.includes(alias)
-      );
-      if (hasCanonical || hasAliasInText) {
+        .map((a) => a.alias.toLowerCase());
+      const allAliases = Array.from(new Set([...getSkillSearchAliases(reqSkill), ...evolvedAliases]));
+      const hasAliasInText = allAliases.some((alias) => {
+        if (!alias) return false;
+        if (alias.length <= 4) {
+          const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+          return re.test(searchableTextRaw) || re.test(searchableTextNorm);
+        }
+        return searchableTextRaw.includes(alias) || searchableTextNorm.includes(alias);
+      });
+
+      // Flexible token-overlap fallback for custom multi-word requirements not in the taxonomy
+      let hasTokenMatch = false;
+      if (!hasCanonical && !hasAliasInText) {
+        const isKnownCanonical = CANONICAL_SKILL_TAXONOMY.some(
+          (entry) => entry.canonical.toLowerCase() === reqCan.toLowerCase()
+        );
+        if (!isKnownCanonical) {
+          const tokens = normalizeSkillPhrase(reqSkill)
+            .split(/[^a-z0-9.+#-]+/)
+            .filter((t) => t.length >= 3 && !['and', 'the', 'for', 'with', 'knowledge', 'skills', 'experience'].includes(t));
+          if (tokens.length > 0) {
+            hasTokenMatch = tokens.every(
+              (tok) => searchableTextRaw.includes(tok) || searchableTextNorm.includes(tok)
+            );
+          }
+        }
+      }
+
+      if (hasCanonical || hasAliasInText || hasTokenMatch) {
         matchedRequiredSkills.push(reqCan);
       } else {
         missingRequiredSkills.push(reqCan);
@@ -822,7 +954,7 @@ export async function executeSevenAgentTalentSearch(params: {
     technology: 'Deterministic Eligibility Rules + Canonical Skill Taxonomy',
     status: 'completed',
     durationMs: Math.max(1, Date.now() - a5Start),
-    inputSummary: `${parsedPool.length} candidates · Mandatory [Exp >= ${parsedQuery.minExperienceYears} yrs, Skills: ${parsedQuery.requiredSkills.join(', ') || 'Any'}]`,
+    inputSummary: `${parsedPool.length} candidates · Mandatory [Exp ${expSummaryLabel}, Skills: ${parsedQuery.requiredSkills.join(', ') || 'Any'}]`,
     outputSummary: `${eligibleItems.length} eligible passed · ${filteredOut.length} filtered out with audit reasons`,
     itemsIn: parsedPool.length,
     itemsOut: eligibleItems.length,
@@ -844,16 +976,35 @@ export async function executeSevenAgentTalentSearch(params: {
         ? Math.round((evalInfo.matchedRequiredSkills.length / parsedQuery.requiredSkills.length) * 100)
         : 90;
 
-    const targetExpDenominator = Math.max(3, parsedQuery.minExperienceYears || 3);
-    const experienceDepthScore = Math.round(
-      Math.min(
-        100,
-        Math.max(
-          25,
-          ((item.experienceYears / targetExpDenominator) * 80 * activeEvolution.experienceCurveBoost) + 18
+    let experienceDepthScore: number;
+    if (
+      parsedQuery.maxExperienceYears !== null &&
+      parsedQuery.maxExperienceYears !== undefined
+    ) {
+      if (
+        item.experienceYears >= parsedQuery.minExperienceYears &&
+        item.experienceYears <= parsedQuery.maxExperienceYears
+      ) {
+        experienceDepthScore = 96;
+      } else {
+        const distance =
+          item.experienceYears < parsedQuery.minExperienceYears
+            ? parsedQuery.minExperienceYears - item.experienceYears
+            : item.experienceYears - parsedQuery.maxExperienceYears;
+        experienceDepthScore = Math.round(Math.max(25, 88 - distance * 14));
+      }
+    } else {
+      const targetExpDenominator = Math.max(3, parsedQuery.minExperienceYears || 3);
+      experienceDepthScore = Math.round(
+        Math.min(
+          100,
+          Math.max(
+            25,
+            ((item.experienceYears / targetExpDenominator) * 80 * activeEvolution.experienceCurveBoost) + 18
+          )
         )
-      )
-    );
+      );
+    }
 
     const w = activeEvolution.weights;
     const mandatoryPenalty = evalInfo.mandatoryPassed ? 0 : 28;

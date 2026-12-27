@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { Activity, ArrowLeft, GitBranch, Layers, Play, Search } from 'lucide-react';
+import { Activity, ArrowLeft, Code2, GitBranch, Layers, Play, Search } from 'lucide-react';
 import { AgentEvolutionPanel } from '../components/AgentEvolutionPanel';
 import { ArchitectureTab } from '../components/ArchitectureTab';
 import { PageWorkspaceHeader } from '../components/PageWorkspaceHeader';
+import { ProfileInspectorBatchPanel } from '../components/ProfileInspectorBatchPanel';
 import { TalentSearchWorkbench } from '../components/TalentSearchWorkbench';
+import type { CandidateDigitalProfileReport } from '../types';
 import type { AppPageId } from '../services/appRoutes';
 import type { CompanyRole } from '../types/company';
 
@@ -21,10 +23,21 @@ export interface AgentsPageProps extends ArchitectureProps {
   onHumanApprovalDecision: (
     candidateId: string,
     status: 'approved' | 'held' | 'rejected',
-    rationale?: string
-  ) => void;
+    rationale?: string,
+    options?: { sendNoteToCandidate?: boolean }
+  ) => Promise<{
+    noteSaved: boolean;
+    emailSent: boolean;
+    outreachQueued: boolean;
+    message: string;
+  } | void> | void;
   onSelectCandidateForReview?: (candidateId: string) => void;
   onAppendAudit?: (actor: string, action: string, subject: string) => void;
+  onSaveProfileReport?: (
+    candidateId: string,
+    report: CandidateDigitalProfileReport,
+    updatedUrls: { githubUrl?: string; linkedinUrl?: string }
+  ) => void;
 }
 
 export const AgentsPage: React.FC<AgentsPageProps> = ({
@@ -39,10 +52,11 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
   onHumanApprovalDecision,
   onSelectCandidateForReview,
   onAppendAudit,
+  onSaveProfileReport,
   ...archProps
 }) => {
   const [agentsViewMode, setAgentsViewMode] = useState<
-    'talent_search' | 'evolution' | 'orchestra'
+    'talent_search' | 'profile_inspector' | 'evolution' | 'orchestra'
   >('talent_search');
 
   const healthyCount =
@@ -112,6 +126,18 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setAgentsViewMode('profile_inspector')}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              agentsViewMode === 'profile_inspector'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Code2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
+            <span>Profile Inspector (GitHub &amp; LinkedIn)</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setAgentsViewMode('evolution')}
             className={`px-3.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
               agentsViewMode === 'evolution'
@@ -150,6 +176,17 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
           onSelectCandidateForReview={onSelectCandidateForReview}
           onAppendAudit={onAppendAudit}
           onOpenEvolution={() => setAgentsViewMode('evolution')}
+        />
+      ) : agentsViewMode === 'profile_inspector' ? (
+        <ProfileInspectorBatchPanel
+          candidates={archProps.candidates}
+          brief={archProps.brief}
+          canManageCandidates={canManageCandidates}
+          idToken={idToken}
+          companyId={companyId}
+          onSaveProfileReport={onSaveProfileReport || (() => {})}
+          onSelectCandidateForReview={onSelectCandidateForReview}
+          onAppendAudit={onAppendAudit}
         />
       ) : agentsViewMode === 'evolution' ? (
         <AgentEvolutionPanel

@@ -97,6 +97,7 @@ import {
   recordTalentSearchFeedback,
   runTalentEvaluationFramework,
 } from './src/services/talentSearchAgents.ts';
+import { inspectCandidateDigitalProfile } from './src/services/profileInspectorAgent.ts';
 import type {
   GuestAnswerRecord,
   GuestConsentRecord,
@@ -1005,6 +1006,7 @@ async function startServer() {
         brief,
         explicitTopK,
         explicitMinYears,
+        explicitMaxYears,
         explicitRequiredSkills,
         strictMandatoryFilter,
       } = req.body || {};
@@ -1024,12 +1026,18 @@ async function startServer() {
         companyId: headerCompanyId,
         explicitTopK:
           typeof explicitTopK === 'number' && Number.isFinite(explicitTopK)
-            ? Math.max(1, Math.min(50, explicitTopK))
+            ? Math.max(1, Math.min(50, Math.round(explicitTopK)))
             : undefined,
         explicitMinYears:
           typeof explicitMinYears === 'number' && Number.isFinite(explicitMinYears)
-            ? Math.max(0, Math.min(30, explicitMinYears))
+            ? Math.max(0, Math.min(40, explicitMinYears))
             : undefined,
+        explicitMaxYears:
+          explicitMaxYears === null
+            ? null
+            : typeof explicitMaxYears === 'number' && Number.isFinite(explicitMaxYears)
+              ? Math.max(0, Math.min(40, explicitMaxYears))
+              : undefined,
         explicitRequiredSkills: Array.isArray(explicitRequiredSkills)
           ? explicitRequiredSkills.map((s) => String(s)).filter(Boolean).slice(0, 20)
           : undefined,
@@ -1151,6 +1159,70 @@ async function startServer() {
         'POST /api/ai/talent-search/evaluate',
         error,
         'Failed to run talent evaluation framework.'
+      );
+    }
+  });
+
+  // Candidate GitHub & LinkedIn Profile Inspector Agent
+  app.post('/api/ai/inspect-profile', async (req, res) => {
+    try {
+      const {
+        candidate,
+        githubUrlOverride,
+        linkedinUrlOverride,
+        linkedinText,
+        targetRole,
+      } = req.body || {};
+
+      if (!candidate || typeof candidate !== 'object' || typeof candidate.candidate_id !== 'string') {
+        res.status(400).json({ error: 'candidate object with candidate_id is required.' });
+        return;
+      }
+
+      const report = await inspectCandidateDigitalProfile({
+        candidate: {
+          candidate_id: String(candidate.candidate_id).slice(0, 120),
+          name: typeof candidate.name === 'string' ? candidate.name.slice(0, 160) : 'Candidate',
+          role: typeof candidate.role === 'string' ? candidate.role.slice(0, 160) : 'Engineer',
+          detected_title:
+            typeof candidate.detected_title === 'string' ? candidate.detected_title.slice(0, 160) : undefined,
+          summary_excerpt:
+            typeof candidate.summary_excerpt === 'string' ? candidate.summary_excerpt.slice(0, 800) : undefined,
+          extracted_skills: Array.isArray(candidate.extracted_skills)
+            ? candidate.extracted_skills.map((s: unknown) => String(s)).slice(0, 40)
+            : [],
+          resume_text:
+            typeof candidate.resume_text === 'string' ? candidate.resume_text.slice(0, 6000) : '',
+          digital_profile_sources: Array.isArray(candidate.digital_profile_sources)
+            ? candidate.digital_profile_sources.slice(0, 8)
+            : [],
+        },
+        githubUrlOverride:
+          typeof githubUrlOverride === 'string' ? githubUrlOverride.slice(0, 300) : null,
+        linkedinUrlOverride:
+          typeof linkedinUrlOverride === 'string' ? linkedinUrlOverride.slice(0, 300) : null,
+        linkedinText: typeof linkedinText === 'string' ? linkedinText.slice(0, 5000) : null,
+        targetRole: typeof targetRole === 'string' ? targetRole.slice(0, 160) : null,
+      });
+
+      void recordServerRouteAudit(req, {
+        category: 'system_ai',
+        action: `Profile Inspector judged ${report.verdict} (${report.profileScore}/100, ${report.consistencySignals.cadence})`,
+        subject: `${candidate.name || candidate.candidate_id} (${candidate.candidate_id})`,
+        metadata: {
+          githubStatus: report.dataSourceStatus.githubStatus,
+          linkedinStatus: report.dataSourceStatus.linkedinStatus,
+          engine: report.dataSourceStatus.analysisEngine,
+        },
+      });
+
+      res.json({ report });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/inspect-profile',
+        error,
+        'Failed to inspect candidate GitHub/LinkedIn profile.'
       );
     }
   });
