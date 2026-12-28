@@ -177,7 +177,25 @@ interface FetchedGitHubSnapshot {
   isRegular: boolean;
 }
 
-async function fetchJsonWithTimeout<T>(url: string, headers: Record<string, string>, timeoutMs = 6500): Promise<{
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  // Suppress late rejections when the timeout wins the race
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchJsonWithTimeout<T>(url: string, headers: Record<string, string>, timeoutMs = 5000): Promise<{
   ok: boolean;
   status: number;
   data: T | null;
@@ -760,49 +778,53 @@ export async function inspectCandidateDigitalProfile(params: {
         linkedinProfileTextProvided: safeLinkedinText ? safeLinkedinText.slice(0, 3200) : null,
       };
 
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        store: false,
-        system_instruction:
-          'You are an objective Engineering Hiring Reviewer Agent inspecting a candidate\'s public GitHub activity and/or pasted LinkedIn profile text. Base every claim strictly on the supplied facts—never invent repos, companies, commits, or degrees. Be neutral and fair (ignore name, gender, age, or college prestige). Evaluate: (1) who they are as a builder, (2) what they actually built, (3) whether they code regularly or sporadically, (4) concrete pros, (5) honest cons/gaps, and (6) 3 grounded technical interview questions.',
-        input: JSON.stringify(evidencePayload),
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              profileScore: { type: 'integer' },
-              verdict: {
-                type: 'string',
-                enum: [
-                  'Strong Builder',
-                  'Solid Contributor',
-                  'Developing Builder',
-                  'Low Public Signal',
-                  'Needs Manual Review',
-                ],
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          store: false,
+          system_instruction:
+            'You are an objective Engineering Hiring Reviewer Agent inspecting a candidate\'s public GitHub activity and/or pasted LinkedIn profile text. Base every claim strictly on the supplied facts—never invent repos, companies, commits, or degrees. Be neutral and fair (ignore name, gender, age, or college prestige). Evaluate: (1) who they are as a builder, (2) what they actually built, (3) whether they code regularly or sporadically, (4) concrete pros, (5) honest cons/gaps, and (6) 3 grounded technical interview questions.',
+          input: JSON.stringify(evidencePayload),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                profileScore: { type: 'integer' },
+                verdict: {
+                  type: 'string',
+                  enum: [
+                    'Strong Builder',
+                    'Solid Contributor',
+                    'Developing Builder',
+                    'Low Public Signal',
+                    'Needs Manual Review',
+                  ],
+                },
+                regularityVerdict: { type: 'string' },
+                summary: { type: 'string' },
+                whatTheyBuilt: { type: 'array', items: { type: 'string' } },
+                pros: { type: 'array', items: { type: 'string' } },
+                cons: { type: 'array', items: { type: 'string' } },
+                suggestedInterviewQuestions: { type: 'array', items: { type: 'string' } },
               },
-              regularityVerdict: { type: 'string' },
-              summary: { type: 'string' },
-              whatTheyBuilt: { type: 'array', items: { type: 'string' } },
-              pros: { type: 'array', items: { type: 'string' } },
-              cons: { type: 'array', items: { type: 'string' } },
-              suggestedInterviewQuestions: { type: 'array', items: { type: 'string' } },
+              required: [
+                'profileScore',
+                'verdict',
+                'regularityVerdict',
+                'summary',
+                'whatTheyBuilt',
+                'pros',
+                'cons',
+                'suggestedInterviewQuestions',
+              ],
             },
-            required: [
-              'profileScore',
-              'verdict',
-              'regularityVerdict',
-              'summary',
-              'whatTheyBuilt',
-              'pros',
-              'cons',
-              'suggestedInterviewQuestions',
-            ],
           },
-        },
-      });
+        }),
+        8000,
+        'gemini-helium profile inspector'
+      );
 
       const outText = interaction.output_text?.trim();
       if (outText) {

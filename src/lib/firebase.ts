@@ -37,9 +37,14 @@ export const SCOPES = [
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+// Basic identity provider for invite-only login (avoids blocking teammates on unverified Workspace scopes)
 export const googleAuthProvider = new GoogleAuthProvider();
+googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Scoped provider used only when a signed-in user explicitly connects Gmail / Calendar / Meet
+export const workspaceGoogleAuthProvider = new GoogleAuthProvider();
 WORKSPACE_API_SCOPES.forEach((scope) => {
-  googleAuthProvider.addScope(scope);
+  workspaceGoogleAuthProvider.addScope(scope);
 });
 
 async function testConnection() {

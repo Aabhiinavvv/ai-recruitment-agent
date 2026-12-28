@@ -691,10 +691,19 @@ function AppContent() {
           resolvedCandidates = companyCands
             .map((cc) => {
               const fallbackSample = sampleById.get(cc.candidateId);
+              const sampleRounds = fallbackSample?.rounds || {};
+              const payloadRounds = (cc.payload?.rounds || {}) as Candidate['rounds'];
               return {
                 ...(fallbackSample || {}),
                 ...(cc.payload || {}),
                 candidate_id: cc.candidateId,
+                rounds: {
+                  coding: {},
+                  technical: {},
+                  hr: {},
+                  ...sampleRounds,
+                  ...payloadRounds,
+                },
               } as Candidate;
             })
             .filter((c) => Boolean(c.name));
@@ -2004,11 +2013,11 @@ function AppContent() {
           pending_stage_recommendation: pendingRecommendation,
           human_approval: nextHumanApproval,
           rounds: {
-            ...c.rounds,
+            ...(c.rounds || {}),
             coding: {
-              ...c.rounds.coding,
+              ...(c.rounds?.coding || {}),
               candidate_submission:
-                lastAttempt?.codeSnapshot || c.rounds.coding?.candidate_submission,
+                lastAttempt?.codeSnapshot || c.rounds?.coding?.candidate_submission,
               decision: isCancelled || arenaSummary.totalScore < 50 ? 'not_proceeding' : 'pass',
               evaluation: {
                 score: isCancelled ? 0 : arenaSummary.totalScore,
@@ -2659,13 +2668,13 @@ function AppContent() {
             'Medium'
           );
           updatedRounds = {
-            ...c.rounds,
+            ...(c.rounds || {}),
             coding: {
-              ...c.rounds.coding,
-              challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+              ...(c.rounds?.coding || {}),
+              challenge_version: (c.rounds?.coding?.challenge_version || 0) + 1,
               challenge,
               candidate_submission:
-                c.rounds.coding?.candidate_submission || challenge.starter_code,
+                c.rounds?.coding?.candidate_submission || challenge.starter_code,
             },
           };
         }

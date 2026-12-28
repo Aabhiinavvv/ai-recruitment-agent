@@ -8,6 +8,8 @@ import {
   Clock,
   Sparkles,
   ArrowRight,
+  ArrowUpRight,
+  Users,
 } from 'lucide-react';
 import type { Candidate, HiringStage } from '../types';
 import {
@@ -20,6 +22,7 @@ interface ATSStageFunnelBarProps {
   candidates: Candidate[];
   activeStageFilter: string;
   onSelectStageFilter: (stage: HiringStage | 'all') => void;
+  onInspectCandidate?: (candidateId: string) => void;
   getCandidateStageFn: (cand: Candidate) => HiringStage;
   blueprintConfig: StageBlueprintConfig;
   onUpdateBlueprintConfig: (next: StageBlueprintConfig) => void;
@@ -35,6 +38,7 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
   candidates,
   activeStageFilter,
   onSelectStageFilter,
+  onInspectCandidate,
   getCandidateStageFn,
   blueprintConfig,
   onUpdateBlueprintConfig,
@@ -44,7 +48,9 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
   const [showBlueprintDrawer, setShowBlueprintDrawer] = useState<boolean>(false);
 
   const stageStats = HIRING_STAGE_BLUEPRINTS.map((bp) => {
-    const inStage = candidates.filter((c) => getCandidateStageFn(c) === bp.stage);
+    const inStage = candidates
+      .filter((c) => getCandidateStageFn(c) === bp.stage)
+      .sort((a, b) => b.overall_score - a.overall_score);
     const overdueCount = inStage.filter((c) => getStageSlaMetrics(c, bp.stage).isOverdue).length;
     const avgScore =
       inStage.length > 0
@@ -53,6 +59,7 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
     const pct = candidates.length > 0 ? Math.round((inStage.length / candidates.length) * 100) : 0;
     return {
       blueprint: bp,
+      inStage,
       count: inStage.length,
       overdueCount,
       avgScore,
@@ -132,51 +139,101 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
 
       {/* Horizontal Funnel Segments (Greenhouse / Workable / Zoho Style) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
-        {stageStats.map(({ blueprint, count, overdueCount, avgScore, pct }, idx) => {
+        {stageStats.map(({ blueprint, inStage, count, overdueCount, avgScore, pct }, idx) => {
           const isSelected = activeStageFilter === blueprint.stage;
           const isAutoArmed =
             isSystemAutopilot && blueprintConfig.autoExecuteOnTransition[blueprint.stage];
+          const previewCandidates = inStage.slice(0, 3);
+          const extraCount = Math.max(0, inStage.length - previewCandidates.length);
 
           return (
-            <button
+            <div
               key={blueprint.stage}
-              type="button"
+              role="button"
+              tabIndex={0}
               onClick={() =>
                 onSelectStageFilter(isSelected ? 'all' : blueprint.stage)
               }
-              className={`group text-left p-3.5 transition-colors relative cursor-pointer ${
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectStageFilter(isSelected ? 'all' : blueprint.stage);
+                }
+              }}
+              className={`group text-left p-3.5 transition-colors relative cursor-pointer flex flex-col justify-between ${
                 isSelected
                   ? 'bg-emerald-50/60'
                   : 'bg-white hover:bg-slate-50/90'
               }`}
             >
-              {/* Crisp 3px Top Stage Bar */}
-              <div
-                className={`absolute top-0 left-0 right-0 h-[3px] ${
-                  isSelected ? blueprint.topBarClass : 'bg-transparent group-hover:bg-slate-200'
-                }`}
-              />
+              <div>
+                {/* Crisp 3px Top Stage Bar */}
+                <div
+                  className={`absolute top-0 left-0 right-0 h-[3px] ${
+                    isSelected ? blueprint.topBarClass : 'bg-transparent group-hover:bg-slate-200'
+                  }`}
+                />
 
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700 truncate">
-                  <span
-                    className={`w-2 h-2 rounded-xs shrink-0 ${blueprint.topBarClass}`}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">{blueprint.atsLabel}</span>
-                </span>
-                {idx < 3 && (
-                  <ArrowRight className="w-3 h-3 text-slate-300 hidden lg:block shrink-0" />
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700 truncate">
+                    <span
+                      className={`w-2 h-2 rounded-xs shrink-0 ${blueprint.topBarClass}`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{blueprint.atsLabel}</span>
+                  </span>
+                  {idx < 3 && (
+                    <ArrowRight className="w-3 h-3 text-slate-300 hidden lg:block shrink-0" />
+                  )}
+                </div>
+
+                <div className="flex items-baseline justify-between gap-2 mt-1.5">
+                  <span className="text-xl font-bold font-mono tabular-nums text-slate-900 leading-none">
+                    {count}
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                    {pct}% share{avgScore > 0 ? ` · ${avgScore}% avg` : ''}
+                  </span>
+                </div>
+
+                {onInspectCandidate && previewCandidates.length > 0 && (
+                  <div className="mt-2 pt-2 border-t border-slate-100 space-y-1">
+                    {previewCandidates.map((cand) => (
+                      <button
+                        key={cand.candidate_id}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onInspectCandidate(cand.candidate_id);
+                        }}
+                        title={`Open profile for ${cand.name} (${cand.candidate_id})`}
+                        className="w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded text-left hover:bg-emerald-50/70 transition-colors cursor-pointer group/cand"
+                      >
+                        <span className="min-w-0 truncate text-[11px]">
+                          <span className="font-semibold text-slate-800 group-hover/cand:text-[#0D7A5F]">
+                            {cand.name}
+                          </span>
+                          <span className="ml-1 font-mono text-[10px] text-slate-400">
+                            {cand.candidate_id}
+                          </span>
+                        </span>
+                        <ArrowUpRight className="w-3 h-3 text-slate-400 group-hover/cand:text-[#0D7A5F] shrink-0" />
+                      </button>
+                    ))}
+                    {extraCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowBlueprintDrawer(true);
+                        }}
+                        className="w-full text-left px-1.5 text-[10px] font-semibold text-[#0D7A5F] hover:underline cursor-pointer"
+                      >
+                        +{extraCount} more in {blueprint.shortLabel}
+                      </button>
+                    )}
+                  </div>
                 )}
-              </div>
-
-              <div className="flex items-baseline justify-between gap-2 mt-1.5">
-                <span className="text-xl font-bold font-mono tabular-nums text-slate-900 leading-none">
-                  {count}
-                </span>
-                <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                  {pct}% share{avgScore > 0 ? ` · ${avgScore}% avg` : ''}
-                </span>
               </div>
 
               <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-1 text-[10px]">
@@ -202,7 +259,7 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
                   </span>
                 )}
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -252,7 +309,7 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
-            {HIRING_STAGE_BLUEPRINTS.map((bp) => {
+            {stageStats.map(({ blueprint: bp, inStage }) => {
               const enabled = blueprintConfig.autoExecuteOnTransition[bp.stage];
               return (
                 <div
@@ -288,6 +345,54 @@ export const ATSStageFunnelBar: React.FC<ATSStageFunnelBarProps> = ({
                         </li>
                       ))}
                     </ul>
+
+                    {/* Candidates currently in this stage with direct profile jump */}
+                    <div className="pt-2 mt-2 border-t border-slate-100 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] font-semibold text-slate-700">
+                        <span className="flex items-center gap-1">
+                          <Users className="w-3 h-3 text-[#0D7A5F]" />
+                          <span>Candidates in Stage</span>
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-500">
+                          {inStage.length}
+                        </span>
+                      </div>
+
+                      {inStage.length === 0 ? (
+                        <p className="text-[10px] text-slate-400 italic py-0.5">
+                          No candidates currently in {bp.shortLabel}.
+                        </p>
+                      ) : (
+                        <div className="max-h-44 overflow-y-auto pr-0.5 space-y-1">
+                          {inStage.map((cand) => (
+                            <button
+                              key={cand.candidate_id}
+                              type="button"
+                              onClick={() => onInspectCandidate?.(cand.candidate_id)}
+                              title={`Jump to ${cand.name}'s profile (${cand.candidate_id})`}
+                              className="w-full text-left px-2 py-1.5 rounded border border-slate-100 bg-slate-50/70 hover:bg-emerald-50/70 hover:border-emerald-200 transition-colors cursor-pointer group/row flex items-start justify-between gap-2"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-[11px] font-semibold text-slate-900 group-hover/row:text-[#0D7A5F] truncate">
+                                    {cand.name}
+                                  </span>
+                                  <span className="text-[10px] font-mono tabular-nums font-semibold text-[#0D7A5F] shrink-0">
+                                    {cand.overall_score}%
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                                  <span className="font-mono text-slate-600">{cand.candidate_id}</span>
+                                  <span className="mx-1 text-slate-300">·</span>
+                                  <span>{cand.detected_title || cand.role}</span>
+                                </div>
+                              </div>
+                              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover/row:text-[#0D7A5F] shrink-0 mt-0.5" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[10px] text-slate-400 font-mono">

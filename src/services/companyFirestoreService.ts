@@ -577,12 +577,11 @@ export async function lookupCompanyInviteByReference(
   let inviteId = '';
 
   try {
-    if (trimmed.includes('joinCompany=') && trimmed.includes('inviteId=')) {
-      const parsed = trimmed.startsWith('http')
-        ? new URL(trimmed)
-        : new URL(`https://placeholder.local/${trimmed.replace(/^\/+/, '')}`);
-      companyId = sanitizeId(parsed.searchParams.get('joinCompany') || '', '');
-      inviteId = sanitizeId(parsed.searchParams.get('inviteId') || '', '');
+    const joinCoMatch = trimmed.match(/joinCompany=([a-zA-Z0-9_%-]+)/i);
+    const inviteIdMatch = trimmed.match(/inviteId=([a-zA-Z0-9_%-]+)/i);
+    if (joinCoMatch && inviteIdMatch) {
+      companyId = sanitizeId(decodeURIComponent(joinCoMatch[1]), '');
+      inviteId = sanitizeId(decodeURIComponent(inviteIdMatch[1]), '');
     } else if (trimmed.includes('/')) {
       const parts = trimmed.split('/').map((p) => p.trim()).filter(Boolean);
       if (parts.length >= 2) {

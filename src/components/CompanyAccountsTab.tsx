@@ -189,6 +189,12 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
   const [inviteRole, setInviteRole] = useState<CompanyRole>('recruiter');
   const [inviteDepartment, setInviteDepartment] = useState<string>('Engineering Hiring');
   const [inviteFeedback, setInviteFeedback] = useState<string | null>(null);
+  const [lastCreatedInvite, setLastCreatedInvite] = useState<{
+    email: string;
+    role: CompanyRole;
+    inviteId: string;
+    joinUrl: string;
+  } | null>(null);
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
 
   const [editingCompanyName, setEditingCompanyName] = useState<string>('');
@@ -241,9 +247,25 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
     );
   };
 
+  const buildShareableJoinUrl = (inviteId: string): string => {
+    if (typeof window === 'undefined') return '';
+    // AI Studio ais-dev-* URLs are private to the owner; share the ais-pre-* URL instead
+    const rawOrigin = window.location.origin;
+    const shareOrigin = window.location.hostname.startsWith('ais-dev-')
+      ? rawOrigin.replace('://ais-dev-', '://ais-pre-')
+      : rawOrigin;
+    return activeCompany?.companyId
+      ? `${shareOrigin}/?joinCompany=${encodeURIComponent(activeCompany.companyId)}&inviteId=${encodeURIComponent(inviteId)}`
+      : shareOrigin;
+  };
+
+  const isPrivateDevPreview =
+    typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+
   const handleInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setInviteFeedback(null);
+    setLastCreatedInvite(null);
     const cleanEmail = inviteEmail.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setInviteFeedback('Please enter a valid work email address.');
@@ -256,13 +278,20 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
       department: inviteDepartment.trim() || undefined,
     });
     if (created) {
+      const joinUrl = buildShareableJoinUrl(created.inviteId);
       onAppendAudit?.(
         activeMembership?.displayName || 'Admin',
         `Invited ${cleanEmail} as ${ROLE_DISPLAY_META[inviteRole].label}`,
         activeCompany?.name || 'Company Team'
       );
+      setLastCreatedInvite({
+        email: cleanEmail,
+        role: inviteRole,
+        inviteId: created.inviteId,
+        joinUrl,
+      });
       setInviteFeedback(
-        `Invitation created for ${cleanEmail} (${ROLE_DISPLAY_META[inviteRole].label}). Share the app URL so they can sign in with Google and accept.`
+        `Invitation created for ${cleanEmail} (${ROLE_DISPLAY_META[inviteRole].label}). No email is sent automatically — copy and share the direct join link below so they can sign in with Google and accept.`
       );
       setInviteEmail('');
       setInviteName('');
@@ -270,10 +299,7 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
   };
 
   const handleCopyInviteInstructions = (email: string, role: CompanyRole, inviteId: string) => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const joinUrl = activeCompany?.companyId
-      ? `${origin}/?joinCompany=${encodeURIComponent(activeCompany.companyId)}&inviteId=${encodeURIComponent(inviteId)}`
-      : origin;
+    const joinUrl = buildShareableJoinUrl(inviteId);
     const msg = `You have been invited to join ${activeCompany?.name || 'our company'} as a ${ROLE_DISPLAY_META[role].label}. Sign in with your Google account (${email}) at ${joinUrl} to accept your invitation.`;
     navigator.clipboard?.writeText(msg).catch(() => {});
     setCopiedInviteId(inviteId);
@@ -870,21 +896,54 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-[11px] text-slate-500">
-                  Teammates automatically receive this role when they sign in with their matching Google email.
+                  Creates a role-locked invite in Firestore. Share the generated join link with your teammate (no email is sent automatically)
+                  {isPrivateDevPreview ? ' — link uses the shared app URL instead of your private preview URL.' : '.'}
                 </p>
                 <button
                   type="submit"
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
-                  <span>Send Company Invite</span>
+                  <span>Create Invite &amp; Link</span>
                 </button>
               </div>
 
               {inviteFeedback && (
-                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>{inviteFeedback}</span>
+                <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                    <span>{inviteFeedback}</span>
+                  </div>
+                  {lastCreatedInvite && (
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1">
+                      <code className="flex-1 px-2.5 py-1.5 bg-white border border-emerald-200 rounded text-[11px] text-slate-800 break-all">
+                        {lastCreatedInvite.joinUrl}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyInviteInstructions(
+                            lastCreatedInvite.email,
+                            lastCreatedInvite.role,
+                            lastCreatedInvite.inviteId
+                          )
+                        }
+                        className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                      >
+                        {copiedInviteId === lastCreatedInvite.inviteId ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy Invite Link</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </form>

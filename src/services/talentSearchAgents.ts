@@ -296,16 +296,39 @@ function cosineSimilarity(a: number[], b: number[]): number {
   return Math.max(0, Math.min(1, dot / denom));
 }
 
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  // Suppress late rejections when the timeout wins the race
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function generateTextEmbedding(
-  text: string
+  text: string,
+  timeoutMs = 3000
 ): Promise<{ vector: number[]; model: string }> {
   const ai = getGeminiClientIfConfigured();
   if (ai) {
     try {
-      const result = await ai.models.embedContent({
-        model: 'gemini-embedding-2',
-        contents: text.slice(0, 6000),
-      });
+      const result = await withTimeout(
+        ai.models.embedContent({
+          model: 'gemini-embedding-2',
+          contents: text.slice(0, 6000),
+        }),
+        timeoutMs,
+        'gemini-embedding-2 embedding'
+      );
       const values = result?.embeddings?.[0]?.values;
       if (Array.isArray(values) && values.length >= 32) {
         return { vector: values, model: 'gemini-embedding-2' };
@@ -437,32 +460,36 @@ async function runJobAnalysisAgent(params: {
   const ai = getGeminiClientIfConfigured();
   if (ai && !params.explicitRequiredSkills?.length && rawQuery.length >= 16) {
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        store: false,
-        system_instruction:
-          'You are the Job Analysis Agent. Parse the recruiter search query into structured hiring filters and canonical skill names. Return strict JSON only.' +
-          (params.evolvedPromptDirectives && params.evolvedPromptDirectives.length > 0
-            ? `\nEvolved neutral hiring directives:\n- ${params.evolvedPromptDirectives.join('\n- ')}`
-            : ''),
-        input: `Query: "${rawQuery}"\nActive Brief Role: "${params.brief?.job_title || ''}"\nActive Brief Requirements: "${params.brief?.requirements || ''}"`,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              topK: { type: 'integer' },
-              minExperienceYears: { type: 'number' },
-              requiredSkills: { type: 'array', items: { type: 'string' } },
-              preferredSkills: { type: 'array', items: { type: 'string' } },
-              locationFilter: { type: 'string' },
-              roleFocus: { type: 'string' },
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          store: false,
+          system_instruction:
+            'You are the Job Analysis Agent. Parse the recruiter search query into structured hiring filters and canonical skill names. Return strict JSON only.' +
+            (params.evolvedPromptDirectives && params.evolvedPromptDirectives.length > 0
+              ? `\nEvolved neutral hiring directives:\n- ${params.evolvedPromptDirectives.join('\n- ')}`
+              : ''),
+          input: `Query: "${rawQuery}"\nActive Brief Role: "${params.brief?.job_title || ''}"\nActive Brief Requirements: "${params.brief?.requirements || ''}"`,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                topK: { type: 'integer' },
+                minExperienceYears: { type: 'number' },
+                requiredSkills: { type: 'array', items: { type: 'string' } },
+                preferredSkills: { type: 'array', items: { type: 'string' } },
+                locationFilter: { type: 'string' },
+                roleFocus: { type: 'string' },
+              },
+              required: ['topK', 'minExperienceYears', 'requiredSkills', 'roleFocus'],
             },
-            required: ['topK', 'minExperienceYears', 'requiredSkills', 'roleFocus'],
           },
-        },
-      });
+        }),
+        4500,
+        'gemini-4-hydrogen job analysis'
+      );
       const outText = interaction.output_text?.trim();
       if (outText) {
         const parsed = JSON.parse(outText) as {
@@ -742,7 +769,7 @@ export async function executeSevenAgentTalentSearch(params: {
 
   let jobEmbEntry = jobEmbeddingsStore.get(parsedQuery.normalizedQueryKey);
   if (!jobEmbEntry) {
-    const emb = await generateTextEmbedding(jobEmbeddingDoc);
+    const emb = await generateTextEmbedding(jobEmbeddingDoc, 3000);
     jobEmbEntry = {
       queryKey: parsedQuery.normalizedQueryKey,
       queryText: parsedQuery.rawQuery,
@@ -754,48 +781,114 @@ export async function executeSevenAgentTalentSearch(params: {
     jobEmbeddingsStore.set(parsedQuery.normalizedQueryKey, jobEmbEntry);
   }
 
-  let embeddingModelUsed = jobEmbEntry.model;
-  let vectorDimsUsed = jobEmbEntry.vectorDims;
-
-  const semanticByCandidateId = new Map<
-    string,
-    { semanticSimilarityScore: number; keywordMatchScore: number }
-  >();
-
-  for (const item of parsedPool) {
+  const preparedDocs = parsedPool.map((item) => {
     const docText = buildRedactedCandidateEmbeddingDocument(
       item.cand,
       item.canonicalSkills,
       item.experienceYears
     );
     const textHash = crypto.createHash('sha256').update(docText).digest('hex').slice(0, 16);
-    const storeKey = `${item.cand.candidate_id}:v${item.resumeVersion}:${textHash}`;
+    const baseKey = `${item.cand.candidate_id}:v${item.resumeVersion}:${textHash}`;
+    return { item, docText, textHash, baseKey };
+  });
 
-    let candEmb = candidateEmbeddingsStore.get(storeKey);
-    if (!candEmb || candEmb.vectorDims !== jobEmbEntry.vectorDims) {
-      // Align vector engine if job embedding used Gemini or deterministic fallback
-      const vector =
-        jobEmbEntry.model === 'gemini-embedding-2'
-          ? (await generateTextEmbedding(docText)).vector
-          : buildDeterministicEmbedding(docText);
-      candEmb = {
-        candidateId: item.cand.candidate_id,
-        resumeVersion: item.resumeVersion,
-        textHash,
-        vectorDims: vector.length,
-        model: jobEmbEntry.model,
-        vector,
-        updatedAt: new Date().toISOString(),
-      };
-      candidateEmbeddingsStore.set(storeKey, candEmb);
-      embeddingModelUsed = candEmb.model;
-      vectorDimsUsed = candEmb.vectorDims;
+  // Align all candidates in a single embedding space; batch Gemini calls concurrently
+  // and immediately fall back to deterministic 96d space on any timeout/failure.
+  let useGeminiEmbeddings = jobEmbEntry.model === 'gemini-embedding-2';
+  const geminiVectors = new Map<string, number[]>();
+
+  if (useGeminiEmbeddings) {
+    const missingForGemini = preparedDocs.filter((p) => {
+      const cached = candidateEmbeddingsStore.get(`${p.baseKey}:gemini-embedding-2`);
+      if (cached && cached.vectorDims === jobEmbEntry!.vectorDims) {
+        geminiVectors.set(p.item.cand.candidate_id, cached.vector);
+        return false;
+      }
+      return true;
+    });
+
+    const BATCH_SIZE = 6;
+    for (let i = 0; i < missingForGemini.length; i += BATCH_SIZE) {
+      if (!useGeminiEmbeddings) break;
+      const batch = missingForGemini.slice(i, i + BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map(async (p) => {
+          const emb = await generateTextEmbedding(p.docText, 3000);
+          return { p, emb };
+        })
+      );
+      for (const { p, emb } of results) {
+        if (emb.model !== 'gemini-embedding-2' || emb.vector.length !== jobEmbEntry!.vectorDims) {
+          useGeminiEmbeddings = false;
+          // Still cache deterministic vectors accurately under their real model label
+          const detKey = `${p.baseKey}:deterministic-semantic-hash-96d`;
+          if (!candidateEmbeddingsStore.has(detKey)) {
+            candidateEmbeddingsStore.set(detKey, {
+              candidateId: p.item.cand.candidate_id,
+              resumeVersion: p.item.resumeVersion,
+              textHash: p.textHash,
+              vectorDims: emb.vector.length,
+              model: emb.model,
+              vector: emb.vector,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+          continue;
+        }
+        candidateEmbeddingsStore.set(`${p.baseKey}:gemini-embedding-2`, {
+          candidateId: p.item.cand.candidate_id,
+          resumeVersion: p.item.resumeVersion,
+          textHash: p.textHash,
+          vectorDims: emb.vector.length,
+          model: 'gemini-embedding-2',
+          vector: emb.vector,
+          updatedAt: new Date().toISOString(),
+        });
+        geminiVectors.set(p.item.cand.candidate_id, emb.vector);
+      }
+    }
+  }
+
+  const activeJobVector = useGeminiEmbeddings
+    ? jobEmbEntry.vector
+    : buildDeterministicEmbedding(jobEmbeddingDoc);
+  const embeddingModelUsed = useGeminiEmbeddings
+    ? 'gemini-embedding-2'
+    : 'deterministic-semantic-hash-96d';
+  const vectorDimsUsed = activeJobVector.length;
+
+  const semanticByCandidateId = new Map<
+    string,
+    { semanticSimilarityScore: number; keywordMatchScore: number }
+  >();
+
+  for (const p of preparedDocs) {
+    let candVector: number[];
+    if (useGeminiEmbeddings) {
+      candVector = geminiVectors.get(p.item.cand.candidate_id)!;
+    } else {
+      const detKey = `${p.baseKey}:deterministic-semantic-hash-96d`;
+      let candEmb = candidateEmbeddingsStore.get(detKey);
+      if (!candEmb || candEmb.vectorDims !== DETERMINISTIC_VECTOR_DIMS) {
+        const vector = buildDeterministicEmbedding(p.docText);
+        candEmb = {
+          candidateId: p.item.cand.candidate_id,
+          resumeVersion: p.item.resumeVersion,
+          textHash: p.textHash,
+          vectorDims: vector.length,
+          model: 'deterministic-semantic-hash-96d',
+          vector,
+          updatedAt: new Date().toISOString(),
+        };
+        candidateEmbeddingsStore.set(detKey, candEmb);
+      }
+      candVector = candEmb.vector;
     }
 
-    const rawCosine = cosineSimilarity(jobEmbEntry.vector, candEmb.vector);
+    const rawCosine = cosineSimilarity(activeJobVector, candVector);
     const semanticSimilarityScore = Math.round(Math.min(100, Math.max(15, rawCosine * 100)));
-    const keywordMatchScore = computeKeywordFullTextScore(item.cand, parsedQuery);
-    semanticByCandidateId.set(item.cand.candidate_id, {
+    const keywordMatchScore = computeKeywordFullTextScore(p.item.cand, parsedQuery);
+    semanticByCandidateId.set(p.item.cand.candidate_id, {
       semanticSimilarityScore,
       keywordMatchScore,
     });

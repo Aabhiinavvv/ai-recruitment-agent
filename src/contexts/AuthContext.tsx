@@ -6,7 +6,7 @@ import {
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
-import { auth, googleAuthProvider } from '../lib/firebase';
+import { auth, googleAuthProvider, workspaceGoogleAuthProvider } from '../lib/firebase';
 
 let cachedWorkspaceAccessToken: string | null = null;
 
@@ -67,16 +67,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     try {
       const result = await signInWithPopup(auth, googleAuthProvider);
       const token = await result.user.getIdToken();
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      const accessToken = credential?.accessToken || null;
-      cachedWorkspaceAccessToken = accessToken;
-      setWorkspaceAccessToken(accessToken);
       setUser(result.user);
       setIdToken(token);
     } catch (err: any) {
-      if (err?.code !== 'auth/popup-closed-by-user') {
+      if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
         console.error('Sign-in error:', err);
-        setAuthError('Sign-in could not be completed. Please try again.');
+        const code = err?.code || '';
+        if (code === 'auth/popup-blocked') {
+          setAuthError('Google sign-in popup was blocked by your browser. Please allow popups for this site and try again.');
+        } else if (code === 'auth/unauthorized-domain') {
+          setAuthError('This app domain is not authorized in Firebase Authentication. Ask the owner to add it in Firebase Console → Authentication → Authorized domains.');
+        } else if (code === 'auth/network-request-failed') {
+          setAuthError('Network error while connecting to Google sign-in. Check your connection and try again.');
+        } else {
+          setAuthError(`Sign-in could not be completed (${code || 'unknown error'}). Please try again.`);
+        }
       }
     } finally {
       setIsSigningIn(false);
@@ -90,8 +95,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     setIsSigningIn(true);
     setAuthError(null);
     try {
-      googleAuthProvider.setCustomParameters({ prompt: 'consent select_account' });
-      const result = await signInWithPopup(auth, googleAuthProvider);
+      workspaceGoogleAuthProvider.setCustomParameters({ prompt: 'consent select_account' });
+      const result = await signInWithPopup(auth, workspaceGoogleAuthProvider);
       const token = await result.user.getIdToken();
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const accessToken = credential?.accessToken || null;
@@ -112,7 +117,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         err?.message || 'Could not connect your Google Workspace account. Please try again.'
       );
     } finally {
-      googleAuthProvider.setCustomParameters({});
+      workspaceGoogleAuthProvider.setCustomParameters({});
       setIsSigningIn(false);
     }
   };

@@ -659,13 +659,13 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                   ? { status: 'pending_approval' }
                   : c.human_approval,
               rounds: {
-                ...c.rounds,
+                ...(c.rounds || {}),
                 coding: {
-                  ...c.rounds.coding,
-                  challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+                  ...(c.rounds?.coding || {}),
+                  challenge_version: (c.rounds?.coding?.challenge_version || 0) + 1,
                   challenge,
                   candidate_submission:
-                    c.rounds.coding?.candidate_submission || challenge.starter_code,
+                    c.rounds?.coding?.candidate_submission || challenge.starter_code,
                 },
               },
             };
@@ -905,13 +905,13 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
               'Medium'
             );
             updatedRounds = {
-              ...c.rounds,
+              ...(c.rounds || {}),
               coding: {
-                ...c.rounds.coding,
-                challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+                ...(c.rounds?.coding || {}),
+                challenge_version: (c.rounds?.coding?.challenge_version || 0) + 1,
                 challenge,
                 candidate_submission:
-                  c.rounds.coding?.candidate_submission || challenge.starter_code,
+                  c.rounds?.coding?.candidate_submission || challenge.starter_code,
               },
             };
           }
@@ -1879,10 +1879,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         return {
           ...c,
           rounds: {
-            ...c.rounds,
+            ...(c.rounds || {}),
             coding: {
-              ...c.rounds.coding,
-              challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+              ...(c.rounds?.coding || {}),
+              challenge_version: (c.rounds?.coding?.challenge_version || 0) + 1,
               challenge,
               candidate_submission: challenge.starter_code,
             },
@@ -2462,13 +2462,13 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             return {
               ...c,
               rounds: {
-                ...c.rounds,
+                ...(c.rounds || {}),
                 coding: {
-                  ...c.rounds.coding,
-                  challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+                  ...(c.rounds?.coding || {}),
+                  challenge_version: (c.rounds?.coding?.challenge_version || 0) + 1,
                   challenge,
                   candidate_submission:
-                    c.rounds.coding?.candidate_submission || challenge.starter_code,
+                    c.rounds?.coding?.candidate_submission || challenge.starter_code,
                 },
               },
             };
@@ -2570,9 +2570,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
             return {
               ...c,
               rounds: {
-                ...c.rounds,
+                ...(c.rounds || {}),
                 technical: {
-                  ...c.rounds.technical,
+                  ...(c.rounds?.technical || {}),
                   questions,
                   answers: questions.map(() => ''),
                 },
@@ -2821,10 +2821,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         return {
           ...c,
           rounds: {
-            ...c.rounds,
+            ...(c.rounds || {}),
             coding: {
-              ...c.rounds.coding,
-              challenge_version: (c.rounds.coding?.challenge_version || 0) + 1,
+              ...(c.rounds?.coding || {}),
+              challenge_version: (c.rounds?.coding?.challenge_version || 0) + 1,
               challenge,
               candidate_submission: challenge.starter_code,
             },
@@ -2837,7 +2837,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
   const handleEvaluateCoding = (candidateId: string) => {
     const candidate = candidates.find((c) => c.candidate_id === candidateId);
-    const round = candidate?.rounds.coding;
+    const round = candidate?.rounds?.coding;
     if (!round?.challenge || !round.candidate_submission) return;
 
     const evaluation = recruitmentAgent.evaluateCodingSubmission(
@@ -2850,8 +2850,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         return {
           ...c,
           rounds: {
-            ...c.rounds,
-            coding: { ...c.rounds.coding, evaluation },
+            ...(c.rounds || {}),
+            coding: { ...(c.rounds?.coding || {}), evaluation },
           },
         };
       })
@@ -2867,7 +2867,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     setCandidates((prev) =>
       prev.map((c) => {
         if (c.candidate_id !== candidateId) return c;
-        const roundData = c.rounds[roundName] || {};
+        const roundData = c.rounds?.[roundName] || {};
         const nextRound: RoundType =
           roundName === 'coding' ? 'technical' : roundName === 'technical' ? 'hr' : 'hr';
         return {
@@ -2876,7 +2876,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           decision_status:
             decision === 'pass' && roundName === 'hr' ? 'Hired by recruiter' : c.decision_status,
           rounds: {
-            ...c.rounds,
+            ...(c.rounds || {}),
             [roundName]: { ...roundData, decision },
           },
         };
@@ -2894,9 +2894,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         return {
           ...c,
           rounds: {
-            ...c.rounds,
+            ...(c.rounds || {}),
             technical: {
-              ...c.rounds.technical,
+              ...(c.rounds?.technical || {}),
               questions,
               answers: questions.map(() => ''),
             },
@@ -2909,7 +2909,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
 
   const handleEvaluateTechnical = (candidateId: string) => {
     const candidate = candidates.find((c) => c.candidate_id === candidateId);
-    const round = candidate?.rounds.technical;
+    const round = candidate?.rounds?.technical;
     if (!round?.questions || !round.answers) return;
 
     const evaluation = recruitmentAgent.reflectOnInterviewAnswers(
@@ -2923,8 +2923,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         return {
           ...c,
           rounds: {
-            ...c.rounds,
-            technical: { ...c.rounds.technical, evaluation },
+            ...(c.rounds || {}),
+            technical: { ...(c.rounds?.technical || {}), evaluation },
           },
         };
       })
@@ -3119,6 +3119,15 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
         onSelectStageFilter={(st) => {
           setWorkspaceSection('pipeline');
           handleStageFilterChange(st);
+        }}
+        onInspectCandidate={(candidateId) => {
+          setSearchQuery('');
+          handleStageFilterChange('all');
+          focusSelectedCandidateDetails(candidateId);
+          setHighlightedCandidateId(candidateId);
+          window.setTimeout(() => {
+            setHighlightedCandidateId((prev) => (prev === candidateId ? null : prev));
+          }, 2800);
         }}
         getCandidateStageFn={getCandidateStage}
         blueprintConfig={blueprintConfig}
@@ -5392,7 +5401,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                           <FileCode className="w-4 h-4 text-slate-500" />
                           Adaptive Coding Challenge
                         </span>
-                        {!activeCandidate.rounds.coding?.challenge && (
+                        {!activeCandidate.rounds?.coding?.challenge && (
                           <button
                             type="button"
                             onClick={() => handleGenerateCoding(activeCandidate.candidate_id)}
@@ -5403,7 +5412,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                         )}
                       </div>
 
-                      {activeCandidate.rounds.coding?.challenge && (
+                      {activeCandidate.rounds?.coding?.challenge && (
                         <div className="space-y-2.5">
                           <div>
                             <div className="font-semibold text-slate-900">
@@ -5414,7 +5423,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                             </p>
                           </div>
                           <textarea
-                            value={activeCandidate.rounds.coding.candidate_submission || ''}
+                            value={activeCandidate.rounds?.coding?.candidate_submission || ''}
                             onChange={(e) => {
                               const val = e.target.value;
                               setCandidates((prev) =>
@@ -5423,9 +5432,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                     ? {
                                         ...c,
                                         rounds: {
-                                          ...c.rounds,
+                                          ...(c.rounds || {}),
                                           coding: {
-                                            ...c.rounds.coding,
+                                            ...(c.rounds?.coding || {}),
                                             candidate_submission: val,
                                           },
                                         },
@@ -5455,7 +5464,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                               Pass Coding Round
                             </button>
                           </div>
-                          {activeCandidate.rounds.coding.evaluation && (
+                          {activeCandidate.rounds?.coding?.evaluation && (
                             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1 text-slate-700">
                               <div className="font-semibold text-slate-900 tabular-nums">
                                 Evaluation Score: {activeCandidate.rounds.coding.evaluation.score}/100
@@ -5473,7 +5482,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                         <span className="font-semibold text-slate-900">
                           Technical Interview Questions
                         </span>
-                        {!activeCandidate.rounds.technical?.questions && (
+                        {!activeCandidate.rounds?.technical?.questions && (
                           <button
                             type="button"
                             onClick={() =>
@@ -5486,7 +5495,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                         )}
                       </div>
 
-                      {activeCandidate.rounds.technical?.questions && (
+                      {activeCandidate.rounds?.technical?.questions && (
                         <div className="space-y-3">
                           {activeCandidate.rounds.technical.questions.map((q, idx) => (
                             <div key={idx} className="space-y-1">
@@ -5494,10 +5503,10 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                 Q{idx + 1}: {q}
                               </div>
                               <textarea
-                                value={activeCandidate.rounds.technical?.answers?.[idx] || ''}
+                                value={activeCandidate.rounds?.technical?.answers?.[idx] || ''}
                                 onChange={(e) => {
                                   const newAns = [
-                                    ...(activeCandidate.rounds.technical?.answers || []),
+                                    ...(activeCandidate.rounds?.technical?.answers || []),
                                   ];
                                   newAns[idx] = e.target.value;
                                   setCandidates((prev) =>
@@ -5506,9 +5515,9 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                         ? {
                                             ...c,
                                             rounds: {
-                                              ...c.rounds,
+                                              ...(c.rounds || {}),
                                               technical: {
-                                                ...c.rounds.technical,
+                                                ...(c.rounds?.technical || {}),
                                                 answers: newAns,
                                               },
                                             },
@@ -5545,7 +5554,7 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                               Pass Technical Round
                             </button>
                           </div>
-                          {activeCandidate.rounds.technical.evaluation && (
+                          {activeCandidate.rounds?.technical?.evaluation && (
                             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-700">
                               {activeCandidate.rounds.technical.evaluation.evidence}
                             </div>

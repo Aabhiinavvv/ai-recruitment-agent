@@ -604,9 +604,9 @@ export async function conductMasterAgentOrchestra(params: {
           workingCandidates[idx] = {
             ...target,
             rounds: {
-              ...target.rounds,
+              ...(target.rounds || {}),
               coding: {
-                ...target.rounds.coding,
+                ...(target.rounds?.coding || {}),
                 evaluation: existingEval || {
                   score: scoreOutOf100,
                   correctness: runRes.execution.success
