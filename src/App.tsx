@@ -31,6 +31,10 @@ import {
   ScheduledInterview,
   GuestInviteSummary,
   SystemDesignWhiteboardSummary,
+  PrReviewRoundSummary,
+  CrossRoundConsistencyReport,
+  CandidatePanelConsensusState,
+  LockedPanelDecision,
 } from './types';
 import {
   DEFAULT_BACKUP_RETENTION_COUNT,
@@ -315,9 +319,11 @@ function AppContent() {
       | 'coding_arena'
       | 'problem_bank'
       | 'system_design_board'
+      | 'pr_review_lab'
       | 'async_candidate_portal'
       | 'practice_interview'
-      | 'compare_candidates';
+      | 'compare_candidates'
+      | 'panel_consensus';
     nonce: number;
   } | null>(null);
 
@@ -2109,6 +2115,106 @@ function AppContent() {
     );
   };
 
+  const handleSavePrReviewResult = (candidateId: string, summary: PrReviewRoundSummary) => {
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        const evalReport = summary.evaluation;
+        const reportId = `fb-pr-review-${candidateId}`;
+        const existingReports = c.interview_feedback_reports || [];
+        const ratingOutOf10 = Math.max(
+          1,
+          Math.min(10, Number((evalReport.totalScore / 10).toFixed(1)))
+        );
+        const aiSummaryNote =
+          summary.aiAssistedMode && typeof evalReport.aiCollaborationScore === 'number'
+            ? ` AI-Assisted Collaboration: ${evalReport.aiCollaborationScore}/100.`
+            : '';
+
+        const feedbackEntry: InterviewRoundFeedback = {
+          id: reportId,
+          candidateId: c.candidate_id,
+          candidateName: c.name,
+          interviewerName: 'AI PR Review & Debugging Evaluator',
+          interviewerRole: summary.aiAssistedMode
+            ? 'Code Quality, Security & AI Collaboration Evaluator'
+            : 'Code Quality, Security & Debugging Evaluator',
+          roundName: `PR Review & Debug (${summary.prNumber}: ${summary.scenarioTitle})`,
+          roundType: 'technical',
+          interviewDate: summary.completedAt.slice(0, 10),
+          durationMinutes: Math.max(1, Math.round(summary.durationSec / 60)),
+          rawNotes: `${evalReport.calibratedLevel} — ${evalReport.summaryVerdict} (${summary.comments.length} inline comment(s)).${aiSummaryNote}`,
+          ratings: {
+            technicalDepth: Math.max(
+              1,
+              Math.min(
+                10,
+                Number(
+                  (
+                    (evalReport.bugDetectionScore +
+                      evalReport.securityCatchScore +
+                      evalReport.performanceCatchScore) /
+                    30
+                  ).toFixed(1)
+                )
+              )
+            ),
+            problemSolvingSpeed: Math.max(
+              1,
+              Math.min(10, Number((evalReport.patchQualityScore / 10).toFixed(1)))
+            ),
+            systemArchitecture: Math.max(
+              1,
+              Math.min(10, Number((evalReport.prioritizationScore / 10).toFixed(1)))
+            ),
+            communicationClarity: ratingOutOf10,
+            cultureAndLeadership:
+              summary.aiAssistedMode && typeof evalReport.aiCollaborationScore === 'number'
+                ? Math.max(
+                    1,
+                    Math.min(10, Number((evalReport.aiCollaborationScore / 10).toFixed(1)))
+                  )
+                : 8.0,
+          },
+          overallRecommendation:
+            evalReport.totalScore >= 82
+              ? 'Strong Hire'
+              : evalReport.totalScore >= 68
+                ? 'Hire'
+                : evalReport.totalScore >= 52
+                  ? 'Lean Hire'
+                  : 'No Hire',
+          createdAt: summary.completedAt,
+          updatedAt: summary.completedAt,
+        };
+
+        const hasExisting = existingReports.some((r) => r.id === reportId);
+        const updatedReports = hasExisting
+          ? existingReports.map((r) => (r.id === reportId ? feedbackEntry : r))
+          : [feedbackEntry, ...existingReports];
+
+        return {
+          ...c,
+          interview_feedback_reports: updatedReports,
+          rounds: {
+            ...c.rounds,
+            pr_review: {
+              ...(c.rounds?.pr_review || {}),
+              summary,
+              decision: evalReport.totalScore >= 55 ? 'pass' : 'not_proceeding',
+              notes: evalReport.summaryVerdict,
+            },
+          },
+        };
+      })
+    );
+    appendAudit(
+      'PR Review Evaluator Agent',
+      `Graded ${summary.prNumber} (${summary.evaluation.totalScore}/100${summary.aiAssistedMode ? ', AI-Assisted' : ''})`,
+      candidateId
+    );
+  };
+
   // Autonomous Watchdog: Sync completed Guest Portal interviews directly into candidate profiles even across tabs
   useEffect(() => {
     if (!isSystemAutopilot || !autopilotPolicy.autoSyncGuestWatchdog) return;
@@ -2548,6 +2654,60 @@ function AppContent() {
           ...c,
           digital_profile_sources: nextSources,
           digital_profile_report: report,
+        };
+      })
+    );
+  };
+
+  const handleSaveConsistencyReport = (
+    candidateId: string,
+    report: CrossRoundConsistencyReport
+  ) => {
+    setCandidates((prev) =>
+      prev.map((c) =>
+        c.candidate_id === candidateId
+          ? { ...c, cross_round_consistency_report: report }
+          : c
+      )
+    );
+  };
+
+  const handleSavePanelConsensus = (
+    candidateId: string,
+    nextState: CandidatePanelConsensusState,
+    decisionAction?: { outcome: LockedPanelDecision['outcome']; rationale: string }
+  ) => {
+    setCandidates((prev) =>
+      prev.map((c) => {
+        if (c.candidate_id !== candidateId) return c;
+        if (!decisionAction) {
+          return { ...c, panel_consensus: nextState };
+        }
+        const nextStage: HiringStage =
+          decisionAction.outcome === 'Hire'
+            ? 'Offered'
+            : decisionAction.outcome === 'No-Hire'
+              ? 'Rejected'
+              : c.stage || 'Interview';
+        const nextStatus =
+          decisionAction.outcome === 'Hire'
+            ? ('Hired by recruiter' as const)
+            : decisionAction.outcome === 'No-Hire'
+              ? ('Not proceeding (recruiter decision)' as const)
+              : ('Pending recruiter review' as const);
+        const nextRecDecision: 'advance' | 'reject' | 'hold' =
+          decisionAction.outcome === 'Hire'
+            ? 'advance'
+            : decisionAction.outcome === 'No-Hire'
+              ? 'reject'
+              : 'hold';
+        return {
+          ...c,
+          panel_consensus: nextState,
+          stage: nextStage,
+          decision_status: nextStatus,
+          recruiter_decision: nextRecDecision,
+          review_note: decisionAction.rationale,
         };
       })
     );
@@ -3343,6 +3503,8 @@ function AppContent() {
               onOpenTalentSearch={() => navigateToPage('architecture')}
               profileJumpRequest={profileJumpRequest}
               onSaveProfileReport={handleSaveDigitalProfileReport}
+              onSaveConsistencyReport={handleSaveConsistencyReport}
+              onSavePanelConsensus={handleSavePanelConsensus}
             />
           )}
 
@@ -3358,6 +3520,9 @@ function AppContent() {
               onSaveFeedback={handleSaveInterviewFeedback}
               onSaveCodingArenaResult={handleSaveCodingArenaResult}
               onSaveSystemDesignResult={handleSaveSystemDesignResult}
+              onSavePrReviewResult={handleSavePrReviewResult}
+              onSaveConsistencyReport={handleSaveConsistencyReport}
+              onSavePanelConsensus={handleSavePanelConsensus}
               onUpdateCandidateResume={handleUpdateCandidateResume}
               onAppendAudit={appendAudit}
               resumeReadinessScore={selectedCandidate?.overall_score || 85}

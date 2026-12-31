@@ -11,6 +11,9 @@ import {
   ScheduledInterview,
   InterviewRoundFeedback,
   GuestInviteSummary,
+  CrossRoundConsistencyReport,
+  CandidatePanelConsensusState,
+  LockedPanelDecision,
 } from '../types';
 import {
   DEFAULT_RETENTION_DAYS,
@@ -54,6 +57,8 @@ import type {
 } from '../services/masterOrchestraApi';
 import { CandidateResumeInsightsPanel } from './CandidateResumeInsightsPanel';
 import { CandidateProfileInspectorPanel } from './CandidateProfileInspectorPanel';
+import { CrossRoundConsistencyPanel } from './CrossRoundConsistencyPanel';
+import { PanelConsensusPanel } from './PanelConsensusPanel';
 import { CandidateATSScorePanel } from './CandidateATSScorePanel';
 import { TeamSkillsGapAnalysis } from './TeamSkillsGapAnalysis';
 import { SkillRadarChart } from './SkillRadarChart';
@@ -207,6 +212,12 @@ interface HiringWorkflowTabProps {
     report: CandidateDigitalProfileReport,
     updatedUrls: { githubUrl?: string; linkedinUrl?: string }
   ) => void;
+  onSaveConsistencyReport?: (candidateId: string, report: CrossRoundConsistencyReport) => void;
+  onSavePanelConsensus?: (
+    candidateId: string,
+    nextState: CandidatePanelConsensusState,
+    decisionAction?: { outcome: LockedPanelDecision['outcome']; rationale: string }
+  ) => void;
 }
 
 const PRESET_CUSTOM_TAGS = ['High Priority', 'Referred', 'Internal', 'Domain Specialist', 'Fast Track'];
@@ -289,6 +300,8 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   onDismissPendingStage,
   profileJumpRequest,
   onSaveProfileReport,
+  onSaveConsistencyReport,
+  onSavePanelConsensus,
 }) => {
   const { user, idToken, gmailAccessToken, clearGmailAccessToken } = useAuth();
   const { checkQuota, recordUsageMetric } = useCompany();
@@ -339,6 +352,20 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
   const [rubricViewMode, setRubricViewMode] = useState<'radar' | 'grid'>('radar');
   const [confirmDeleteCandidateId, setConfirmDeleteCandidateId] = useState<string | null>(null);
   const [highlightedCandidateId, setHighlightedCandidateId] = useState<string | null>(null);
+  const [queueTriageNotice, setQueueTriageNotice] = useState<{
+    candidateId: string;
+    candidateName: string;
+    stage: HiringStage;
+    message: string;
+  } | null>(null);
+  const [offerModalCandidate, setOfferModalCandidate] = useState<Candidate | null>(null);
+  const [offerCompensation, setOfferCompensation] = useState<string>('');
+  const [offerStartDate, setOfferStartDate] = useState<string>('');
+  const [offerWorkLocation, setOfferWorkLocation] = useState<string>('');
+  const [offerSubject, setOfferSubject] = useState<string>('');
+  const [offerBody, setOfferBody] = useState<string>('');
+  const [offerBodyEdited, setOfferBodyEdited] = useState<boolean>(false);
+  const [isSubmittingOffer, setIsSubmittingOffer] = useState<boolean>(false);
 
   // Job Brief state
   const [selectedRolePreset, setSelectedRolePreset] = useState<string>(brief?.job_title || 'AI/ML Engineer');
@@ -2797,6 +2824,177 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
     void runStageEntryAgentPlaybook(candidate, newStage, activeBrief);
   };
 
+  const buildOfferLetterTemplate = (
+    cand: Candidate,
+    comp: string,
+    startDt: string,
+    workLoc: string
+  ): { subject: string; body: string } => {
+    const resolvedCompany = brief?.company_name || companyName || 'Our Company';
+    const resolvedRole = cand.detected_title || cand.role || brief?.job_title || jobTitle || 'the role';
+    const resolvedComp = comp.trim() || 'Competitive compensation package (details to follow)';
+    const resolvedLoc = workLoc.trim() || 'Remote / Hybrid';
+    let formattedStart = 'To be mutually agreed';
+    if (startDt) {
+      const parsed = new Date(`${startDt}T00:00:00`);
+      if (!Number.isNaN(parsed.getTime())) {
+        formattedStart = parsed.toLocaleDateString(undefined, {
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+        });
+      }
+    }
+
+    return {
+      subject: `Formal Offer of Employment — ${resolvedRole} at ${resolvedCompany}`,
+      body: [
+        `Dear ${cand.name},`,
+        '',
+        `We are thrilled to extend a formal offer to join ${resolvedCompany} as a ${resolvedRole}. Throughout our evaluation process, the team was deeply impressed by your experience and the impact you can bring to our mission.`,
+        '',
+        'Offer Summary:',
+        `• Position: ${resolvedRole}`,
+        `• Compensation: ${resolvedComp}`,
+        `• Location / Work Mode: ${resolvedLoc}`,
+        `• Proposed Start Date: ${formattedStart}`,
+        '',
+        'Next Steps:',
+        'Please review the details above and reply directly to this email with any questions or to confirm your acceptance. Once confirmed, we will send over the formal onboarding packet and initiate standard preboarding verification checks.',
+        '',
+        'We are very excited about the prospect of working together!',
+        '',
+        'Warm regards,',
+        `${resolvedCompany} Hiring Team`,
+      ].join('\n'),
+    };
+  };
+
+  const handleOpenOfferLetterModal = (cand: Candidate) => {
+    if (!canManageCandidates) return;
+    const defaultStart = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+    const startDateStr = defaultStart.toISOString().slice(0, 10);
+    const defaultComp = brief?.salary_budget || salaryBudget || '$150,000 – $180,000 / year';
+    const defaultLoc = brief?.location || location || 'Remote / Hybrid';
+    const tpl = buildOfferLetterTemplate(cand, defaultComp, startDateStr, defaultLoc);
+
+    setOfferModalCandidate(cand);
+    setOfferCompensation(defaultComp);
+    setOfferStartDate(startDateStr);
+    setOfferWorkLocation(defaultLoc);
+    setOfferSubject(tpl.subject);
+    setOfferBody(tpl.body);
+    setOfferBodyEdited(false);
+  };
+
+  const handleQuickQueueStageAction = (cand: Candidate, targetStage: HiringStage) => {
+    if (!canManageCandidates) return;
+    if (targetStage === 'Offered') {
+      handleOpenOfferLetterModal(cand);
+      return;
+    }
+
+    const previousStage = getCandidateStage(cand);
+    if (previousStage === targetStage) return;
+
+    handleStageChange(cand.candidate_id, targetStage);
+
+    const stageLabel =
+      targetStage === 'Rejected'
+        ? 'Rejected'
+        : targetStage === 'Interview'
+        ? 'Interview Round'
+        : targetStage;
+    setQueueTriageNotice({
+      candidateId: cand.candidate_id,
+      candidateName: cand.name,
+      stage: targetStage,
+      message: `${cand.name} moved to ${stageLabel}.`,
+    });
+  };
+
+  const handleConfirmOfferLetter = async () => {
+    const cand = offerModalCandidate;
+    if (!cand || !canManageCandidates || !offerBody.trim()) return;
+    setIsSubmittingOffer(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const previousStage = getCandidateStage(cand);
+
+      setCandidates((prev) =>
+        prev.map((c) => {
+          if (c.candidate_id !== cand.candidate_id) return c;
+          const nextChecks = { ...(c.verification_checks || {}) };
+          Object.keys(nextChecks).forEach((k) => {
+            if (nextChecks[k] === 'pending') nextChecks[k] = 'in_progress';
+          });
+          return {
+            ...c,
+            stage: 'Offered' as HiringStage,
+            stage_entered_at: nowIso,
+            decision_status: 'Hired by recruiter' as const,
+            recruiter_decision: 'advance' as const,
+            pending_stage_recommendation: null,
+            verification_checks: nextChecks,
+            onboarding: {
+              status: `Offer extended (${offerCompensation.trim() || 'custom package'}) — preboarding ready`,
+              tasks: c.onboarding?.tasks || {},
+            },
+          };
+        })
+      );
+
+      setExecutedDirectives((prev) =>
+        prev.map((d) =>
+          d.candidateId === cand.candidate_id
+            ? { ...d, pendingHumanApproval: false, approvalState: 'approved' }
+            : d
+        )
+      );
+
+      let sentViaGmail = false;
+      if (canSendOutreach) {
+        const draft: OutreachDraft = {
+          id: `draft-offer-letter-${Date.now()}-${cand.candidate_id}`,
+          type: 'progress',
+          candidate_id: cand.candidate_id,
+          candidate_name: cand.name,
+          candidate_email: cand.email,
+          candidate_phone: cand.phone,
+          interview_format: 'Formal Offer Letter',
+          subject: offerSubject.trim() || `Formal Offer of Employment — ${cand.role}`,
+          body: offerBody.trim(),
+          call_script: `Hi ${cand.name}, calling to share the great news that we have extended a formal offer for ${cand.detected_title || cand.role}. I just emailed the full details (${offerCompensation.trim() || 'package details'}) and proposed start date.`,
+          availability: offerStartDate ? `Target start: ${offerStartDate}` : 'Recruiter direct follow-up',
+          status: 'Draft — not sent or scheduled',
+          delivery_channel: 'queue',
+        };
+        sentViaGmail = await dispatchDraftOrSendGmail(cand, draft, 'direct_offer_letter');
+      }
+
+      appendAudit(
+        'Recruiter',
+        `Extended formal offer letter (moved "${previousStage}" → "Offered"; ${sentViaGmail ? 'sent via Gmail' : canSendOutreach ? 'saved to Outreach Queue' : 'recorded on profile'})`,
+        `${cand.name} (${cand.candidate_id})`
+      );
+
+      setQueueTriageNotice({
+        candidateId: cand.candidate_id,
+        candidateName: cand.name,
+        stage: 'Offered',
+        message: sentViaGmail
+          ? `Offer letter sent via Gmail to ${cand.name} — moved to Offer / Hired.`
+          : canSendOutreach
+          ? `Offer letter saved to Outreach Queue for ${cand.name} — moved to Offer / Hired.`
+          : `${cand.name} moved to Offer / Hired.`,
+      });
+
+      setOfferModalCandidate(null);
+    } finally {
+      setIsSubmittingOffer(false);
+    }
+  };
+
   const handleSaveCandidateNotes = (candidateId: string, notes: string) => {
     const candidate = candidates.find((c) => c.candidate_id === candidateId);
     if (!candidate) return;
@@ -3444,6 +3642,26 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                     </div>
                   </div>
 
+                  {queueTriageNotice && (
+                    <div
+                      className={`px-3 py-2 border-b text-[11px] flex items-center justify-between gap-2 ${
+                        queueTriageNotice.stage === 'Rejected'
+                          ? 'bg-rose-50 border-rose-200 text-rose-800'
+                          : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      }`}
+                    >
+                      <span className="truncate font-medium">{queueTriageNotice.message}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQueueTriageNotice(null)}
+                        className="shrink-0 opacity-70 hover:opacity-100 cursor-pointer"
+                        aria-label="Dismiss notice"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+
                   <div className="divide-y divide-slate-200 overflow-y-auto max-h-[820px] flex-1">
                     {sortedCandidates.length === 0 ? (
                       <div className="p-8 text-center space-y-2">
@@ -3477,10 +3695,17 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                           .slice(0, 2);
 
                         return (
-                          <button
+                          <div
                             key={cand.candidate_id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() => selectCandidate(cand.candidate_id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                selectCandidate(cand.candidate_id);
+                              }
+                            }}
                             className={`w-full text-left px-4 py-3 transition-colors cursor-pointer block ${
                               isSelected
                                 ? 'bg-emerald-50/70 ring-1 ring-inset ring-[#0D7A5F]/35'
@@ -3532,7 +3757,82 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                                 {sla.label}
                               </span>
                             </div>
-                          </button>
+
+                            {canManageCandidates && (
+                              <div
+                                className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <select
+                                  aria-label={`Assign stage for ${cand.name}`}
+                                  value={stage}
+                                  onChange={(e) =>
+                                    handleQuickQueueStageAction(cand, e.target.value as HiringStage)
+                                  }
+                                  className="px-1.5 py-1 bg-slate-50 border border-slate-200 rounded text-[10px] font-semibold text-slate-700 focus:outline-none focus:border-[#0D7A5F] cursor-pointer"
+                                >
+                                  <option value="Screening">Screening</option>
+                                  <option value="Technical">Technical</option>
+                                  <option value="Interview">Interview</option>
+                                  <option value="Offered">Offer Letter</option>
+                                  <option value="Rejected">Rejected</option>
+                                </select>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickQueueStageAction(cand, 'Screening')}
+                                  className={`px-2 py-1 rounded border text-[10px] font-semibold transition-colors cursor-pointer ${
+                                    stage === 'Screening'
+                                      ? 'bg-sky-50 border-sky-300 text-sky-800'
+                                      : 'bg-white border-slate-200 text-slate-600 hover:border-sky-300 hover:text-sky-700'
+                                  }`}
+                                  title={`Move ${cand.name} to Screening`}
+                                >
+                                  Screen
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickQueueStageAction(cand, 'Interview')}
+                                  className={`px-2 py-1 rounded border text-[10px] font-semibold transition-colors cursor-pointer ${
+                                    stage === 'Interview'
+                                      ? 'bg-indigo-50 border-indigo-300 text-indigo-800'
+                                      : 'bg-white border-slate-200 text-slate-600 hover:border-indigo-300 hover:text-indigo-700'
+                                  }`}
+                                  title={`Move ${cand.name} to Interview round`}
+                                >
+                                  Interview
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenOfferLetterModal(cand)}
+                                  className={`px-2 py-1 rounded border text-[10px] font-semibold transition-colors flex items-center gap-1 cursor-pointer ${
+                                    stage === 'Offered'
+                                      ? 'bg-emerald-50 border-emerald-300 text-[#0D7A5F]'
+                                      : 'bg-white border-emerald-200 text-[#0D7A5F] hover:bg-emerald-50'
+                                  }`}
+                                  title={`Generate & send offer letter for ${cand.name}`}
+                                >
+                                  <FileText className="w-2.5 h-2.5 shrink-0" />
+                                  <span>Offer</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickQueueStageAction(cand, 'Rejected')}
+                                  className={`px-2 py-1 rounded border text-[10px] font-semibold transition-colors cursor-pointer ${
+                                    stage === 'Rejected'
+                                      ? 'bg-rose-50 border-rose-300 text-rose-700'
+                                      : 'bg-white border-slate-200 text-rose-600 hover:bg-rose-50 hover:border-rose-300'
+                                  }`}
+                                  title={`Reject ${cand.name}`}
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         );
                       })
                     )}
@@ -4948,6 +5248,65 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
                           `${activeCandidate.name} (${candidateId})`
                         );
                       }}
+                    />
+
+                    {/* Automated Cross-Round Consistency Check (Resume vs GitHub vs Panel vs Technical Rounds) */}
+                    <CrossRoundConsistencyPanel
+                      candidate={activeCandidate}
+                      targetRole={brief?.job_title || activeCandidate.role}
+                      onSaveReport={(candidateId, report) => {
+                        if (onSaveConsistencyReport) {
+                          onSaveConsistencyReport(candidateId, report);
+                        } else {
+                          setCandidates((prev) =>
+                            prev.map((c) =>
+                              c.candidate_id === candidateId
+                                ? { ...c, cross_round_consistency_report: report }
+                                : c
+                            )
+                          );
+                        }
+                      }}
+                      onAppendAudit={appendAudit}
+                    />
+
+                    {/* Multi-Human Blind Panel Consensus & Disagreement Resolver */}
+                    <PanelConsensusPanel
+                      candidate={activeCandidate}
+                      targetRole={brief?.job_title || activeCandidate.role}
+                      compact
+                      canLockDecision={canManageCandidates}
+                      onSavePanelConsensus={(candidateId, nextState, decisionAction) => {
+                        if (onSavePanelConsensus) {
+                          onSavePanelConsensus(candidateId, nextState, decisionAction);
+                        } else {
+                          setCandidates((prev) =>
+                            prev.map((c) => {
+                              if (c.candidate_id !== candidateId) return c;
+                              const nextStage: HiringStage = decisionAction
+                                ? decisionAction.outcome === 'Hire'
+                                  ? 'Offered'
+                                  : decisionAction.outcome === 'No-Hire'
+                                    ? 'Rejected'
+                                    : c.stage || 'Interview'
+                                : c.stage || 'Interview';
+                              return {
+                                ...c,
+                                panel_consensus: nextState,
+                                stage: decisionAction ? nextStage : c.stage,
+                                decision_status: decisionAction
+                                  ? decisionAction.outcome === 'Hire'
+                                    ? 'Hired by recruiter'
+                                    : decisionAction.outcome === 'No-Hire'
+                                      ? 'Not proceeding (recruiter decision)'
+                                      : 'Pending recruiter review'
+                                  : c.decision_status,
+                              };
+                            })
+                          );
+                        }
+                      }}
+                      onAppendAudit={appendAudit}
                     />
 
                     {/* Resume ATS Score & Parseability Breakdown */}
@@ -6547,6 +6906,204 @@ export const HiringWorkflowTab: React.FC<HiringWorkflowTabProps> = ({
           cutoffScore={cutoffScore}
           appendAudit={appendAudit}
         />
+      )}
+
+      {/* Direct Formal Offer Letter Composer Modal */}
+      {offerModalCandidate && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Extend Offer Letter to ${offerModalCandidate.name}`}
+          onClick={() => !isSubmittingOffer && setOfferModalCandidate(null)}
+        >
+          <div
+            className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#0D7A5F]" />
+                  <span>Extend Formal Offer Letter</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {offerModalCandidate.name} · {offerModalCandidate.email || 'No email on file'} ·{' '}
+                  {offerModalCandidate.detected_title || offerModalCandidate.role}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOfferModalCandidate(null)}
+                disabled={isSubmittingOffer}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                aria-label="Close offer letter dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Compensation
+                  </label>
+                  <input
+                    type="text"
+                    value={offerCompensation}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setOfferCompensation(val);
+                      if (!offerBodyEdited && offerModalCandidate) {
+                        const tpl = buildOfferLetterTemplate(
+                          offerModalCandidate,
+                          val,
+                          offerStartDate,
+                          offerWorkLocation
+                        );
+                        setOfferSubject(tpl.subject);
+                        setOfferBody(tpl.body);
+                      }
+                    }}
+                    placeholder="$160,000 / year"
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:border-[#0D7A5F]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Proposed Start Date
+                  </label>
+                  <input
+                    type="date"
+                    value={offerStartDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setOfferStartDate(val);
+                      if (!offerBodyEdited && offerModalCandidate) {
+                        const tpl = buildOfferLetterTemplate(
+                          offerModalCandidate,
+                          offerCompensation,
+                          val,
+                          offerWorkLocation
+                        );
+                        setOfferSubject(tpl.subject);
+                        setOfferBody(tpl.body);
+                      }
+                    }}
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:border-[#0D7A5F]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Location / Mode
+                  </label>
+                  <input
+                    type="text"
+                    value={offerWorkLocation}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setOfferWorkLocation(val);
+                      if (!offerBodyEdited && offerModalCandidate) {
+                        const tpl = buildOfferLetterTemplate(
+                          offerModalCandidate,
+                          offerCompensation,
+                          offerStartDate,
+                          val
+                        );
+                        setOfferSubject(tpl.subject);
+                        setOfferBody(tpl.body);
+                      }
+                    }}
+                    placeholder="Remote / Hybrid"
+                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:border-[#0D7A5F]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Email Subject
+                </label>
+                <input
+                  type="text"
+                  value={offerSubject}
+                  onChange={(e) => setOfferSubject(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:border-[#0D7A5F]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold text-slate-700">
+                    Offer Letter Message
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const tpl = buildOfferLetterTemplate(
+                        offerModalCandidate,
+                        offerCompensation,
+                        offerStartDate,
+                        offerWorkLocation
+                      );
+                      setOfferSubject(tpl.subject);
+                      setOfferBody(tpl.body);
+                      setOfferBodyEdited(false);
+                    }}
+                    className="text-[11px] font-semibold text-[#0D7A5F] hover:underline cursor-pointer"
+                  >
+                    Refresh Template
+                  </button>
+                </div>
+                <textarea
+                  rows={11}
+                  value={offerBody}
+                  onChange={(e) => {
+                    setOfferBody(e.target.value);
+                    setOfferBodyEdited(true);
+                  }}
+                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-md text-slate-900 leading-relaxed focus:outline-none focus:border-[#0D7A5F]"
+                />
+              </div>
+
+              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md text-[11px] text-slate-600 flex items-center gap-2">
+                <Mail className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0" />
+                <span>
+                  {gmailAccessToken
+                    ? `Gmail is connected — confirming will move ${offerModalCandidate.name} to Offer / Hired and send this offer letter directly.`
+                    : `Confirming moves ${offerModalCandidate.name} to Offer / Hired and saves this formal offer letter in your Outreach Queue (connect Gmail to send directly).`}
+                </span>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setOfferModalCandidate(null)}
+                disabled={isSubmittingOffer}
+                className="px-3.5 py-2 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-md text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmOfferLetter()}
+                disabled={isSubmittingOffer || !offerBody.trim()}
+                className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#09624c] text-white rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {isSubmittingOffer
+                    ? 'Extending Offer...'
+                    : gmailAccessToken
+                      ? 'Send Offer Letter'
+                      : 'Extend Offer & Save Draft'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

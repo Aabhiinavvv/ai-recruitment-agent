@@ -72,48 +72,130 @@ export function buildDeterministicFallbackProbe(params: {
   const missingSkills = (params.candidate?.missing_skills || []).filter(
     (skill) => skill && !lower.includes(skill.toLowerCase())
   );
+  const unverifiedClaims = (
+    params.candidate?.digital_profile_report?.claimVerification?.unverifiedResumeSkills || []
+  ).filter((skill) => skill && !lower.includes(skill.toLowerCase()));
+  const primaryRepo =
+    params.candidate?.digital_profile_report?.recentRepos?.find((r) => !r.isFork) ||
+    params.candidate?.digital_profile_report?.recentRepos?.[0];
 
-  // Trigger deterministic safety probe only when answer is brief or key concepts were skipped
+  const buzzwordHits = [
+    'best practice',
+    'scalable',
+    'robust',
+    'seamlessly',
+    'leverage',
+    'synergy',
+    'industry standard',
+    'generally',
+    'usually',
+    'in theory',
+    'basically',
+    'just use',
+    'modern architecture',
+    'high performance',
+    'efficient',
+  ].filter((phrase) => lower.includes(phrase));
+  const hasConcreteNumbers = /\b\d+(\.\d+)?\s*(ms|s|sec|min|k|m|%|x|qps|rps|gb|mb|tb|users|nodes)?\b/i.test(
+    params.candidateAnswer || ''
+  );
+  const hasFailureSpecifics = /(broke|failed|outage|incident|bug|bottleneck|trade-?off|rollback|latency spike|timeout|deadlock|memory leak)/i.test(
+    lower
+  );
+
+  // Trigger deterministic safety probe when answer is thin, vague/rehearsed, or skips key proof
   const isThinAnswer = words.length < 22;
-  if (!isThinAnswer && uncoveredPoints.length === 0 && missingSkills.length === 0) {
+  const isVagueOrRehearsed =
+    !isThinAnswer &&
+    ((buzzwordHits.length >= 2 && !hasConcreteNumbers && !hasFailureSpecifics) ||
+      (words.length >= 22 && !hasConcreteNumbers && !hasFailureSpecifics && uncoveredPoints.length > 0));
+
+  if (
+    !isThinAnswer &&
+    !isVagueOrRehearsed &&
+    uncoveredPoints.length === 0 &&
+    missingSkills.length === 0 &&
+    unverifiedClaims.length === 0
+  ) {
     return null;
   }
 
   let followUpQuestion = '';
   let targetSignal = 'Fallback Technical Verification';
   let probeReason = '';
+  let probeType: AdaptiveProbeResponse['probeType'] = 'edge_case';
+  let answerQualityFlag: AdaptiveProbeResponse['answerQualityFlag'] = 'solid';
+  let vaguenessScore = 30;
+  let vaguenessReason = '';
   const detectedGaps: string[] = [];
 
   if (isThinAnswer) {
-    followUpQuestion = `You kept that fairly brief (${words.length} words). Could you walk through concrete implementation steps, edge cases, and trade-offs you would handle in production?`;
-    targetSignal = 'Response Depth Check (Fallback Guard)';
+    probeType = primaryRepo ? 'github_repo' : 'vague_depth';
+    answerQualityFlag = 'vague';
+    vaguenessScore = 78;
+    vaguenessReason = `Brief response (${words.length} words) missing concrete engineering specifics or trade-offs.`;
+    followUpQuestion = params.question.depthProbeOnVague
+      ? params.question.depthProbeOnVague
+      : primaryRepo
+        ? `You kept that brief — specifically in your GitHub repo "${primaryRepo.name}", what architectural trade-off did you make and what broke first when you tested edge cases?`
+        : `You kept that fairly brief (${words.length} words). Could you walk through concrete implementation steps, metrics, edge cases, and what broke first in production?`;
+    targetSignal = primaryRepo
+      ? `GitHub Depth Check: ${primaryRepo.name}`
+      : 'Response Depth Check (Fallback Guard)';
     probeReason = `Fallback Safety Agent paused advancement because the response had only ${words.length} words and omitted production trade-offs (${params.apiErrorMessage}).`;
     detectedGaps.push(`Brief response (${words.length} words) lacking concrete architecture or edge cases.`);
+  } else if (isVagueOrRehearsed) {
+    probeType = primaryRepo ? 'github_repo' : 'vague_depth';
+    answerQualityFlag = buzzwordHits.length >= 2 ? 'rehearsed' : 'vague';
+    vaguenessScore = buzzwordHits.length >= 2 ? 74 : 62;
+    vaguenessReason =
+      buzzwordHits.length >= 2
+        ? `Answer used generic phrases (${buzzwordHits.slice(0, 2).join(', ')}) without concrete metrics or failure examples.`
+        : 'Answer stayed high-level without concrete metrics, bottlenecks, or production trade-offs.';
+    followUpQuestion = params.question.depthProbeOnVague
+      ? params.question.depthProbeOnVague
+      : primaryRepo
+        ? `That sounds a bit high-level. Grounding this in "${primaryRepo.name}", why did you choose your current stack over a simpler alternative, and what actually failed or slowed down first?`
+        : 'That stayed fairly textbook — can you point to one real project, give exact numbers (latency, traffic, or error rate), and describe what broke first?';
+    targetSignal = answerQualityFlag === 'rehearsed' ? 'Rehearsed Answer Depth Probe' : 'Vague Answer Cross-Exam';
+    probeReason = `Fallback Depth Guard auto-triggered because ${vaguenessReason.toLowerCase()}`;
+    detectedGaps.push(vaguenessReason);
   } else if (uncoveredPoints.length > 0) {
     const focusPoint = uncoveredPoints[0];
+    probeType = 'edge_case';
+    answerQualityFlag = 'vague';
+    vaguenessScore = 58;
+    vaguenessReason = `Expected rubric checkpoint "${focusPoint}" was not addressed.`;
     followUpQuestion = `Before we move to the next topic, how would your design specifically address ${focusPoint.toLowerCase()} under failure or high load?`;
     targetSignal = `Missing Rubric Signal: ${focusPoint}`;
     probeReason = `Fallback Safety Agent paused advancement because expected rubric concept "${focusPoint}" was not covered in the answer.`;
     detectedGaps.push(`Uncovered rubric checkpoint: ${focusPoint}`);
-  } else if (missingSkills.length > 0) {
-    const gapSkill = missingSkills[0];
-    followUpQuestion = `Your profile notes ${gapSkill} as a growth area for this role. How would you apply ${gapSkill} or mitigate risks around it in the scenario you just described?`;
-    targetSignal = `Resume Skill Verification: ${gapSkill}`;
-    probeReason = `Fallback Safety Agent paused advancement to verify role-critical skill "${gapSkill}" flagged on the candidate profile.`;
-    detectedGaps.push(`Role skill verification target: ${gapSkill}`);
+  } else if (unverifiedClaims.length > 0 || missingSkills.length > 0) {
+    const gapSkill = unverifiedClaims[0] || missingSkills[0];
+    probeType = 'resume_claim';
+    answerQualityFlag = 'evasive';
+    vaguenessScore = 60;
+    vaguenessReason = `Claimed or required skill "${gapSkill}" lacks concrete verification in the answer.`;
+    followUpQuestion = `Your resume/profile flags "${gapSkill}" without matching public repo proof. Walk through a specific production bug or design trade-off you handled using ${gapSkill}.`;
+    targetSignal = `Resume/GitHub Claim Verification: ${gapSkill}`;
+    probeReason = `Fallback Safety Agent paused advancement to verify "${gapSkill}" flagged on the candidate profile.`;
+    detectedGaps.push(`Unverified profile skill: ${gapSkill}`);
   }
 
   return {
     shouldProbeNow: true,
-    probeType: missingSkills.length > 0 ? 'resume_claim' : 'edge_case',
+    probeType,
     probeReason,
     followUpQuestion,
     targetSignal,
     detectedGaps,
+    answerQualityFlag,
+    vaguenessScore,
+    vaguenessReason,
     agentDeliberation: [
       {
         agentName: 'Fallback Safety Guardian',
-        agentRole: 'Offline Continuity Agent',
+        agentRole: 'Depth & Continuity Agent',
         signal: 'probe',
         finding: probeReason,
       },

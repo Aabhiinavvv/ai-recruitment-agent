@@ -312,6 +312,188 @@ export interface CandidateSystemDesignRoundState {
   notes?: string;
 }
 
+export type PrReviewIssueCategory = 'bug' | 'security' | 'performance' | 'maintainability';
+export type PrReviewSeverity = 'P0' | 'P1' | 'P2' | 'P3';
+
+export interface PrReviewInlineComment {
+  id: string;
+  filePath: string;
+  lineNumber: number;
+  category: PrReviewIssueCategory;
+  severity: PrReviewSeverity;
+  comment: string;
+  proposedFix?: string;
+}
+
+export interface PrReviewAiTurn {
+  id: string;
+  prompt: string;
+  aiResponse: string;
+  aiSuggestedSnippet?: string;
+  aiCaveatHint?: string;
+  verdict: 'pending' | 'accepted_verified' | 'accepted_as_is' | 'rejected_flawed';
+  critiqueNote: string;
+  createdAt: string;
+}
+
+export interface PrReviewEvaluationReport {
+  totalScore: number;
+  bugDetectionScore: number;
+  securityCatchScore: number;
+  performanceCatchScore: number;
+  prioritizationScore: number;
+  patchQualityScore: number;
+  aiCollaborationScore?: number | null;
+  aiPromptClarityScore?: number | null;
+  aiVerificationScore?: number | null;
+  aiCritiqueScore?: number | null;
+  calibratedLevel: string;
+  summaryVerdict: string;
+  caughtIssues: string[];
+  missedIssues: string[];
+  patchFeedback: string;
+  aiCollaborationFeedback?: string;
+  recommendedNextProbe: string;
+  engine: string;
+  evaluatedAt: string;
+}
+
+export interface PrReviewRoundSummary {
+  scenarioId: string;
+  scenarioTitle: string;
+  prNumber: string;
+  targetRole: string;
+  aiAssistedMode: boolean;
+  comments: PrReviewInlineComment[];
+  patchedFiles: Record<string, string>;
+  aiTurns: PrReviewAiTurn[];
+  evaluation: PrReviewEvaluationReport;
+  durationSec: number;
+  completedAt: string;
+}
+
+export interface CandidatePrReviewRoundState {
+  summary?: PrReviewRoundSummary;
+  decision?: 'pass' | 'not_proceeding' | null;
+  notes?: string;
+}
+
+export type CrossRoundSourceType =
+  | 'resume'
+  | 'github'
+  | 'linkedin'
+  | 'screening'
+  | 'live_panel'
+  | 'coding_arena'
+  | 'system_design'
+  | 'pr_review';
+
+export type CrossRoundSeverity = 'critical' | 'warning' | 'info';
+export type CrossRoundFlagStatus = 'contradiction' | 'unverified_gap' | 'aligned';
+
+export interface CrossRoundFinding {
+  id: string;
+  claimTopic: string;
+  severity: CrossRoundSeverity;
+  status: CrossRoundFlagStatus;
+  sourceA: CrossRoundSourceType;
+  sourceAQuote: string;
+  sourceB: CrossRoundSourceType;
+  sourceBQuote: string;
+  explanation: string;
+  recommendedProbe: string;
+}
+
+export interface CrossRoundCoverageItem {
+  source: CrossRoundSourceType;
+  label: string;
+  available: boolean;
+  summary: string;
+}
+
+export interface CrossRoundConsistencyReport {
+  consistencyScore: number;
+  trustVerdict:
+    | 'High Consistency'
+    | 'Minor Discrepancies'
+    | 'Material Contradictions'
+    | 'Insufficient Cross-Round Data';
+  executiveSummary: string;
+  contradictionCount: number;
+  verifiedAlignmentCount: number;
+  sourcesAnalyzed: CrossRoundCoverageItem[];
+  findings: CrossRoundFinding[];
+  engine: string;
+  checkedAt: string;
+}
+
+export type PanelScorecardRecommendation = 'Strong Hire' | 'Hire' | 'Lean Hire' | 'No Hire';
+export type PanelCompetencyKey =
+  | 'systemDesign'
+  | 'codingExecution'
+  | 'technicalDepth'
+  | 'ownershipLeadership'
+  | 'communication';
+
+export interface HumanPanelScorecard {
+  id: string;
+  reviewerId: string;
+  reviewerName: string;
+  reviewerEmail?: string;
+  reviewerRoleLabel: string;
+  ratings: Record<PanelCompetencyKey, number>;
+  recommendation: PanelScorecardRecommendation;
+  confidence: 'low' | 'medium' | 'high';
+  strengthEvidence: string;
+  concernEvidence: string;
+  submittedAt: string;
+}
+
+export interface PanelDisagreementQuestion {
+  id: string;
+  competencyLabel: string;
+  gapSummary: string;
+  question: string;
+  whyItMatters: string;
+  timeBoxMinutes: number;
+}
+
+export interface PanelConsensusDebriefSummary {
+  alignmentSummary: string;
+  biggestGaps: string[];
+  questions: PanelDisagreementQuestion[];
+  engine: string;
+  generatedAt: string;
+}
+
+export interface LockedPanelDecision {
+  outcome: 'Hire' | 'No-Hire' | 'Hold / Extra Round';
+  decidedBy: string;
+  decidedByRole: string;
+  decidedAt: string;
+  rationale: string;
+  dissentNoted?: string;
+  locked: boolean;
+}
+
+export interface PanelSeatInvite {
+  seatId: string;
+  name: string;
+  email?: string;
+  roleLabel: string;
+}
+
+export interface CandidatePanelConsensusState {
+  expectedPanelSize: number;
+  invitedSeats: PanelSeatInvite[];
+  blindModeEnabled: boolean;
+  chairUnlockedAt?: string | null;
+  scorecards: HumanPanelScorecard[];
+  debrief?: PanelConsensusDebriefSummary | null;
+  finalDecision?: LockedPanelDecision | null;
+  updatedAt: string;
+}
+
 export interface ProfileSource {
   source_type: string;
   source_ref: string;
@@ -354,6 +536,7 @@ export interface Candidate {
   rounds: {
     coding?: CandidateCodingRoundState;
     system_design?: CandidateSystemDesignRoundState;
+    pr_review?: CandidatePrReviewRoundState;
     technical?: CandidateInterviewRoundState;
     hr?: CandidateInterviewRoundState;
   };
@@ -405,6 +588,8 @@ export interface Candidate {
   human_approval?: HumanApprovalRecord;
   pending_stage_recommendation?: PendingStageRecommendation | null;
   digital_profile_report?: CandidateDigitalProfileReport | null;
+  cross_round_consistency_report?: CrossRoundConsistencyReport | null;
+  panel_consensus?: CandidatePanelConsensusState | null;
 }
 
 export interface InspectedRepoSummary {

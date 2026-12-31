@@ -109,6 +109,8 @@ function compactCandidatePayload(cand: Candidate): Record<string, unknown> {
     pending_stage_recommendation: cand.pending_stage_recommendation || null,
     digital_profile_sources: (cand.digital_profile_sources || []).slice(0, 6),
     digital_profile_report: cand.digital_profile_report || null,
+    cross_round_consistency_report: cand.cross_round_consistency_report || null,
+    panel_consensus: cand.panel_consensus || null,
     resume_versions: (cand.resume_versions || []).slice(-5).map((v) => ({
       ...v,
       resumeText: clampStr(v.resumeText, 2500),

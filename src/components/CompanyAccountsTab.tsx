@@ -5,10 +5,13 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
+  Loader2,
   Lock,
   Mail,
   Plus,
   RefreshCw,
+  Send,
   Shield,
   Trash2,
   UserCheck,
@@ -17,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useCompany } from '../contexts/CompanyContext';
+import { GmailAuthError, sendCandidateEmailViaGmail } from '../services/gmailService';
 import type { Candidate, HiringBrief } from '../types';
 import {
   DEFAULT_RETENTION_DAYS,
@@ -143,7 +147,14 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
   onVerifyStorageIntegrity,
   serverAuditRefreshNonce = 0,
 }) => {
-  const { user, isSigningIn, signInWithGoogle } = useAuth();
+  const {
+    user,
+    isSigningIn,
+    signInWithGoogle,
+    gmailAccessToken,
+    connectGmail,
+    clearGmailAccessToken,
+  } = useAuth();
   const {
     isLoadingCompany,
     companyError,
@@ -191,11 +202,16 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
   const [inviteFeedback, setInviteFeedback] = useState<string | null>(null);
   const [lastCreatedInvite, setLastCreatedInvite] = useState<{
     email: string;
+    name?: string;
     role: CompanyRole;
     inviteId: string;
     joinUrl: string;
   } | null>(null);
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [sendingInviteId, setSendingInviteId] = useState<string | null>(null);
+  const [sentInviteIds, setSentInviteIds] = useState<Record<string, string>>({});
+  const [inviteEmailError, setInviteEmailError] = useState<string | null>(null);
+  const [sendInviteOnCreate, setSendInviteOnCreate] = useState<boolean>(false);
 
   const [editingCompanyName, setEditingCompanyName] = useState<string>('');
   const [editingCompanyDomain, setEditingCompanyDomain] = useState<string>('');
@@ -262,18 +278,115 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
   const isPrivateDevPreview =
     typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
 
+  const buildInviteEmailPayload = (
+    email: string,
+    role: CompanyRole,
+    inviteId: string,
+    recipientName?: string
+  ) => {
+    const companyLabel = activeCompany?.name || 'our company';
+    const roleLabel = ROLE_DISPLAY_META[role].label;
+    const joinUrl = buildShareableJoinUrl(inviteId);
+    const senderName =
+      activeMembership?.displayName || user?.displayName || user?.email || 'Workspace Admin';
+    const subject = `You're invited to join ${companyLabel} as a ${roleLabel}`;
+    const body = [
+      `Hi${recipientName ? ` ${recipientName}` : ''},`,
+      '',
+      `You have been invited to join ${companyLabel} as a ${roleLabel}.`,
+      '',
+      `Sign in with your Google account (${email}) at the link below to accept your invitation:`,
+      joinUrl,
+      '',
+      'Best regards,',
+      senderName,
+      companyLabel,
+    ].join('\n');
+    return { subject, body, joinUrl, companyLabel, roleLabel };
+  };
+
+  const buildGmailComposeUrl = (
+    email: string,
+    role: CompanyRole,
+    inviteId: string,
+    recipientName?: string
+  ): string => {
+    const { subject, body } = buildInviteEmailPayload(email, role, inviteId, recipientName);
+    const params = new URLSearchParams({
+      view: 'cm',
+      fs: '1',
+      to: email,
+      su: subject,
+      body,
+    });
+    return `https://mail.google.com/mail/?${params.toString()}`;
+  };
+
+  const handleSendInviteViaGmail = async (
+    email: string,
+    role: CompanyRole,
+    inviteId: string,
+    recipientName?: string
+  ) => {
+    setInviteEmailError(null);
+    setSendingInviteId(inviteId);
+    try {
+      let token = gmailAccessToken;
+      if (!token) {
+        token = await connectGmail();
+      }
+      if (!token) {
+        return;
+      }
+      const { subject, body, companyLabel, roleLabel } = buildInviteEmailPayload(
+        email,
+        role,
+        inviteId,
+        recipientName
+      );
+      await sendCandidateEmailViaGmail({
+        to: email,
+        subject,
+        body,
+        accessToken: token,
+      });
+      const sentLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setSentInviteIds((prev) => ({ ...prev, [inviteId]: sentLabel }));
+      setInviteFeedback(
+        `Invite link sent directly to ${email} via Gmail (${roleLabel}).`
+      );
+      onAppendAudit?.(
+        activeMembership?.displayName || user?.email || 'Admin',
+        `Sent team invite link via Gmail to ${email} (${roleLabel})`,
+        companyLabel
+      );
+    } catch (err: any) {
+      if (err instanceof GmailAuthError) {
+        clearGmailAccessToken();
+      }
+      setInviteEmailError(
+        err?.message ||
+          'Could not send via Gmail right now. You can use "Open in Gmail" to send the pre-filled invite directly.'
+      );
+    } finally {
+      setSendingInviteId(null);
+    }
+  };
+
   const handleInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setInviteFeedback(null);
+    setInviteEmailError(null);
     setLastCreatedInvite(null);
     const cleanEmail = inviteEmail.trim().toLowerCase();
+    const cleanName = inviteName.trim();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setInviteFeedback('Please enter a valid work email address.');
       return;
     }
     const created = await inviteTeamMember({
       email: cleanEmail,
-      name: inviteName.trim() || undefined,
+      name: cleanName || undefined,
       role: inviteRole,
       department: inviteDepartment.trim() || undefined,
     });
@@ -286,15 +399,19 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
       );
       setLastCreatedInvite({
         email: cleanEmail,
+        name: cleanName || undefined,
         role: inviteRole,
         inviteId: created.inviteId,
         joinUrl,
       });
       setInviteFeedback(
-        `Invitation created for ${cleanEmail} (${ROLE_DISPLAY_META[inviteRole].label}). No email is sent automatically — copy and share the direct join link below so they can sign in with Google and accept.`
+        `Invitation created for ${cleanEmail} (${ROLE_DISPLAY_META[inviteRole].label}). Send it directly to their Gmail below or copy the join link.`
       );
       setInviteEmail('');
       setInviteName('');
+      if (sendInviteOnCreate) {
+        await handleSendInviteViaGmail(cleanEmail, inviteRole, created.inviteId, cleanName || undefined);
+      }
     }
   };
 
@@ -895,18 +1012,40 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <p className="text-[11px] text-slate-500">
-                  Creates a role-locked invite in Firestore. Share the generated join link with your teammate (no email is sent automatically)
-                  {isPrivateDevPreview ? ' — link uses the shared app URL instead of your private preview URL.' : '.'}
-                </p>
+                <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendInviteOnCreate}
+                    onChange={(e) => setSendInviteOnCreate(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>
+                    Send invite link directly via my Gmail on create
+                    {gmailAccessToken ? ' (Gmail connected)' : ' (will prompt Gmail sign-in)'}
+                    {isPrivateDevPreview ? ' · uses shared app URL' : ''}
+                  </span>
+                </label>
                 <button
                   type="submit"
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
-                  <span>Create Invite &amp; Link</span>
+                  <span>{sendInviteOnCreate ? 'Create & Send Invite' : 'Create Invite & Link'}</span>
                 </button>
               </div>
+
+              {inviteEmailError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900 flex items-start justify-between gap-2">
+                  <span>{inviteEmailError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setInviteEmailError(null)}
+                    className="font-semibold text-rose-800 hover:text-rose-950 shrink-0 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
               {inviteFeedback && (
                 <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 space-y-2.5">
@@ -915,33 +1054,79 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
                     <span>{inviteFeedback}</span>
                   </div>
                   {lastCreatedInvite && (
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1">
-                      <code className="flex-1 px-2.5 py-1.5 bg-white border border-emerald-200 rounded text-[11px] text-slate-800 break-all">
+                    <div className="space-y-2 pt-1">
+                      <code className="block w-full px-2.5 py-1.5 bg-white border border-emerald-200 rounded text-[11px] text-slate-800 break-all">
                         {lastCreatedInvite.joinUrl}
                       </code>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleCopyInviteInstructions(
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={sendingInviteId === lastCreatedInvite.inviteId}
+                          onClick={() =>
+                            void handleSendInviteViaGmail(
+                              lastCreatedInvite.email,
+                              lastCreatedInvite.role,
+                              lastCreatedInvite.inviteId,
+                              lastCreatedInvite.name
+                            )
+                          }
+                          className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          {sendingInviteId === lastCreatedInvite.inviteId ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>Sending...</span>
+                            </>
+                          ) : sentInviteIds[lastCreatedInvite.inviteId] ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>Sent via Gmail ({sentInviteIds[lastCreatedInvite.inviteId]})</span>
+                            </>
+                          ) : (
+                            <>
+                              <Send className="w-3 h-3" />
+                              <span>Send via Gmail</span>
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={buildGmailComposeUrl(
                             lastCreatedInvite.email,
                             lastCreatedInvite.role,
-                            lastCreatedInvite.inviteId
-                          )
-                        }
-                        className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-                      >
-                        {copiedInviteId === lastCreatedInvite.inviteId ? (
-                          <>
-                            <Check className="w-3 h-3" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            <span>Copy Invite Link</span>
-                          </>
-                        )}
-                      </button>
+                            lastCreatedInvite.inviteId,
+                            lastCreatedInvite.name
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3 py-1.5 bg-white hover:bg-slate-50 border border-emerald-300 text-emerald-900 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Open in Gmail</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyInviteInstructions(
+                              lastCreatedInvite.email,
+                              lastCreatedInvite.role,
+                              lastCreatedInvite.inviteId
+                            )
+                          }
+                          className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          {copiedInviteId === lastCreatedInvite.inviteId ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Copy Invite Link</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1150,6 +1335,18 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
                   {invites.filter((i) => i.status === 'pending').length} pending
                 </span>
               </div>
+              {inviteEmailError && (
+                <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 text-xs text-rose-900 flex items-center justify-between gap-2">
+                  <span>{inviteEmailError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setInviteEmailError(null)}
+                    className="font-semibold text-rose-800 hover:text-rose-950 shrink-0 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
               <div className="divide-y divide-slate-100">
                 {invites.map((inv) => (
                   <div
@@ -1181,7 +1378,55 @@ export const CompanyAccountsTab: React.FC<CompanyAccountsTabProps> = ({
                     </div>
 
                     {inv.status === 'pending' && (
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={sendingInviteId === inv.inviteId}
+                          onClick={() =>
+                            void handleSendInviteViaGmail(
+                              inv.invitedEmail,
+                              inv.role,
+                              inv.inviteId,
+                              inv.invitedName
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-60 ${
+                            sentInviteIds[inv.inviteId]
+                              ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                              : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                          }`}
+                        >
+                          {sendingInviteId === inv.inviteId ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>Sending...</span>
+                            </>
+                          ) : sentInviteIds[inv.inviteId] ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>Sent ({sentInviteIds[inv.inviteId]})</span>
+                            </>
+                          ) : (
+                            <>
+                              <Send className="w-3 h-3" />
+                              <span>Send via Gmail</span>
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={buildGmailComposeUrl(
+                            inv.invitedEmail,
+                            inv.role,
+                            inv.inviteId,
+                            inv.invitedName
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-700 flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Open Gmail</span>
+                        </a>
                         <button
                           type="button"
                           onClick={() =>

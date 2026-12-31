@@ -59,10 +59,12 @@ import {
   Mail,
   ArrowLeftRight,
   PlayCircle,
+  GitPullRequest,
 } from 'lucide-react';
 import {
   AutoInterviewNoteItem,
   Candidate,
+  CandidateDigitalProfileReport,
   CodingArenaSummary,
   CodingProblemAttemptRecord,
   CompanyCustomProblem,
@@ -72,6 +74,10 @@ import {
   InterviewRoundFeedback,
   ScheduledInterview,
   SystemDesignWhiteboardSummary,
+  PrReviewRoundSummary,
+  CrossRoundConsistencyReport,
+  CandidatePanelConsensusState,
+  LockedPanelDecision,
 } from '../types';
 import {
   onlineInterviewService,
@@ -144,7 +150,27 @@ import {
 import { LiveCodingArenaPortal } from './LiveCodingArenaPortal';
 import { CodingLeaderboardPanel } from './CodingLeaderboardPanel';
 import { SystemDesignWhiteboardPortal } from './SystemDesignWhiteboardPortal';
+import { PrReviewDebugPortal } from './PrReviewDebugPortal';
+import { PanelConsensusPanel } from './PanelConsensusPanel';
 import { CompanyProblemBankPanel } from './CompanyProblemBankPanel';
+import { CrossExamPanel } from './CrossExamPanel';
+import { buildCandidateProfileEvidencePayload } from '../services/crossExamApi';
+import { runCrossRoundConsistencyAuditApi } from '../services/consistencyCheckApi';
+import {
+  buildDossierReplayClips,
+  DecisionDossierModal,
+  type DossierReplayClip,
+} from './DecisionDossierModal';
+import {
+  DEFAULT_SIGNAL_CHECKLIST,
+  FLAG_META,
+  getCompetencyBudgetsForRound,
+  InterviewerCoPilotRail,
+  type FlaggedMomentKind,
+  type InterviewerFlaggedMoment,
+  type SignalChecklistItem,
+} from './InterviewerCoPilotRail';
+import { formatClipTime } from '../utils/codeDiff';
 
 interface AIInterviewTabProps {
   brief?: HiringBrief | null;
@@ -154,6 +180,13 @@ interface AIInterviewTabProps {
   onSaveFeedback?: (candidateId: string, feedback: InterviewRoundFeedback) => void;
   onSaveCodingArenaResult?: (candidateId: string, summary: CodingArenaSummary) => void;
   onSaveSystemDesignResult?: (candidateId: string, summary: SystemDesignWhiteboardSummary) => void;
+  onSavePrReviewResult?: (candidateId: string, summary: PrReviewRoundSummary) => void;
+  onSaveConsistencyReport?: (candidateId: string, report: CrossRoundConsistencyReport) => void;
+  onSavePanelConsensus?: (
+    candidateId: string,
+    nextState: CandidatePanelConsensusState,
+    decisionAction?: { outcome: LockedPanelDecision['outcome']; rationale: string }
+  ) => void;
   onUpdateCandidateResume?: (
     candidateId: string,
     payload: { resumeText: string; fileName?: string }
@@ -172,9 +205,11 @@ interface AIInterviewTabProps {
       | 'coding_arena'
       | 'problem_bank'
       | 'system_design_board'
+      | 'pr_review_lab'
       | 'async_candidate_portal'
       | 'practice_interview'
-      | 'compare_candidates';
+      | 'compare_candidates'
+      | 'panel_consensus';
     nonce: number;
   } | null;
   canScheduleInterviews?: boolean;
@@ -205,9 +240,11 @@ type ViewMode =
   | 'coding_arena'
   | 'problem_bank'
   | 'system_design_board'
+  | 'pr_review_lab'
   | 'async_candidate_portal'
   | 'practice_interview'
-  | 'compare_candidates';
+  | 'compare_candidates'
+  | 'panel_consensus';
 
 export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   brief,
@@ -217,6 +254,9 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   onSaveFeedback,
   onSaveCodingArenaResult,
   onSaveSystemDesignResult,
+  onSavePrReviewResult,
+  onSaveConsistencyReport,
+  onSavePanelConsensus,
   onUpdateCandidateResume,
   onAppendAudit,
   resumeReadinessScore = 85,
@@ -312,6 +352,21 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   const [questionPool, setQuestionPool] = useState<OnlineInterviewQuestion[]>([]);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState<number>(0);
   const [activeFollowUpPrompt, setActiveFollowUpPrompt] = useState<string | null>(null);
+  const [inspectedReportsByCand, setInspectedReportsByCand] = useState<
+    Record<string, CandidateDigitalProfileReport>
+  >({});
+  const [showDecisionDossier, setShowDecisionDossier] = useState<boolean>(false);
+  const [activeReplayClip, setActiveReplayClip] = useState<DossierReplayClip | null>(null);
+  const clipEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Real-Time Interviewer Co-Pilot & Time-Pacing Coach (private interviewer side rail)
+  const [coPilotTotalMins, setCoPilotTotalMins] = useState<number>(45);
+  const [competencyElapsedSec, setCompetencyElapsedSec] = useState<Record<string, number>>({});
+  const [activeCompetencyId, setActiveCompetencyId] = useState<string | null>(null);
+  const [signalChecklist, setSignalChecklist] = useState<SignalChecklistItem[]>(
+    () => DEFAULT_SIGNAL_CHECKLIST.map((s) => ({ ...s }))
+  );
+  const [flaggedMoments, setFlaggedMoments] = useState<InterviewerFlaggedMoment[]>([]);
+  const [isCoPilotRailOpen, setIsCoPilotRailOpen] = useState<boolean>(true);
   const [history, setHistory] = useState<
     Array<{
       question: OnlineInterviewQuestion;
@@ -694,6 +749,11 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
   );
 
   const handleJumpToNoteTimestamp = useCallback((note: AutoInterviewNoteItem) => {
+    if (clipEndTimerRef.current) {
+      clearTimeout(clipEndTimerRef.current);
+      clipEndTimerRef.current = null;
+    }
+    setActiveReplayClip(null);
     const offset = Math.max(0, note.recordingOffsetSec ?? 0);
     setActiveSeekNoteId(note.id);
     const player = playbackVideoRef.current;
@@ -708,8 +768,142 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
   }, []);
 
+  const handlePlayReplayClip = useCallback((clip: DossierReplayClip) => {
+    if (clipEndTimerRef.current) {
+      clearTimeout(clipEndTimerRef.current);
+      clipEndTimerRef.current = null;
+    }
+    setShowDecisionDossier(false);
+    setActiveReplayClip(clip);
+    if (clip.noteId) {
+      setActiveSeekNoteId(clip.noteId);
+    }
+    const durationMs = Math.max(3000, Math.min(35000, (clip.endSec - clip.startSec) * 1000));
+    setTimeout(() => {
+      const player = playbackVideoRef.current;
+      if (player) {
+        player.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        try {
+          player.currentTime = clip.startSec;
+          void player.play().catch(() => {});
+        } catch {
+          // Ignore seek error if metadata is still loading
+        }
+        clipEndTimerRef.current = setTimeout(() => {
+          try {
+            player.pause();
+          } catch {
+            // noop
+          }
+          setActiveReplayClip(null);
+        }, durationMs);
+      }
+    }, 80);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (clipEndTimerRef.current) {
+        clearTimeout(clipEndTimerRef.current);
+      }
+    };
+  }, []);
+
+  const dossierClips = useMemo(
+    () =>
+      buildDossierReplayClips(
+        history,
+        autoNotes,
+        recordedDurationSec || sessionTimer,
+        flaggedMoments
+      ),
+    [history, autoNotes, recordedDurationSec, sessionTimer, flaggedMoments]
+  );
+
   // Active question calculation
   const currentQuestion = questionPool[currentQuestionIndex] || null;
+
+  const coPilotBudgets = useMemo(() => getCompetencyBudgetsForRound(roundType), [roundType]);
+
+  const activeCoPilotCompetencyId = useMemo(() => {
+    if (activeCompetencyId && coPilotBudgets.some((b) => b.id === activeCompetencyId)) {
+      return activeCompetencyId;
+    }
+    const lower = (currentQuestion?.category || '').toLowerCase();
+    if (lower.includes('design') || lower.includes('arch') || lower.includes('scale')) {
+      return coPilotBudgets.find((b) => b.id === 'arch' || b.id === 'scale')?.id || coPilotBudgets[0].id;
+    }
+    if (lower.includes('code') || lower.includes('algo') || lower.includes('implement')) {
+      return coPilotBudgets.find((b) => b.id === 'impl' || b.id === 'tech')?.id || coPilotBudgets[0].id;
+    }
+    if (lower.includes('debug') || lower.includes('test') || lower.includes('fail')) {
+      return coPilotBudgets.find((b) => b.id === 'debug' || b.id === 'incident')?.id || coPilotBudgets[0].id;
+    }
+    if (lower.includes('lead') || lower.includes('behav') || lower.includes('cult')) {
+      return (
+        coPilotBudgets.find((b) => b.id === 'ownership' || b.id === 'conflict')?.id ||
+        coPilotBudgets[coPilotBudgets.length - 1].id
+      );
+    }
+    return coPilotBudgets[0].id;
+  }, [activeCompetencyId, coPilotBudgets, currentQuestion?.category]);
+
+  const handleFlagMoment = useCallback(
+    (kind: FlaggedMomentKind, customLabel?: string) => {
+      const comp =
+        coPilotBudgets.find((b) => b.id === activeCoPilotCompetencyId) || coPilotBudgets[0];
+      const offsetSec = sessionTimer;
+      const clock = formatClipTime(offsetSec);
+      const defaultTag = `${FLAG_META[kind].label} · Q${currentQuestionIndex + 1}`;
+      const label = (customLabel || defaultTag).slice(0, 100);
+      const noteId = `note-flag-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const flagId = `flag-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+      const nextFlag: InterviewerFlaggedMoment = {
+        id: flagId,
+        kind,
+        label,
+        competencyId: comp.id,
+        competencyLabel: comp.label,
+        questionIndex: currentQuestionIndex,
+        offsetSec,
+        timestampClock: clock,
+        noteId,
+      };
+      setFlaggedMoments((prev) => [nextFlag, ...prev]);
+
+      // Sync straight into Live Auto-Captured Notes & Replay Timeline
+      const noteItem: AutoInterviewNoteItem = {
+        id: noteId,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        recordingOffsetSec: offsetSec,
+        questionCategory: `${FLAG_META[kind].label} (${comp.label})`,
+        questionText: currentQuestion?.question || `Q${currentQuestionIndex + 1}`,
+        candidateSummary: `Interviewer hotkey flag at ${clock}: ${label}`,
+        keyPointsCaptured: kind === 'strong' ? [label] : [],
+        concernsOrFollowUps: kind === 'strong' ? [] : [label],
+        scoreOutOf10: kind === 'strong' ? 9 : kind === 'red_flag' ? 3 : 5.5,
+        panelistName: 'Interviewer Co-Pilot Flag',
+        mode: 'text',
+      };
+      setAutoNotes((prev) => [...prev, noteItem]);
+    },
+    [coPilotBudgets, activeCoPilotCompetencyId, sessionTimer, currentQuestionIndex, currentQuestion]
+  );
+
+  const handleRemoveFlaggedMoment = useCallback((flagId: string) => {
+    setFlaggedMoments((prev) => {
+      const target = prev.find((f) => f.id === flagId);
+      if (target?.noteId) {
+        setAutoNotes((notes) => notes.filter((n) => n.id !== target.noteId));
+      }
+      return prev.filter((f) => f.id !== flagId);
+    });
+  }, []);
 
   // Running session averages for the Live Rubric Meter
   const runningRubricAverages = useMemo(() => {
@@ -756,10 +950,82 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     }
   };
 
+  const activeProfileReport = useMemo(() => {
+    if (!activeCandidate) return null;
+    return (
+      inspectedReportsByCand[activeCandidate.candidate_id] ||
+      activeCandidate.digital_profile_report ||
+      null
+    );
+  }, [activeCandidate, inspectedReportsByCand]);
+
+  const handleProfileInspectedForCrossExam = useCallback(
+    (report: CandidateDigitalProfileReport) => {
+      if (!activeCandidate) return;
+      setInspectedReportsByCand((prev) => ({
+        ...prev,
+        [activeCandidate.candidate_id]: report,
+      }));
+      const enrichedCand: Candidate = {
+        ...activeCandidate,
+        digital_profile_report: report,
+      };
+      const refreshedQuestions = onlineInterviewService.generateQuestionPool(
+        enrichedCand,
+        brief || null,
+        roundType
+      );
+      setQuestionPool(refreshedQuestions);
+      setCurrentQuestionIndex(0);
+      onAppendAudit?.(
+        'Profile Inspector Agent',
+        `Inspected GitHub/LinkedIn (${report.recentRepos.length} repo(s)) and refreshed interview cross-exam queue`,
+        `${activeCandidate.name} (${activeCandidate.candidate_id})`
+      );
+    },
+    [activeCandidate, brief, roundType, onAppendAudit]
+  );
+
+  const handleInjectCrossExamQuestions = useCallback(
+    (newQuestions: OnlineInterviewQuestion[], mode: 'prepend' | 'replace') => {
+      if (newQuestions.length === 0) return;
+      if (mode === 'replace') {
+        setQuestionPool(newQuestions);
+        setCurrentQuestionIndex(0);
+      } else {
+        setQuestionPool((prev) => {
+          const incomingTexts = new Set(
+            newQuestions.map((q) => q.question.trim().toLowerCase())
+          );
+          const remaining = prev.filter(
+            (q) => !incomingTexts.has(q.question.trim().toLowerCase())
+          );
+          return [...newQuestions, ...remaining];
+        });
+        setCurrentQuestionIndex(0);
+      }
+      onAppendAudit?.(
+        'Cross-Exam Queue Agent',
+        mode === 'replace'
+          ? `Replaced live panel queue with ${newQuestions.length} profile-grounded questions`
+          : `Prepended ${newQuestions.length} GitHub/Resume cross-exam question(s) to live queue`,
+        activeCandidate?.name || 'Candidate'
+      );
+    },
+    [activeCandidate?.name, onAppendAudit]
+  );
+
   // Generate question pool when candidate or roundType changes
   useEffect(() => {
+    const effectiveCandidate =
+      activeCandidate && inspectedReportsByCand[activeCandidate.candidate_id]
+        ? {
+            ...activeCandidate,
+            digital_profile_report: inspectedReportsByCand[activeCandidate.candidate_id],
+          }
+        : activeCandidate;
     const questions = onlineInterviewService.generateQuestionPool(
-      activeCandidate,
+      effectiveCandidate,
       brief || null,
       roundType
     );
@@ -776,20 +1042,24 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       setCodeContent(questions[0].starterCode);
       setCodeLanguage(questions[0].codeLanguage || 'typescript');
     }
-  }, [activeCandidate, brief, roundType]);
+  }, [activeCandidate, brief, roundType, inspectedReportsByCand]);
 
-  // Session duration timer
+  // Session duration timer + per-competency pacing timer
   useEffect(() => {
-    let interval: any = null;
+    let interval: ReturnType<typeof setInterval> | null = null;
     if (isTimerRunning) {
       interval = setInterval(() => {
         setSessionTimer((prev) => prev + 1);
+        setCompetencyElapsedSec((prev) => ({
+          ...prev,
+          [activeCoPilotCompetencyId]: (prev[activeCoPilotCompetencyId] || 0) + 1,
+        }));
       }, 1000);
     }
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [isTimerRunning]);
+  }, [isTimerRunning, activeCoPilotCompetencyId]);
 
   const formatTimer = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -1244,6 +1514,10 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setFallbackSafetyNotice(null);
 
     try {
+      const profileEvidence = buildCandidateProfileEvidencePayload(
+        activeCandidate,
+        activeProfileReport
+      );
       const probe = await requestAdaptiveProbe({
         candidateName: activeCandidate?.name || 'Candidate',
         targetRole: brief?.job_title || activeCandidate?.role || 'Software Engineer',
@@ -1265,6 +1539,13 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
           answerExcerpt: h.answer.slice(0, 300),
           scoreOutOf10: h.evaluation.score,
         })),
+        githubReposSummary: profileEvidence.githubReposSummary,
+        linkedinClaimsSummary: profileEvidence.linkedinClaimsSummary,
+        resumeGapTargets: profileEvidence.resumeGapTargets,
+        profileVerdictSummary: profileEvidence.profileVerdictSummary,
+        activeQuestionSource: currentQuestion.sourceLabel
+          ? `${currentQuestion.sourceLabel}: ${currentQuestion.sourceEvidence || ''}`
+          : undefined,
       });
 
       await activateProbeVoiceNotesAndSafetyAgent({
@@ -1574,6 +1855,10 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
     setCurrentQuestionIndex(0);
     setIntegrityEvents([]);
     setAutoNotes([]);
+    setCompetencyElapsedSec({});
+    setActiveCompetencyId(null);
+    setSignalChecklist(DEFAULT_SIGNAL_CHECKLIST.map((s) => ({ ...s })));
+    setFlaggedMoments([]);
     setRecruiterScratchpad('');
     setConclusionSummary(null);
     setConclusionError(null);
@@ -2128,6 +2413,28 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
     void handleGenerateFollowUpEmail('auto', baseline.conclusion, true);
 
+    if (activeCandidate && onSaveConsistencyReport && isSystemAutopilot) {
+      void runCrossRoundConsistencyAuditApi({
+        candidate: activeCandidate,
+        targetRole: brief?.job_title || activeCandidate.role,
+        liveContext: {
+          history: turnsSnapshot,
+          conclusionSummary: baseline.conclusion,
+        },
+      })
+        .then((consistencyReport) => {
+          onSaveConsistencyReport(activeCandidate.candidate_id, consistencyReport);
+          onAppendAudit?.(
+            'Cross-Round Consistency Auditor',
+            `Auto-checked post-interview: ${consistencyReport.trustVerdict} (${consistencyReport.consistencyScore}/100, ${consistencyReport.contradictionCount} contradiction(s))`,
+            `${activeCandidate.name} (${activeCandidate.candidate_id})`
+          );
+        })
+        .catch(() => {
+          // Non-blocking background check; recruiters can re-run manually with visible error banner.
+        });
+    }
+
     if (turnsSnapshot.length > 0) {
       void runAIInterviewSynthesis(turnsSnapshot, baseline.autoNotes, reportId, durationMins);
     }
@@ -2409,6 +2716,10 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
     try {
       const nextPreset = questionPool[currentQuestionIndex + 1];
+      const profileEvidence = buildCandidateProfileEvidencePayload(
+        activeCandidate,
+        activeProfileReport
+      );
       const [probeOutcome, roomOutcome] = await Promise.allSettled([
         requestAdaptiveProbe({
           candidateName: activeCandidate?.name || 'Candidate',
@@ -2432,6 +2743,13 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             scoreOutOf10: h.evaluation.score,
           })),
           nextPresetQuestion: nextPreset?.question,
+          githubReposSummary: profileEvidence.githubReposSummary,
+          linkedinClaimsSummary: profileEvidence.linkedinClaimsSummary,
+          resumeGapTargets: profileEvidence.resumeGapTargets,
+          profileVerdictSummary: profileEvidence.profileVerdictSummary,
+          activeQuestionSource: currentQuestion.sourceLabel
+            ? `${currentQuestion.sourceLabel}: ${currentQuestion.sourceEvidence || ''}`
+            : undefined,
         }),
         runRoomAgentScoring(evaluatedQuestion, candidateResponse, nextHistory.length),
       ]);
@@ -2667,6 +2985,44 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       }
     },
     [activeCandidate, appendAgentControlLog, onSaveSystemDesignResult]
+  );
+
+  const handlePrReviewEvaluated = useCallback(
+    (summary: PrReviewRoundSummary) => {
+      if (!activeCandidate) return;
+      const evalReport = summary.evaluation;
+      const aiScoreLabel =
+        summary.aiAssistedMode && typeof evalReport.aiCollaborationScore === 'number'
+          ? `, AI-Collab ${evalReport.aiCollaborationScore}/100`
+          : '';
+      const noteItem: AutoInterviewNoteItem = {
+        id: `note-prreview-${Date.now()}`,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        questionCategory: 'PR Review & Debug Lab',
+        questionText: `${summary.prNumber}: ${summary.scenarioTitle}`,
+        candidateSummary: `${evalReport.calibratedLevel} (${evalReport.totalScore}/100${aiScoreLabel}) across ${summary.comments.length} inline comment(s).`,
+        keyPointsCaptured: evalReport.caughtIssues.slice(0, 3),
+        concernsOrFollowUps: evalReport.missedIssues.slice(0, 3),
+        scoreOutOf10: Math.max(1, Math.min(10, Number((evalReport.totalScore / 10).toFixed(1)))),
+        panelistName: 'PR Review Evaluator Agent',
+        mode: 'text',
+      };
+      setAutoNotes((prev) => [...prev, noteItem]);
+      appendAgentControlLog(
+        'PR Review Evaluator Agent',
+        `PR Review Score ${evalReport.totalScore}/100 (${evalReport.calibratedLevel})`,
+        evalReport.summaryVerdict,
+        'autopilot'
+      );
+      if (onSavePrReviewResult) {
+        onSavePrReviewResult(activeCandidate.candidate_id, summary);
+      }
+    },
+    [activeCandidate, appendAgentControlLog, onSavePrReviewResult]
   );
 
   const handleCopyNotesMarkdown = () => {
@@ -2939,6 +3295,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setViewMode('pr_review_lab')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'pr_review_lab'
+                  ? 'bg-white text-[#6743ee] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <GitPullRequest className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>PR Review &amp; Debug</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setViewMode('problem_bank')}
               className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
                 viewMode === 'problem_bank'
@@ -2985,6 +3353,18 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
             >
               <ArrowLeftRight className="w-3.5 h-3.5 text-[#6743ee]" />
               <span>Compare Candidates</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('panel_consensus')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'panel_consensus'
+                  ? 'bg-white text-[#6743ee] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-[#6743ee]" />
+              <span>Panel Consensus</span>
             </button>
           </div>
 
@@ -4129,6 +4509,33 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
       )}
 
       {/* =================================================================== */}
+      {/* 4TH ASSESSMENT FORMAT: PR REVIEW, DEBUGGING & AI-ASSISTED ROUND      */}
+      {/* =================================================================== */}
+      {viewMode === 'pr_review_lab' && activeCandidate && (
+        <PrReviewDebugPortal
+          key={activeCandidate.candidate_id}
+          candidate={activeCandidate}
+          brief={brief}
+          onEvaluated={handlePrReviewEvaluated}
+          onAppendAudit={onAppendAudit}
+        />
+      )}
+
+      {/* =================================================================== */}
+      {/* MULTI-HUMAN BLIND PANEL CONSENSUS & DISAGREEMENT RESOLVER           */}
+      {/* =================================================================== */}
+      {viewMode === 'panel_consensus' && activeCandidate && (
+        <PanelConsensusPanel
+          key={activeCandidate.candidate_id}
+          candidate={activeCandidate}
+          targetRole={brief?.job_title || activeCandidate.role}
+          canLockDecision={userRole !== 'interviewer'}
+          onSavePanelConsensus={onSavePanelConsensus}
+          onAppendAudit={onAppendAudit}
+        />
+      )}
+
+      {/* =================================================================== */}
       {/* RECRUITER CONSOLE: PRE-FLIGHT / LIVE ROOM / REPORT MODES            */}
       {/* =================================================================== */}
       {viewMode === 'recruiter_console' && (
@@ -4353,6 +4760,19 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Resume & GitHub Live Cross-Examination Queue Panel */}
+                <CrossExamPanel
+                  candidate={activeCandidate}
+                  profileReport={activeProfileReport}
+                  targetRole={brief?.job_title || activeCandidate?.role || 'Software Engineer'}
+                  roundType={roundType}
+                  currentQueue={questionPool}
+                  idToken={idToken}
+                  companyId={companyId}
+                  onProfileInspected={handleProfileInspectedForCrossExam}
+                  onInjectQuestions={handleInjectCrossExamQuestions}
+                />
               </div>
 
               {/* Right Column: Multi-Agent Committee Roster & Launch */}
@@ -4533,6 +4953,21 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                     </span>
                   )}
 
+                  {/* Toggle Private Interviewer Co-Pilot Side Rail */}
+                  <button
+                    type="button"
+                    onClick={() => setIsCoPilotRailOpen((prev) => !prev)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer flex items-center gap-1.5 transition-colors ${
+                      isCoPilotRailOpen
+                        ? 'bg-indigo-500/30 text-indigo-100 border-indigo-400/50'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:text-white'
+                    }`}
+                    title="Show or hide your private Interviewer Co-Pilot & Time-Pacing Coach rail"
+                  >
+                    <Lock className="w-3 h-3" />
+                    <span>Co-Pilot Rail {isCoPilotRailOpen ? 'ON' : 'OFF'}</span>
+                  </button>
+
                   {/* Toggle Agentic Room Controller Autopilot vs Co-Pilot */}
                   <button
                     type="button"
@@ -4675,8 +5110,15 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                 </div>
               )}
 
-              {/* Main Split Console */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Main Split Console + Dedicated Sticky Private Interviewer Co-Pilot Rail */}
+              <div
+                className={
+                  isCoPilotRailOpen
+                    ? 'grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_328px] gap-5 items-start'
+                    : 'block'
+                }
+              >
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-w-0">
                 {/* Left: Multi-Agent Panelist & Proctor (5 cols) */}
                 <div className="lg:col-span-5 space-y-4">
                   {/* Active Panelist Card */}
@@ -4724,6 +5166,11 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                                 AI-Adapted Question
                               </span>
                             )}
+                            {currentQuestion.isCrossExamination && currentQuestion.sourceLabel && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-400/25 border border-amber-300/50 text-amber-100 text-[9px] font-bold uppercase tracking-wider">
+                                Cross-Exam: {currentQuestion.sourceLabel}
+                              </span>
+                            )}
                           </div>
                           <button
                             type="button"
@@ -4735,6 +5182,11 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                           </button>
                         </div>
                         <p className="font-semibold text-sm leading-snug">{currentQuestion.question}</p>
+                        {currentQuestion.sourceEvidence && (
+                          <p className="text-[11px] text-amber-200/95 pt-1 border-t border-white/10">
+                            Evidence Trigger: {currentQuestion.sourceEvidence}
+                          </p>
+                        )}
                         {currentQuestion.adaptiveRationale && (
                           <p className="text-[11px] text-purple-200/90 pt-1 border-t border-white/10">
                             Adaptive Focus: {currentQuestion.adaptiveRationale}
@@ -4801,6 +5253,24 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                             &ldquo;{voiceAgentPacket.voicePlan.introBridge}&rdquo;
                           </p>
                         )}
+
+                        {activeAdaptiveProbe?.answerQualityFlag &&
+                          activeAdaptiveProbe.answerQualityFlag !== 'solid' && (
+                            <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px] flex flex-wrap items-center gap-1.5">
+                              <Zap className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                              <strong className="uppercase tracking-wide text-[10px]">
+                                {activeAdaptiveProbe.answerQualityFlag.replace('_', ' ')} answer detected
+                                {typeof activeAdaptiveProbe.vaguenessScore === 'number'
+                                  ? ` (${activeAdaptiveProbe.vaguenessScore}% vagueness)`
+                                  : ''}
+                                :
+                              </strong>
+                              <span>
+                                {activeAdaptiveProbe.vaguenessReason ||
+                                  'Auto-triggered depth cross-examination before advancing.'}
+                              </span>
+                            </div>
+                          )}
 
                         <p className="text-slate-900 font-semibold leading-snug text-[13px]">
                           {activeAdaptiveProbe?.followUpQuestion || activeFollowUpPrompt}
@@ -5443,6 +5913,42 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                 </div>
               </div>
 
+              {isCoPilotRailOpen && (
+                <aside
+                  aria-label="Private Interviewer Co-Pilot Side Rail"
+                  className="xl:sticky xl:top-4 xl:max-h-[calc(100vh-2rem)] xl:overflow-y-auto"
+                >
+                  <InterviewerCoPilotRail
+                    roundType={roundType}
+                    sessionTimerSec={sessionTimer}
+                    currentQuestionIndex={currentQuestionIndex}
+                    currentQuestionCategory={currentQuestion?.category}
+                    totalMinutesBudget={coPilotTotalMins}
+                    onChangeTotalMinutesBudget={setCoPilotTotalMins}
+                    competencyElapsedSec={competencyElapsedSec}
+                    activeCompetencyId={activeCoPilotCompetencyId}
+                    onSelectActiveCompetencyId={setActiveCompetencyId}
+                    signalChecklist={signalChecklist}
+                    onToggleSignal={(id) =>
+                      setSignalChecklist((prev) =>
+                        prev.map((s) => (s.id === id ? { ...s, checked: !s.checked } : s))
+                      )
+                    }
+                    onAddCustomSignal={(label) =>
+                      setSignalChecklist((prev) => [
+                        ...prev,
+                        { id: `sig-custom-${Date.now()}`, label, checked: false },
+                      ])
+                    }
+                    flaggedMoments={flaggedMoments}
+                    onFlagMoment={handleFlagMoment}
+                    onRemoveFlaggedMoment={handleRemoveFlaggedMoment}
+                    isHotkeysEnabled={phase === 'in_progress' && viewMode === 'recruiter_console'}
+                  />
+                </aside>
+              )}
+              </div>
+
               {/* REAL-TIME ANSWER SCORING & AGENTIC ROOM CONTROL COMMAND CENTER */}
               <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -5879,6 +6385,15 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
 
                   <button
                     type="button"
+                    onClick={() => setShowDecisionDossier(true)}
+                    className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Open 1-Page Decision Dossier</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handleSaveToCandidateRecord}
                     className="px-4 py-2 bg-[#6743ee] hover:bg-[#5637d2] text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
@@ -5953,6 +6468,67 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                   </div>
                   <span className="text-[11px] text-slate-500 mt-0.5 block">{integrityEvents.length} Integrity flags</span>
                 </div>
+              </div>
+
+              {/* Candidate Evidence Packet & 30s Highlight Clips Strip */}
+              <div className="p-4 bg-white border border-indigo-200 rounded-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-2xs">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
+                      <FileText className="w-4 h-4 text-indigo-700" />
+                      <span>Candidate Evidence Packet &amp; Replay Clips</span>
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Rubric scores + exact transcript quotes + code diff + system design snapshot
+                    </span>
+                  </div>
+                  {(dossierClips.strongClips.length > 0 || dossierClips.weakClips.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {dossierClips.strongClips.map((clip) => (
+                        <button
+                          key={clip.id}
+                          type="button"
+                          onClick={() => handlePlayReplayClip(clip)}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border cursor-pointer transition-colors ${
+                            activeReplayClip?.id === clip.id
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-200'
+                          }`}
+                        >
+                          <Play className="w-2.5 h-2.5" />
+                          <span className="tabular-nums">
+                            {clip.label} ({formatClipTime(clip.startSec)})
+                          </span>
+                        </button>
+                      ))}
+                      {dossierClips.weakClips.map((clip) => (
+                        <button
+                          key={clip.id}
+                          type="button"
+                          onClick={() => handlePlayReplayClip(clip)}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border cursor-pointer transition-colors ${
+                            activeReplayClip?.id === clip.id
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
+                          }`}
+                        >
+                          <Play className="w-2.5 h-2.5" />
+                          <span className="tabular-nums">
+                            {clip.label} ({formatClipTime(clip.startSec)})
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDecisionDossier(true)}
+                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold shrink-0 cursor-pointer flex items-center gap-1.5 self-start lg:self-center"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Open Shareable 1-Page Dossier</span>
+                </button>
               </div>
 
               {/* Automated Final Interview Conclusion */}
@@ -6074,6 +6650,81 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
                       <span className="text-[11px] text-slate-500">
                         {recordingNotice || 'Start a live interview round to record replayable WebM playback.'}
                       </span>
+                    </div>
+                  )}
+
+                  {activeReplayClip && (
+                    <div className="px-3 py-2 rounded-lg bg-indigo-950/90 border border-indigo-500/50 flex items-center justify-between gap-2 text-[11px]">
+                      <div className="min-w-0">
+                        <span className="font-bold text-indigo-200 block truncate">
+                          Playing 30s Clip: {activeReplayClip.label} ({formatClipTime(activeReplayClip.startSec)}–{formatClipTime(activeReplayClip.endSec)})
+                        </span>
+                        <span className="text-slate-300 italic truncate block">
+                          &ldquo;{activeReplayClip.quote}&rdquo;
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (clipEndTimerRef.current) {
+                            clearTimeout(clipEndTimerRef.current);
+                            clipEndTimerRef.current = null;
+                          }
+                          playbackVideoRef.current?.pause();
+                          setActiveReplayClip(null);
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-semibold shrink-0 cursor-pointer"
+                      >
+                        Stop
+                      </button>
+                    </div>
+                  )}
+
+                  {flaggedMoments.length > 0 && (
+                    <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                      <span className="text-[10px] uppercase tracking-wider font-bold text-indigo-300 flex items-center justify-between">
+                        <span>Live Flagged Moments Timeline ({flaggedMoments.length})</span>
+                        <span className="text-slate-400 font-normal normal-case">
+                          {signalChecklist.filter((s) => s.checked).length}/{signalChecklist.length} signals verified
+                        </span>
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[...flaggedMoments]
+                          .sort((a, b) => a.offsetSec - b.offsetSec)
+                          .map((flag) => {
+                            const pinStyle =
+                              flag.kind === 'strong'
+                                ? 'bg-emerald-950/90 hover:bg-emerald-900 text-emerald-200 border-emerald-500/50'
+                                : flag.kind === 'red_flag'
+                                  ? 'bg-rose-950/90 hover:bg-rose-900 text-rose-200 border-rose-500/50'
+                                  : 'bg-amber-950/90 hover:bg-amber-900 text-amber-200 border-amber-500/50';
+                            return (
+                              <button
+                                key={flag.id}
+                                type="button"
+                                onClick={() =>
+                                  handlePlayReplayClip({
+                                    id: `clip-flag-${flag.id}`,
+                                    kind: flag.kind === 'strong' ? 'strong' : 'weak',
+                                    label: flag.label,
+                                    questionIndex: flag.questionIndex,
+                                    category: flag.competencyLabel,
+                                    score: flag.kind === 'strong' ? 9.5 : flag.kind === 'red_flag' ? 3 : 5.5,
+                                    startSec: Math.max(0, flag.offsetSec - 5),
+                                    endSec: flag.offsetSec + 25,
+                                    quote: `Flagged at ${formatOffsetClock(flag.offsetSec)} (${flag.competencyLabel})`,
+                                    noteId: flag.noteId,
+                                  })
+                                }
+                                className={`px-2 py-1 rounded-lg border text-[10px] font-semibold flex items-center gap-1 cursor-pointer transition-colors ${pinStyle}`}
+                              >
+                                <Play className="w-2.5 h-2.5 shrink-0" />
+                                <span className="font-mono">{formatOffsetClock(flag.offsetSec)}</span>
+                                <span className="truncate max-w-[140px]">{flag.label}</span>
+                              </button>
+                            );
+                          })}
+                      </div>
                     </div>
                   )}
 
@@ -6668,6 +7319,30 @@ export const AIInterviewTab: React.FC<AIInterviewTabProps> = ({
               onConfirmSchedule(scheduled);
             }
           }}
+        />
+      )}
+      {/* =================================================================== */}
+      {/* MODAL: 1-PAGE HIRING MANAGER DECISION DOSSIER                       */}
+      {/* =================================================================== */}
+      {showDecisionDossier && activeCandidate && (
+        <DecisionDossierModal
+          isOpen={showDecisionDossier}
+          onClose={() => setShowDecisionDossier(false)}
+          candidate={activeCandidate}
+          targetRole={brief?.job_title || activeCandidate.role || 'Engineering Role'}
+          roundLabel={getRoundDisplayLabel()}
+          history={history}
+          autoNotes={autoNotes}
+          conclusionSummary={conclusionSummary}
+          integrityTrustIndex={integrityReport.trustIndex}
+          integrityEventsCount={integrityEvents.length}
+          recordedDurationSec={recordedDurationSec || sessionTimer}
+          hasRecordedVideo={Boolean(recordedSessionUrl)}
+          onPlayReplayClip={handlePlayReplayClip}
+          activeClipId={activeReplayClip?.id || null}
+          onSaveConsistencyReport={onSaveConsistencyReport}
+          onAppendAudit={onAppendAudit}
+          flaggedMoments={flaggedMoments}
         />
       )}
     </div>

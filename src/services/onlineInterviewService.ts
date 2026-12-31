@@ -33,6 +33,11 @@ export interface OnlineInterviewQuestion {
   }>;
   isAdaptiveAI?: boolean;
   adaptiveRationale?: string;
+  isCrossExamination?: boolean;
+  sourceKind?: 'github_repo' | 'linkedin_claim' | 'resume_gap' | 'resume_project' | 'standard';
+  sourceLabel?: string;
+  sourceEvidence?: string;
+  depthProbeOnVague?: string;
 }
 
 export interface CandidateAnswerEvaluation {
@@ -148,7 +153,141 @@ export class OnlineInterviewService {
    * Generates a tailored question pool based on the candidate's resume, verified skills, and role brief.
    * Maps each question to a specific panel interviewer for multi-agent panel mode.
    */
+  public buildLocalCrossExaminationQuestions(
+    candidate: Candidate | null,
+    brief: HiringBrief | null,
+    roundType: 'system_design' | 'coding' | 'behavioral' | 'technical' = 'technical'
+  ): OnlineInterviewQuestion[] {
+    if (!candidate) return [];
+    const results: OnlineInterviewQuestion[] = [];
+    const report = candidate.digital_profile_report || null;
+    const roleTitle = brief?.job_title || candidate.detected_title || candidate.role || 'this role';
+
+    // 1. Inspected GitHub repositories (original builds first)
+    if (report?.recentRepos && report.recentRepos.length > 0) {
+      const originalRepos = report.recentRepos.filter((r) => !r.isFork);
+      const topRepos = (originalRepos.length > 0 ? originalRepos : report.recentRepos).slice(0, 2);
+      topRepos.forEach((repo, idx) => {
+        const lang = repo.language ? ` built with ${repo.language}` : '';
+        const descSnippet = repo.description ? ` (${repo.description.slice(0, 90)})` : '';
+        results.push({
+          id: `q-xexam-gh-${candidate.candidate_id}-${idx}`,
+          roundType,
+          interviewerId: idx === 0 ? 'sarah' : 'elena',
+          category: 'GitHub Repo Cross-Exam',
+          isAdaptiveAI: true,
+          isCrossExamination: true,
+          sourceKind: 'github_repo',
+          sourceLabel: `GitHub: ${repo.name}`,
+          sourceEvidence: `${repo.language || 'Codebase'} · ${repo.stars}★${repo.isFork ? ' (fork)' : ' (original)'}${descSnippet}`,
+          question: `In your GitHub repository "${repo.name}"${lang}${descSnippet}, why did you choose that architecture over a simpler alternative, and what broke first when you pushed edge cases or higher load?`,
+          contextHint: 'Listen for real design trade-offs, concrete bottlenecks, bugs encountered, and measurable results—not generic textbook patterns.',
+          expectedKeyPoints: [
+            `Specific architectural choice in ${repo.name} and rejected alternatives`,
+            'Real failure mode, bug, or performance bottleneck encountered',
+            'How the candidate verified, tested, or mitigated the issue',
+          ],
+          suggestedFollowUps: [
+            `If "${repo.name}" suddenly saw 10x traffic tomorrow, which component fails first and what exact fix would you ship first?`,
+          ],
+          depthProbeOnVague: `Stay inside "${repo.name}" for a second—name one specific file, library, or bottleneck that gave you trouble and what metric proved your fix worked.`,
+          adaptiveRationale: `Grounded directly in inspected GitHub repo "${repo.name}" to distinguish hands-on engineering from high-level claims.`,
+        });
+      });
+    }
+
+    // 2. Unverified resume claims / missing role skills
+    const unverifiedSkills = report?.claimVerification?.unverifiedResumeSkills || [];
+    const gapTarget = unverifiedSkills[0] || candidate.missing_skills?.[0];
+    if (gapTarget) {
+      const isUnverifiedClaim = Boolean(unverifiedSkills[0]);
+      results.push({
+        id: `q-xexam-gap-${candidate.candidate_id}`,
+        roundType,
+        interviewerId: 'marcus',
+        category: isUnverifiedClaim ? 'Claim Verification Gap' : 'Role Skill Gap Probe',
+        isAdaptiveAI: true,
+        isCrossExamination: true,
+        sourceKind: 'resume_gap',
+        sourceLabel: isUnverifiedClaim ? `Unverified Claim: ${gapTarget}` : `Resume Gap: ${gapTarget}`,
+        sourceEvidence: isUnverifiedClaim
+          ? `Listed on resume but not evidenced in inspected public GitHub repositories.`
+          : `Required for ${roleTitle} but not clearly demonstrated in resume highlights.`,
+        question: isUnverifiedClaim
+          ? `Your resume lists experience with ${gapTarget}, though we didn't see matching public code evidence. Walk through a specific production issue you solved with ${gapTarget}—what went wrong and how did you debug it?`
+          : `${roleTitle} requires strong hands-on depth in ${gapTarget}, which isn't prominent on your resume. How have you handled ${gapTarget} in practice, or how would you ramp safely without risking production reliability?`,
+        contextHint: 'Check for authentic ownership, concrete troubleshooting steps, and honest scope boundaries rather than vague buzzwords.',
+        expectedKeyPoints: [
+          `Concrete scenario or failure involving ${gapTarget}`,
+          'Clear distinction between what the candidate personally built vs. team support',
+          'Pragmatic debugging or risk-mitigation steps',
+        ],
+        suggestedFollowUps: [
+          `What is one subtle pitfall with ${gapTarget} that usually catches engineers off guard in production?`,
+        ],
+        depthProbeOnVague: `Can you narrow that down to one real incident involving ${gapTarget}—what was the error symptom, root cause, and rollback/fix?`,
+        adaptiveRationale: isUnverifiedClaim
+          ? `Verifies claimed skill "${gapTarget}" lacking public repository evidence.`
+          : `Probes key role gap "${gapTarget}" before panel consensus.`,
+      });
+    }
+
+    // 3. LinkedIn / digital profile concern or resume work highlight claim
+    const liConcern = report?.cons?.[0];
+    const workClaim = candidate.work_highlights?.[0];
+    if (liConcern || workClaim) {
+      const isLinkedInConcern = Boolean(liConcern);
+      results.push({
+        id: `q-xexam-li-${candidate.candidate_id}`,
+        roundType,
+        interviewerId: 'marcus',
+        category: isLinkedInConcern ? 'LinkedIn / Profile Audit' : 'Resume Bullet Cross-Exam',
+        isAdaptiveAI: true,
+        isCrossExamination: true,
+        sourceKind: isLinkedInConcern ? 'linkedin_claim' : 'resume_project',
+        sourceLabel: isLinkedInConcern ? 'Profile Signal Check' : 'Resume Bullet Claim',
+        sourceEvidence: (liConcern || workClaim || '').slice(0, 180),
+        question: isLinkedInConcern
+          ? `Our profile review noted: "${liConcern}". Could you give context on that pattern and point to the most substantial end-to-end system you personally owned recently?`
+          : `You highlighted: "${(workClaim || '').slice(0, 130)}". What was your exact personal contribution versus the rest of the team, and what metric didn't improve the way you expected?`,
+        contextHint: 'Probe personal ownership, measurable outcomes, and candid reflection on what did not go as planned.',
+        expectedKeyPoints: [
+          'Clear personal ownership boundaries',
+          'Concrete baseline vs. after-state metrics',
+          'Candid reflection on trade-offs or misses',
+        ],
+        suggestedFollowUps: [
+          'If you rebuilt that system from scratch today with half the time, what would you drop first?',
+        ],
+        depthProbeOnVague: 'Forget the summary pitch—what exact decision did *you* own personally, and what number moved because of it?',
+        adaptiveRationale: isLinkedInConcern
+          ? 'Addresses specific digital profile regularity or depth concern noted by the Profile Inspector.'
+          : 'Cross-examines the top claimed resume impact bullet for real ownership.',
+      });
+    }
+
+    return results.slice(0, 4);
+  }
+
   public generateQuestionPool(
+    candidate: Candidate | null,
+    brief: HiringBrief | null,
+    roundType: 'system_design' | 'coding' | 'behavioral' | 'technical' = 'technical'
+  ): OnlineInterviewQuestion[] {
+    const basePool = this.buildBaseQuestionPool(candidate, brief, roundType);
+    const crossExam = this.buildLocalCrossExaminationQuestions(candidate, brief, roundType);
+    if (crossExam.length === 0) return basePool;
+
+    // Keep coding starter challenge first so the IDE initializes cleanly
+    if (roundType === 'coding') {
+      return [...basePool, ...crossExam.slice(0, 2)];
+    }
+
+    // Feed up to 2 targeted GitHub/LinkedIn/Resume-Gap cross-exam questions into the live panel queue
+    return [...crossExam.slice(0, 2), ...basePool];
+  }
+
+  private buildBaseQuestionPool(
     candidate: Candidate | null,
     brief: HiringBrief | null,
     roundType: 'system_design' | 'coding' | 'behavioral' | 'technical' = 'technical'

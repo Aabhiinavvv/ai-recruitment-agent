@@ -26,8 +26,18 @@ export type AdaptiveProbeType =
   | 'weak_spot'
   | 'edge_case'
   | 'resume_claim'
+  | 'github_repo'
+  | 'linkedin_claim'
+  | 'vague_depth'
   | 'scale_tradeoff'
   | 'follow_up';
+
+export type AnswerQualityFlag =
+  | 'solid'
+  | 'vague'
+  | 'rehearsed'
+  | 'evasive'
+  | 'contradicts_profile';
 
 export interface AdaptiveProbeInput {
   candidateName: string;
@@ -49,6 +59,11 @@ export interface AdaptiveProbeInput {
     scoreOutOf10: number;
   }>;
   nextPresetQuestion?: string;
+  githubReposSummary?: string;
+  linkedinClaimsSummary?: string;
+  resumeGapTargets?: string[];
+  profileVerdictSummary?: string;
+  activeQuestionSource?: string;
 }
 
 export interface AgentDeliberationNote {
@@ -73,6 +88,9 @@ export interface AdaptiveProbeResult {
     rationale: string;
   };
   agentDeliberation: AgentDeliberationNote[];
+  answerQualityFlag?: AnswerQualityFlag;
+  vaguenessScore?: number;
+  vaguenessReason?: string;
   engine: string;
   generatedAt: string;
 }
@@ -81,8 +99,19 @@ const VALID_PROBE_TYPES = new Set<AdaptiveProbeType>([
   'weak_spot',
   'edge_case',
   'resume_claim',
+  'github_repo',
+  'linkedin_claim',
+  'vague_depth',
   'scale_tradeoff',
   'follow_up',
+]);
+
+const VALID_QUALITY_FLAGS = new Set<AnswerQualityFlag>([
+  'solid',
+  'vague',
+  'rehearsed',
+  'evasive',
+  'contradicts_profile',
 ]);
 
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
@@ -150,6 +179,9 @@ interface LeadOrchestratorOutput {
   targetSignal?: string;
   detectedGaps?: string[];
   leadAgentFinding?: string;
+  answerQualityFlag?: string;
+  vaguenessScore?: number;
+  vaguenessReason?: string;
   shouldAdaptNextQuestion?: boolean;
   adaptiveNextQuestion?: {
     category?: string;
@@ -189,6 +221,18 @@ export async function generateAdaptiveProbeWithGemini(
     input.missingSkills?.length
       ? `Missing Role Skills / Weaknesses: ${input.missingSkills.slice(0, 8).join(', ')}`
       : '',
+    input.profileVerdictSummary
+      ? `Digital Profile Audit: ${input.profileVerdictSummary.slice(0, 400)}`
+      : '',
+    input.githubReposSummary
+      ? `Inspected GitHub Repositories (cite exact repo names when cross-examining):\n${input.githubReposSummary.slice(0, 2000)}`
+      : '',
+    input.linkedinClaimsSummary
+      ? `LinkedIn & Profile Claims:\n${input.linkedinClaimsSummary.slice(0, 1400)}`
+      : '',
+    input.resumeGapTargets?.length
+      ? `Unverified Resume Claims / Bullet Gaps: ${input.resumeGapTargets.slice(0, 8).join(', ')}`
+      : '',
     input.resumeSummary
       ? `Resume Insight Summary: ${input.resumeSummary.slice(0, 900)}`
       : '',
@@ -203,10 +247,13 @@ export async function generateAdaptiveProbeWithGemini(
           )
           .join('\n')}`
       : '',
+    input.activeQuestionSource
+      ? `Active Question Evidence Source: ${input.activeQuestionSource}`
+      : '',
     `Active Question (${input.currentCategory}): ${cleanQuestion}`,
     cleanAnswer
       ? `Candidate Current Answer / Draft:\n${cleanAnswer}`
-      : 'Candidate has not entered substantial response yet; evaluate resume claims against the active question.',
+      : 'Candidate has not entered substantial response yet; evaluate resume/GitHub claims against the active question.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -244,9 +291,9 @@ export async function generateAdaptiveProbeWithGemini(
           contents: sharedContext,
           config: {
             systemInstruction:
-              'You are Agent 1: Resume & Claims Verifier Agent. ' +
-              'Cross-check the candidate live answer against their resume claims, past experience metrics, and missing role skills. ' +
-              'Identify if any claimed capability in the resume lacks concrete proof in their answer or if a missing role skill needs verification. Keep findings concise and grounded.',
+              'You are Agent 1: Resume, GitHub & Claims Verifier Agent. ' +
+              'Cross-check the candidate live answer against their inspected GitHub repositories, LinkedIn claims, resume bullet gaps, and missing role skills. ' +
+              'Call out when an answer avoids mentioning real trade-offs or contradicts what they actually built on GitHub/LinkedIn. Keep findings concise and strictly grounded.',
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: specialistSchema,
@@ -259,9 +306,9 @@ export async function generateAdaptiveProbeWithGemini(
           contents: sharedContext,
           config: {
             systemInstruction:
-              'You are Agent 2: Technical & Edge-Case Critic Agent. ' +
-              'Audit the candidate live answer for engineering depth, scalability trade-offs, failure modes, edge cases, and algorithmic or architectural rigor. ' +
-              'Pinpoint the sharpest technical weak spot or missing edge case.',
+              'You are Agent 2: Technical Depth & Authenticity Critic Agent. ' +
+              'Audit the candidate live answer for BOTH engineering rigor AND whether it sounds vague, buzzword-heavy, textbook/rehearsed, or evasive (lacking concrete metrics, failure modes, trade-offs, or real "what broke first" stories). ' +
+              'Flag clearly when an answer sounds rehearsed rather than lived experience.',
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: specialistSchema,
@@ -294,9 +341,11 @@ export async function generateAdaptiveProbeWithGemini(
           systemInstruction:
             `You are Agent 3: Lead Panelist Orchestrator (${input.panelistName}${input.panelistFocusArea ? `, Focus: ${input.panelistFocusArea}` : ''}). ` +
             'Weigh the findings from the Claim Verifier Agent and Technical Critic Agent. ' +
-            'In live_interject mode, ALWAYS set shouldProbeNow=true with a crisp 1-2 sentence spoken interjection. ' +
-            'In submit_answer mode, set shouldProbeNow=true if either agent surfaced a meaningful weak spot, missing edge case, or unverified resume claim; set false only if both agents confirmed solid depth. ' +
-            'Optionally set shouldAdaptNextQuestion=true with a tailored adaptiveNextQuestion so the upcoming turn targets unresolved resume claims or technical gaps.',
+            'Classify answerQualityFlag as one of: "solid", "vague", "rehearsed", "evasive", or "contradicts_profile", and score vaguenessScore from 0 (hyper-specific lived engineering) to 100 (generic textbook/buzzwords). ' +
+            'In live_interject mode, ALWAYS set shouldProbeNow=true with a crisp 1-2 sentence spoken cross-examination interjection. ' +
+            'In submit_answer mode, AUTOMATICALLY set shouldProbeNow=true whenever answerQualityFlag is vague/rehearsed/evasive/contradicts_profile, vaguenessScore >= 55, OR either specialist surfaced an unverified GitHub/LinkedIn/resume claim or missing edge case. ' +
+            'When citing a GitHub repo or LinkedIn claim, name it directly (e.g., "In your distributed-cache repo, what broke first?"). ' +
+            'Optionally set shouldAdaptNextQuestion=true with a tailored adaptiveNextQuestion targeting unresolved GitHub/LinkedIn/resume gaps.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -305,7 +354,8 @@ export async function generateAdaptiveProbeWithGemini(
               shouldProbeNow: { type: Type.BOOLEAN },
               probeType: {
                 type: Type.STRING,
-                description: 'One of: weak_spot, edge_case, resume_claim, scale_tradeoff, follow_up',
+                description:
+                  'One of: weak_spot, edge_case, resume_claim, github_repo, linkedin_claim, vague_depth, scale_tradeoff, follow_up',
               },
               probeReason: { type: Type.STRING },
               followUpQuestion: { type: Type.STRING },
@@ -313,6 +363,18 @@ export async function generateAdaptiveProbeWithGemini(
               detectedGaps: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
+              },
+              answerQualityFlag: {
+                type: Type.STRING,
+                description: 'One of: solid, vague, rehearsed, evasive, contradicts_profile',
+              },
+              vaguenessScore: {
+                type: Type.INTEGER,
+                description: '0 (concrete lived engineering) to 100 (generic/rehearsed buzzwords).',
+              },
+              vaguenessReason: {
+                type: Type.STRING,
+                description: 'Short 1-sentence reason explaining why the answer felt solid, vague, rehearsed, or contradictory.',
               },
               leadAgentFinding: {
                 type: Type.STRING,
@@ -341,6 +403,9 @@ export async function generateAdaptiveProbeWithGemini(
               'followUpQuestion',
               'targetSignal',
               'detectedGaps',
+              'answerQualityFlag',
+              'vaguenessScore',
+              'vaguenessReason',
               'leadAgentFinding',
               'shouldAdaptNextQuestion',
             ],
@@ -360,21 +425,41 @@ export async function generateAdaptiveProbeWithGemini(
       Boolean(parsed.shouldAdaptNextQuestion) &&
       Boolean(parsed.adaptiveNextQuestion?.question?.trim());
 
+    const answerQualityFlag: AnswerQualityFlag = VALID_QUALITY_FLAGS.has(
+      parsed.answerQualityFlag as AnswerQualityFlag
+    )
+      ? (parsed.answerQualityFlag as AnswerQualityFlag)
+      : 'solid';
+    const vaguenessScore =
+      typeof parsed.vaguenessScore === 'number' && Number.isFinite(parsed.vaguenessScore)
+        ? Math.max(0, Math.min(100, Math.round(parsed.vaguenessScore)))
+        : answerQualityFlag === 'solid'
+          ? 22
+          : 68;
+    const isDepthProbeMandatory =
+      answerQualityFlag === 'vague' ||
+      answerQualityFlag === 'rehearsed' ||
+      answerQualityFlag === 'evasive' ||
+      answerQualityFlag === 'contradicts_profile' ||
+      vaguenessScore >= 55;
+
     const shouldProbeNow =
-      input.mode === 'live_interject' ? true : Boolean(parsed.shouldProbeNow);
+      input.mode === 'live_interject'
+        ? true
+        : Boolean(parsed.shouldProbeNow) || isDepthProbeMandatory;
 
     const agentDeliberation: AgentDeliberationNote[] = [
       {
         agentName: 'Claim Verifier Agent',
-        agentRole: 'Resume & Skill-Gap Auditor',
+        agentRole: 'Resume, GitHub & LinkedIn Auditor',
         signal: normalizeSignal(claimOutput.signal),
-        finding: String(claimOutput.finding || 'Checked answer against resume claims.').trim(),
+        finding: String(claimOutput.finding || 'Checked answer against resume, GitHub, and LinkedIn claims.').trim(),
       },
       {
         agentName: 'Technical Critic Agent',
-        agentRole: 'Edge-Case & Scale Reviewer',
-        signal: normalizeSignal(criticOutput.signal),
-        finding: String(criticOutput.finding || 'Audited technical depth and failure modes.').trim(),
+        agentRole: 'Depth & Authenticity Reviewer',
+        signal: isDepthProbeMandatory ? 'concern' : normalizeSignal(criticOutput.signal),
+        finding: String(criticOutput.finding || 'Audited engineering depth, trade-offs, and specificity.').trim(),
       },
       {
         agentName: input.panelistName || 'Lead Panelist Agent',
@@ -395,7 +480,7 @@ export async function generateAdaptiveProbeWithGemini(
         parsed.probeReason || 'Targeted follow-up synthesized by 3-agent committee.'
       ).trim(),
       followUpQuestion: String(parsed.followUpQuestion || '').trim(),
-      targetSignal: String(parsed.targetSignal || 'Technical & Resume Verification').trim(),
+      targetSignal: String(parsed.targetSignal || 'Technical & Profile Cross-Examination').trim(),
       detectedGaps: Array.isArray(parsed.detectedGaps)
         ? parsed.detectedGaps.map((g) => String(g).trim()).filter(Boolean).slice(0, 3)
         : [],
@@ -418,7 +503,15 @@ export async function generateAdaptiveProbeWithGemini(
             }
           : undefined,
       agentDeliberation,
-      engine: `Multi-Agent Panel (${model})`,
+      answerQualityFlag,
+      vaguenessScore,
+      vaguenessReason: String(
+        parsed.vaguenessReason ||
+          (isDepthProbeMandatory
+            ? 'Response lacked concrete metrics, failure details, or real trade-offs.'
+            : 'Response demonstrated concrete technical specifics.')
+      ).trim(),
+      engine: `Multi-Agent Cross-Exam Panel (${model})`,
       generatedAt: new Date().toISOString(),
     };
   } catch (err: unknown) {

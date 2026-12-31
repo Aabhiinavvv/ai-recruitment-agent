@@ -39,6 +39,13 @@ import {
 import { analyzeResumeWithGemini } from './src/services/geminiResumeAnalyzer.ts';
 import { summarizeInterviewWithGemini } from './src/services/geminiInterviewSummarizer.ts';
 import { generateAdaptiveProbeWithGemini } from './src/services/geminiAdaptiveProber.ts';
+import { generateCrossExamQuestionsWithGemini } from './src/services/geminiCrossExam.ts';
+import {
+  evaluatePrReviewWithGemini,
+  runPrReviewCopilotWithGemini,
+} from './src/services/geminiPrReview.ts';
+import { runCrossRoundConsistencyWithGemini } from './src/services/geminiConsistencyCheck.ts';
+import { generatePanelDebriefWithGemini } from './src/services/geminiPanelConsensus.ts';
 import { runRoomControllerAndRubricAgent } from './src/services/geminiRubricAgent.ts';
 import {
   evaluateGuestSubmissionWithGemini,
@@ -848,6 +855,11 @@ async function startServer() {
         missingSkills,
         previousTurns,
         nextPresetQuestion,
+        githubReposSummary,
+        linkedinClaimsSummary,
+        resumeGapTargets,
+        profileVerdictSummary,
+        activeQuestionSource,
       } = req.body || {};
 
       if (typeof currentQuestion !== 'string' || !currentQuestion.trim()) {
@@ -882,6 +894,25 @@ async function startServer() {
         previousTurns: Array.isArray(previousTurns) ? previousTurns : undefined,
         nextPresetQuestion:
           typeof nextPresetQuestion === 'string' ? nextPresetQuestion : undefined,
+        githubReposSummary:
+          typeof githubReposSummary === 'string' ? githubReposSummary.slice(0, 2200) : undefined,
+        linkedinClaimsSummary:
+          typeof linkedinClaimsSummary === 'string'
+            ? linkedinClaimsSummary.slice(0, 1500)
+            : undefined,
+        resumeGapTargets: Array.isArray(resumeGapTargets)
+          ? resumeGapTargets
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .slice(0, 10)
+          : undefined,
+        profileVerdictSummary:
+          typeof profileVerdictSummary === 'string'
+            ? profileVerdictSummary.slice(0, 400)
+            : undefined,
+        activeQuestionSource:
+          typeof activeQuestionSource === 'string'
+            ? activeQuestionSource.slice(0, 240)
+            : undefined,
       });
 
       res.json(result);
@@ -891,6 +922,75 @@ async function startServer() {
         'POST /api/ai/adaptive-probe',
         error,
         'Failed to generate adaptive follow-up probe.'
+      );
+    }
+  });
+
+  app.post('/api/ai/cross-exam-questions', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const validRounds = new Set(['technical', 'system_design', 'coding', 'behavioral']);
+      const roundType = validRounds.has(body.roundType) ? body.roundType : 'technical';
+
+      const sanitizeStringArr = (val: unknown, maxLen = 10, maxChars = 240): string[] =>
+        Array.isArray(val)
+          ? val
+              .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+              .slice(0, maxLen)
+              .map((s) => s.trim().slice(0, maxChars))
+          : [];
+
+      const githubRepos = Array.isArray(body.githubRepos)
+        ? body.githubRepos
+            .filter((r: unknown) => r && typeof r === 'object' && typeof (r as { name?: unknown }).name === 'string')
+            .slice(0, 8)
+            .map((r: Record<string, unknown>) => ({
+              name: String(r.name).trim().slice(0, 100),
+              description: typeof r.description === 'string' ? r.description.slice(0, 240) : '',
+              language: typeof r.language === 'string' ? r.language.slice(0, 40) : null,
+              stars: typeof r.stars === 'number' && Number.isFinite(r.stars) ? r.stars : 0,
+              isFork: Boolean(r.isFork),
+              topics: sanitizeStringArr(r.topics, 6, 40),
+            }))
+        : [];
+
+      const result = await generateCrossExamQuestionsWithGemini({
+        candidateName:
+          typeof body.candidateName === 'string' && body.candidateName.trim()
+            ? body.candidateName.trim().slice(0, 120)
+            : 'Candidate',
+        targetRole:
+          typeof body.targetRole === 'string' && body.targetRole.trim()
+            ? body.targetRole.trim().slice(0, 120)
+            : 'Software Engineer',
+        roundType,
+        githubUsername:
+          typeof body.githubUsername === 'string' ? body.githubUsername.trim().slice(0, 60) : null,
+        githubRepos,
+        whatTheyBuilt: sanitizeStringArr(body.whatTheyBuilt, 6, 260),
+        linkedinStatus:
+          typeof body.linkedinStatus === 'string' ? body.linkedinStatus.slice(0, 40) : 'not_provided',
+        linkedinSummary:
+          typeof body.linkedinSummary === 'string' ? body.linkedinSummary.slice(0, 900) : '',
+        verifiedSkills: sanitizeStringArr(body.verifiedSkills, 12, 60),
+        unverifiedSkills: sanitizeStringArr(body.unverifiedSkills, 12, 60),
+        missingSkills: sanitizeStringArr(body.missingSkills, 10, 60),
+        profileCons: sanitizeStringArr(body.profileCons, 6, 220),
+        profilePros: sanitizeStringArr(body.profilePros, 6, 220),
+        workHighlights: sanitizeStringArr(body.workHighlights, 6, 260),
+        resumeExcerpt:
+          typeof body.resumeExcerpt === 'string' ? body.resumeExcerpt.slice(0, 3200) : '',
+        customFocusNote:
+          typeof body.customFocusNote === 'string' ? body.customFocusNote.slice(0, 400) : '',
+      });
+
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/cross-exam-questions',
+        error,
+        'Failed to generate Resume & GitHub cross-examination questions.'
       );
     }
   });
@@ -2143,6 +2243,235 @@ async function startServer() {
     } catch (error: unknown) {
       console.error('POST /api/ai/system-design/evaluate failed:', error);
       res.status(500).json({ error: 'Failed to evaluate system design architecture.' });
+    }
+  });
+
+  app.post('/api/ai/pr-review/copilot', async (req, res) => {
+    try {
+      const { scenarioTitle, filePath, fileCode, candidatePrompt, priorTurnsCount } = req.body || {};
+      if (typeof candidatePrompt !== 'string' || !candidatePrompt.trim()) {
+        res.status(400).json({ error: 'Please enter a prompt for the AI Co-Pilot.' });
+        return;
+      }
+      const result = await runPrReviewCopilotWithGemini({
+        scenarioTitle: typeof scenarioTitle === 'string' ? scenarioTitle.slice(0, 120) : 'PR Review',
+        filePath: typeof filePath === 'string' ? filePath.slice(0, 120) : 'index.ts',
+        fileCode: typeof fileCode === 'string' ? fileCode.slice(0, 4500) : '',
+        candidatePrompt: candidatePrompt.trim().slice(0, 1200),
+        priorTurnsCount:
+          typeof priorTurnsCount === 'number' && Number.isFinite(priorTurnsCount)
+            ? Math.max(0, Math.floor(priorTurnsCount))
+            : 0,
+      });
+      res.json(result);
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/pr-review/copilot',
+        error,
+        'Failed to query PR Review AI Co-Pilot.'
+      );
+    }
+  });
+
+  app.post('/api/ai/pr-review/evaluate', async (req, res) => {
+    try {
+      const body = req.body || {};
+      if (!Array.isArray(body.plantedIssues) || body.plantedIssues.length === 0) {
+        res.status(400).json({ error: 'PR rubric planted issues are required for grading.' });
+        return;
+      }
+
+      const validCats = new Set(['bug', 'security', 'performance', 'maintainability']);
+      const validSevs = new Set(['P0', 'P1', 'P2', 'P3']);
+
+      const plantedIssues = body.plantedIssues.slice(0, 14).map((i: Record<string, unknown>, idx: number) => ({
+        id: String(i?.id || `issue-${idx}`).slice(0, 60),
+        filePath: String(i?.filePath || '').slice(0, 120),
+        lineNumber: typeof i?.lineNumber === 'number' && Number.isFinite(i.lineNumber) ? i.lineNumber : 1,
+        category: (validCats.has(String(i?.category)) ? String(i?.category) : 'bug') as 'bug' | 'security' | 'performance' | 'maintainability',
+        severity: (validSevs.has(String(i?.severity)) ? String(i?.severity) : 'P1') as 'P0' | 'P1' | 'P2' | 'P3',
+        title: String(i?.title || '').slice(0, 180),
+        expectedFixHint: String(i?.expectedFixHint || '').slice(0, 260),
+      }));
+
+      const comments = Array.isArray(body.comments)
+        ? body.comments.slice(0, 25).map((c: Record<string, unknown>, idx: number) => ({
+            id: String(c?.id || `cmt-${idx}`).slice(0, 60),
+            filePath: String(c?.filePath || '').slice(0, 120),
+            lineNumber: typeof c?.lineNumber === 'number' && Number.isFinite(c.lineNumber) ? c.lineNumber : 1,
+            category: (validCats.has(String(c?.category)) ? String(c?.category) : 'bug') as 'bug' | 'security' | 'performance' | 'maintainability',
+            severity: (validSevs.has(String(c?.severity)) ? String(c?.severity) : 'P1') as 'P0' | 'P1' | 'P2' | 'P3',
+            comment: String(c?.comment || '').slice(0, 500),
+            proposedFix: typeof c?.proposedFix === 'string' ? c.proposedFix.slice(0, 350) : undefined,
+          }))
+        : [];
+
+      const normalizeFileMap = (raw: unknown): Record<string, string> => {
+        const out: Record<string, string> = {};
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          Object.entries(raw as Record<string, unknown>)
+            .slice(0, 4)
+            .forEach(([k, v]) => {
+              if (typeof v === 'string') out[k.slice(0, 120)] = v.slice(0, 4500);
+            });
+        }
+        return out;
+      };
+
+      const aiTurns = Array.isArray(body.aiTurns)
+        ? body.aiTurns.slice(0, 12).map((t: Record<string, unknown>) => ({
+            prompt: String(t?.prompt || '').slice(0, 400),
+            aiResponse: String(t?.aiResponse || '').slice(0, 500),
+            verdict: String(t?.verdict || 'pending').slice(0, 40),
+            critiqueNote: String(t?.critiqueNote || '').slice(0, 400),
+          }))
+        : [];
+
+      const report = await evaluatePrReviewWithGemini({
+        candidateName: typeof body.candidateName === 'string' ? body.candidateName.slice(0, 120) : 'Candidate',
+        targetRole: typeof body.targetRole === 'string' ? body.targetRole.slice(0, 120) : 'Software Engineer',
+        scenarioTitle: typeof body.scenarioTitle === 'string' ? body.scenarioTitle.slice(0, 120) : 'PR Review',
+        plantedIssues,
+        originalFiles: normalizeFileMap(body.originalFiles),
+        patchedFiles: normalizeFileMap(body.patchedFiles),
+        comments,
+        aiAssistedMode: Boolean(body.aiAssistedMode),
+        aiTurns,
+      });
+
+      res.json({ report });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/pr-review/evaluate',
+        error,
+        'Failed to evaluate PR Review & Debugging submission.'
+      );
+    }
+  });
+
+  app.post('/api/ai/cross-round-consistency', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const clampText = (v: unknown, max: number) =>
+        typeof v === 'string' ? v.trim().slice(0, max) : '';
+
+      const validSources = new Set([
+        'resume',
+        'github',
+        'linkedin',
+        'screening',
+        'live_panel',
+        'coding_arena',
+        'system_design',
+        'pr_review',
+      ]);
+
+      const sourcesAnalyzed = Array.isArray(body.sourcesAnalyzed)
+        ? body.sourcesAnalyzed
+            .slice(0, 10)
+            .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+            .map((s) => ({
+              source: (validSources.has(String(s.source)) ? String(s.source) : 'resume') as
+                | 'resume'
+                | 'github'
+                | 'linkedin'
+                | 'screening'
+                | 'live_panel'
+                | 'coding_arena'
+                | 'system_design'
+                | 'pr_review',
+              label: clampText(s.label, 40) || 'Source',
+              available: Boolean(s.available),
+              summary: clampText(s.summary, 140),
+            }))
+        : [];
+
+      const report = await runCrossRoundConsistencyWithGemini({
+        candidateName: clampText(body.candidateName, 120) || 'Candidate',
+        targetRole: clampText(body.targetRole, 120) || 'Software Engineer',
+        resumeEvidence: clampText(body.resumeEvidence, 3800),
+        githubEvidence: clampText(body.githubEvidence, 2400),
+        linkedinEvidence: clampText(body.linkedinEvidence, 1600),
+        screeningEvidence: clampText(body.screeningEvidence, 2200),
+        livePanelEvidence: clampText(body.livePanelEvidence, 3800),
+        codingArenaEvidence: clampText(body.codingArenaEvidence, 2200),
+        systemDesignEvidence: clampText(body.systemDesignEvidence, 2200),
+        prReviewEvidence: clampText(body.prReviewEvidence, 2200),
+        sourcesAnalyzed,
+      });
+
+      res.json({ report });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/cross-round-consistency',
+        error,
+        'Failed to run Cross-Round Consistency Check.'
+      );
+    }
+  });
+
+  app.post('/api/ai/panel-consensus/debrief', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const rawScorecards = Array.isArray(body.scorecards) ? body.scorecards : [];
+      if (rawScorecards.length < 2) {
+        res.status(400).json({ error: 'Submit at least 2 independent scorecards to generate debrief questions.' });
+        return;
+      }
+
+      const clampRating = (v: unknown) =>
+        typeof v === 'number' && Number.isFinite(v) ? Math.max(1, Math.min(5, Math.round(v))) : 3;
+      const clampText = (v: unknown, max: number) =>
+        typeof v === 'string' ? v.trim().slice(0, max) : '';
+      const validRecs = new Set(['Strong Hire', 'Hire', 'Lean Hire', 'No Hire']);
+      const validConfs = new Set(['low', 'medium', 'high']);
+
+      const scorecards = rawScorecards
+        .slice(0, 8)
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => {
+          const r = (s.ratings && typeof s.ratings === 'object' ? s.ratings : {}) as Record<string, unknown>;
+          return {
+            id: clampText(s.id, 80) || `sc-${idx}`,
+            reviewerId: clampText(s.reviewerId, 80) || `rev-${idx}`,
+            reviewerName: clampText(s.reviewerName, 80) || `Reviewer ${idx + 1}`,
+            reviewerRoleLabel: clampText(s.reviewerRoleLabel, 40) || 'Interviewer',
+            ratings: {
+              systemDesign: clampRating(r.systemDesign),
+              codingExecution: clampRating(r.codingExecution),
+              technicalDepth: clampRating(r.technicalDepth),
+              ownershipLeadership: clampRating(r.ownershipLeadership),
+              communication: clampRating(r.communication),
+            },
+            recommendation: (validRecs.has(String(s.recommendation))
+              ? String(s.recommendation)
+              : 'Lean Hire') as 'Strong Hire' | 'Hire' | 'Lean Hire' | 'No Hire',
+            confidence: (validConfs.has(String(s.confidence))
+              ? String(s.confidence)
+              : 'medium') as 'low' | 'medium' | 'high',
+            strengthEvidence: clampText(s.strengthEvidence, 500),
+            concernEvidence: clampText(s.concernEvidence, 500),
+            submittedAt: clampText(s.submittedAt, 40) || new Date().toISOString(),
+          };
+        });
+
+      const debrief = await generatePanelDebriefWithGemini({
+        candidateName: clampText(body.candidateName, 120) || 'Candidate',
+        targetRole: clampText(body.targetRole, 120) || 'Software Engineer',
+        scorecards,
+      });
+
+      res.json({ debrief });
+    } catch (error: unknown) {
+      sendGeminiErrorResponse(
+        res,
+        'POST /api/ai/panel-consensus/debrief',
+        error,
+        'Failed to generate panel debrief questions.'
+      );
     }
   });
 

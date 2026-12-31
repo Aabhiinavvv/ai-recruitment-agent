@@ -2,8 +2,18 @@ export type AdaptiveProbeType =
   | 'weak_spot'
   | 'edge_case'
   | 'resume_claim'
+  | 'github_repo'
+  | 'linkedin_claim'
+  | 'vague_depth'
   | 'scale_tradeoff'
   | 'follow_up';
+
+export type AnswerQualityFlag =
+  | 'solid'
+  | 'vague'
+  | 'rehearsed'
+  | 'evasive'
+  | 'contradicts_profile';
 
 export interface AdaptiveProbeRequest {
   candidateName: string;
@@ -25,6 +35,11 @@ export interface AdaptiveProbeRequest {
     scoreOutOf10: number;
   }>;
   nextPresetQuestion?: string;
+  githubReposSummary?: string;
+  linkedinClaimsSummary?: string;
+  resumeGapTargets?: string[];
+  profileVerdictSummary?: string;
+  activeQuestionSource?: string;
 }
 
 export interface AgentDeliberationNote {
@@ -49,6 +64,9 @@ export interface AdaptiveProbeResponse {
     rationale: string;
   };
   agentDeliberation?: AgentDeliberationNote[];
+  answerQualityFlag?: AnswerQualityFlag;
+  vaguenessScore?: number;
+  vaguenessReason?: string;
   engine: string;
   generatedAt: string;
 }
